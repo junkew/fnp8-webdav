@@ -1,0 +1,22 @@
+services:
+  lgtm:
+    image: grafana/otel-lgtm:0.31.0
+    container_name: fnp8-webdav-lgtm
+    ports:
+      - "3000:3000"   # Grafana UI (admin / admin) -> Explore -> Loki
+      - "4317:4317"   # OpenTelemetry OTLP gRPC
+      - "4318:4318"   # OpenTelemetry OTLP HTTP
+    restart: unless-stopped
+
+  collabora:
+    image: collabora/code:latest
+    container_name: fnp8-webdav-collabora
+    ports:
+      - "9980:9980"   # Collabora Online (CODE) WOPI Client
+    environment:
+      - aliasgroup1=http://host.docker.internal:8080,http://localhost:8080
+      - extra_params=--o:ssl.enable=false --o:ssl.termination=false --o:net.frame_ancestors=http://localhost:8080
+      - dictionaries=nl_NL en_US
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

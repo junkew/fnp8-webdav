@@ -1,0 +1,17 @@
+# Optional project-local copy of filenet.properties (ignored by git).
+# If omitted, fnp8-webdav automatically checks ~/eclipse-workspace/FNP8Util/filenet.properties.
+
+fn.env=T1
+fn.stanza=FileNetP8WSI
+fn.objectStore=OS1
+fn.username=your-filenet-user
+fn.password=change-me
+
+env.T1.tier=non-prod
+env.T1.uri=https://filenet-t1.example.local/acce/
+env.T1.disableSslVerification=true
+
+env.P1.tier=prod
+env.P1.uri=https://filenet-p1.example.local/acce/
+env.P1.readOnly=true
+env.P1.disableSslVerification=false
