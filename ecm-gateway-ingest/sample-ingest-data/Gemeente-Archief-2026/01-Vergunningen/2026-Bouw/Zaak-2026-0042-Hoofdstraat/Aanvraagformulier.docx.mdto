@@ -1,0 +1,12 @@
+{
+  "standard": "MDTO-1.0",
+  "identificatie": { "identificatieKenmerk": "DOC-2026-0042-01" },
+  "naam": "Aanvraagformulier Omgevingsvergunning",
+  "aggregatieniveau": "Stuk",
+  "classificatie": "Omgevingsvergunningen",
+  "documentType": "Aanvraag",
+  "vertrouwelijkheid": "Intern",
+  "waardering": "Vernietigen na 10 jaar",
+  "zaakNummer": "Z-2026-0042",
+  "checksum": { "checksumAlgoritme": "SHA-256", "checksumWaarde": "45139c7adafe5dafe33fb7c76c58707ca6ec60fc7b417c537f3595d02ea3c88f" }
+}

@@ -1,0 +1,1 @@
+ECM Client v2026.1 - Ondersteuning voor Windows 11 WebDAV & Collabora WOPI.

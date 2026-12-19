@@ -1,0 +1,263 @@
+package nl.ecm.gateway.observability;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+import io.opentelemetry.api.trace.Span;
+import io.vertx.core.MultiMap;
+import io.vertx.ext.web.RoutingContext;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
+import nl.ecm.gateway.security.WebDavAuthFilter;
+import org.jboss.logging.Logger;
+import org.jboss.logging.MDC;
+
+/**
+ * Unified structured Wire-Tap &amp; Audit Logger for both WebDAV and WOPI traffic, exporting to
+ * Grafana Loki via OpenTelemetry Logs while automatically redacting credentials and tokens.
+ */
+@ApplicationScoped
+public class GatewayWireTapFilter {
+
+    public static final String WIRE_LOGGER_NAME = "nl.ecm.gateway.WIRE";
+    private static final Logger AUDIT_LOG = Logger.getLogger(WIRE_LOGGER_NAME);
+
+    private static final Set<String> SENSITIVE_HEADERS = Set.of(
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie"
+    );
+
+    private static final List<String> INTERESTING_HEADERS = List.of(
+            "User-Agent",
+            "Depth",
+            "Destination",
+            "Overwrite",
+            "If",
+            "Lock-Token",
+            "Timeout",
+            "Translate",
+            "Content-Type",
+            "Content-Length",
+            "Range",
+            "If-Match",
+            "If-None-Match",
+            "X-MSDAVEXT",
+            "X-WOPI-Override"
+    );
+
+    public static final String CTX_REQ_XML = "gateway.audit.reqXml";
+    public static final String CTX_RES_XML = "gateway.audit.resXml";
+    public static final String CTX_ERROR = "gateway.audit.error";
+
+    @Inject
+    GatewayConfig config;
+
+    public void handleWebDav(RoutingContext ctx) {
+        if (!config.audit().enabled()) {
+            ctx.next();
+            return;
+        }
+        long startNanos = System.nanoTime();
+        String client = ClientDetector.detect(ctx.request().getHeader("User-Agent"));
+        tagSpan(ctx, "WEBDAV", client);
+        ctx.addBodyEndHandler(v -> logWebDavExchange(ctx, startNanos, client));
+        ctx.next();
+    }
+
+    public void handleWopi(RoutingContext ctx) {
+        if (!config.audit().enabled()) {
+            ctx.next();
+            return;
+        }
+        long startNanos = System.nanoTime();
+        tagSpan(ctx, "WOPI", "WOPI-Collabora");
+        ctx.addBodyEndHandler(v -> logWopiExchange(ctx, startNanos));
+        ctx.next();
+    }
+
+    public void recordRequestXml(RoutingContext ctx, String xml) {
+        if (config.audit().enabled() && config.audit().logXmlBodies() && xml != null && !xml.isBlank()) {
+            ctx.put(CTX_REQ_XML, truncate(xml, config.audit().maxXmlLogBytes()));
+        }
+    }
+
+    public void recordResponseXml(RoutingContext ctx, String xml) {
+        if (config.audit().enabled() && config.audit().logXmlBodies() && xml != null && !xml.isBlank()) {
+            ctx.put(CTX_RES_XML, truncate(xml, config.audit().maxXmlLogBytes()));
+        }
+    }
+
+    public void recordError(RoutingContext ctx, String errorMessage) {
+        if (config.audit().enabled() && errorMessage != null && !errorMessage.isBlank()) {
+            ctx.put(CTX_ERROR, errorMessage);
+        }
+    }
+
+    private void logWebDavExchange(RoutingContext ctx, long startNanos, String client) {
+        long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        String method = ctx.request().method().name();
+        String uri = redactSensitiveQueryParams(ctx.request().uri());
+        int status = ctx.response().getStatusCode();
+        long resBytes = ctx.response().bytesWritten();
+        String user = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME);
+        String remoteIp = resolveRemoteIp(ctx);
+        Map<String, String> reqHeaders = collectSanitizedHeaders(ctx.request().headers());
+
+        emitLog("WEBDAV", client, method, uri, status, durationMs, resBytes, remoteIp, user, reqHeaders,
+                ctx.get(CTX_ERROR), ctx.get(CTX_REQ_XML), ctx.get(CTX_RES_XML));
+    }
+
+    private void logWopiExchange(RoutingContext ctx, long startNanos) {
+        long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        String method = ctx.request().method().name();
+        String override = ctx.request().getHeader("X-WOPI-Override");
+        String label = override != null ? method + "/" + override : method;
+        String path = ctx.request().path(); // omit query string so access_token is never logged
+        int status = ctx.response().getStatusCode();
+        long resBytes = ctx.response().bytesWritten();
+        String user = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME);
+        String remoteIp = resolveRemoteIp(ctx);
+
+        emitLog("WOPI", "WOPI-Collabora", label, path, status, durationMs, resBytes, remoteIp, user,
+                Map.of(), ctx.get(CTX_ERROR), null, null);
+    }
+
+    private String resolveRemoteIp(RoutingContext ctx) {
+        String ip = ctx.get(RateLimitAndAbuseFilter.CTX_REMOTE_IP);
+        if (ip != null && !ip.isBlank()) {
+            return ip;
+        }
+        return RateLimitAndAbuseFilter.resolveClientIp(ctx, config.security().trustForwardedHeaders());
+    }
+
+    private void emitLog(
+            String protocol,
+            String client,
+            String method,
+            String path,
+            int status,
+            long durationMs,
+            long resBytes,
+            String remoteIp,
+            String user,
+            Map<String, String> headers,
+            String errMsg,
+            String reqXml,
+            String resXml
+    ) {
+        Span span = Span.current();
+        if (span != null && span.getSpanContext().isValid()) {
+            span.setAttribute("gateway.status", status);
+            span.setAttribute("gateway.duration_ms", durationMs);
+            span.setAttribute("gateway.res_bytes", resBytes);
+            span.setAttribute("gateway.remote_ip", remoteIp);
+        }
+
+        MDC.put("gateway.client", client);
+        MDC.put("gateway.method", method);
+        MDC.put("gateway.path", path);
+        MDC.put("gateway.status", String.valueOf(status));
+        MDC.put("gateway.duration_ms", String.valueOf(durationMs));
+        MDC.put("gateway.backend", config.backend());
+        MDC.put("gateway.remote_ip", remoteIp);
+        if (user != null) {
+            MDC.put("gateway.user", user);
+        }
+
+        try {
+            StringBuilder msg = new StringBuilder();
+            msg.append(protocol).append(' ')
+                    .append(method).append(' ').append(path)
+                    .append(" -> ").append(status)
+                    .append(" (").append(durationMs).append("ms, ").append(resBytes).append("B)")
+                    .append(" ip=").append(remoteIp)
+                    .append(" client=").append(client);
+            if (user != null) {
+                msg.append(" user=").append(user);
+            }
+            if (!headers.isEmpty()) {
+                msg.append(" headers=").append(headers);
+            }
+            if (errMsg != null) {
+                msg.append(" error=\"").append(errMsg).append('"');
+            }
+            if (reqXml != null) {
+                msg.append("\n  >> REQ-XML: ").append(singleLine(reqXml));
+            }
+            if (resXml != null) {
+                msg.append("\n  << RES-XML: ").append(singleLine(resXml));
+            }
+
+            if (status >= 500) {
+                AUDIT_LOG.error(msg.toString());
+            } else if (status >= 400) {
+                AUDIT_LOG.warn(msg.toString());
+            } else {
+                AUDIT_LOG.info(msg.toString());
+            }
+        } finally {
+            MDC.remove("gateway.client");
+            MDC.remove("gateway.method");
+            MDC.remove("gateway.path");
+            MDC.remove("gateway.status");
+            MDC.remove("gateway.duration_ms");
+            MDC.remove("gateway.backend");
+            MDC.remove("gateway.remote_ip");
+            MDC.remove("gateway.user");
+        }
+    }
+
+    private static void tagSpan(RoutingContext ctx, String protocol, String client) {
+        Span span = Span.current();
+        if (span != null && span.getSpanContext().isValid()) {
+            span.setAttribute("gateway.protocol", protocol);
+            span.setAttribute("gateway.client", client);
+            span.setAttribute("gateway.method", ctx.request().method().name());
+            span.setAttribute("gateway.path", ctx.request().path());
+        }
+    }
+
+    private static Map<String, String> collectSanitizedHeaders(MultiMap headers) {
+        Map<String, String> map = new LinkedHashMap<>();
+        for (String name : INTERESTING_HEADERS) {
+            String val = headers.get(name);
+            if (val != null) {
+                map.put(name, val);
+            }
+        }
+        for (Map.Entry<String, String> e : headers.entries()) {
+            String lower = e.getKey().toLowerCase(Locale.ROOT);
+            if (SENSITIVE_HEADERS.contains(lower)) {
+                map.put(e.getKey(), "<REDACTED>");
+            } else if (lower.startsWith("x-") && !map.containsKey(e.getKey())) {
+                map.put(e.getKey(), e.getValue());
+            }
+        }
+        return map;
+    }
+
+    private static String redactSensitiveQueryParams(String uri) {
+        if (uri == null || !uri.contains("access_token=")) {
+            return uri;
+        }
+        return uri.replaceAll("(?i)access_token=[^&]+", "access_token=<REDACTED>");
+    }
+
+    private static String truncate(String s, int maxChars) {
+        if (s.length() <= maxChars) {
+            return s;
+        }
+        return s.substring(0, maxChars) + "...[truncated " + (s.length() - maxChars) + " chars]";
+    }
+
+    private static String singleLine(String xml) {
+        return xml.replace("\r", "").replace("\n", " ").replaceAll("\\s{2,}", " ").trim();
+    }
+}

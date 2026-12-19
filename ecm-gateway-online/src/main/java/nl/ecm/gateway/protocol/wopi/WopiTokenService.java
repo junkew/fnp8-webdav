@@ -1,0 +1,149 @@
+package nl.ecm.gateway.protocol.wopi;
+
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.LinkedHashSet;
+import java.util.Optional;
+import java.util.Set;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import nl.ecm.gateway.core.config.WopiConfig;
+import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.domain.GatewayPrincipal;
+
+/**
+ * Issues and verifies short-lived HMAC-SHA256 signed WOPI {@code access_token} values scoped
+ * to {@code (principal, fileId, canWrite, expiry)}.
+ */
+@ApplicationScoped
+public class WopiTokenService {
+
+    private static final String HMAC_ALG = "HmacSHA256";
+
+    @Inject
+    WopiConfig config;
+
+    public IssuedToken issue(GatewayPrincipal principal, boolean canWrite, DavPath documentPath) {
+        long expiresAtEpochMillis = Instant.now().plusSeconds(config.tokenTtlSeconds()).toEpochMilli();
+        String fileId = WopiFileIdCodec.encode(documentPath);
+
+        JsonObject payload = new JsonObject()
+                .put("sub", principal.userId())
+                .put("name", principal.displayName())
+                .put("fid", fileId)
+                .put("w", canWrite)
+                .put("auth", principal.authType().name())
+                .put("roles", new JsonArray(principal.roles().stream().toList()))
+                .put("groups", new JsonArray(principal.groups().stream().toList()))
+                .put("exp", expiresAtEpochMillis);
+
+        String payloadB64 = Base64.getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(payload.encode().getBytes(StandardCharsets.UTF_8));
+        String signatureB64 = sign(payloadB64);
+        return new IssuedToken(payloadB64 + "." + signatureB64, expiresAtEpochMillis, fileId);
+    }
+
+    public Optional<VerifiedToken> verify(String token, String expectedFileId) {
+        if (token == null || token.isBlank()) {
+            return Optional.empty();
+        }
+        int dot = token.indexOf('.');
+        if (dot <= 0 || dot == token.length() - 1) {
+            return Optional.empty();
+        }
+        String payloadB64 = token.substring(0, dot);
+        String providedSig = token.substring(dot + 1);
+        String expectedSig = sign(payloadB64);
+        if (!MessageDigest.isEqual(
+                providedSig.getBytes(StandardCharsets.UTF_8),
+                expectedSig.getBytes(StandardCharsets.UTF_8)
+        )) {
+            return Optional.empty();
+        }
+
+        try {
+            String json = new String(Base64.getUrlDecoder().decode(payloadB64), StandardCharsets.UTF_8);
+            JsonObject obj = new JsonObject(json);
+            long exp = obj.getLong("exp", 0L);
+            if (exp <= System.currentTimeMillis()) {
+                return Optional.empty();
+            }
+            String fid = obj.getString("fid");
+            if (expectedFileId != null && !expectedFileId.equals(fid)) {
+                return Optional.empty();
+            }
+
+            Set<String> roles = readStringSet(obj.getJsonArray("roles"));
+            Set<String> groups = readStringSet(obj.getJsonArray("groups"));
+            GatewayPrincipal.AuthType authType = parseAuthType(obj.getString("auth"));
+            GatewayPrincipal principal = new GatewayPrincipal(
+                    obj.getString("sub", "unknown"),
+                    obj.getString("name", obj.getString("sub", "unknown")),
+                    roles,
+                    groups,
+                    authType,
+                    null,
+                    null
+            );
+            boolean canWrite = Boolean.TRUE.equals(obj.getBoolean("w", false));
+            return Optional.of(new VerifiedToken(principal, canWrite, fid, exp));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    private String sign(String payloadB64) {
+        String secret = config.tokenSecret();
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalStateException("wopi.token-secret must be configured");
+        }
+        try {
+            Mac mac = Mac.getInstance(HMAC_ALG);
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), HMAC_ALG));
+            byte[] sig = mac.doFinal(payloadB64.getBytes(StandardCharsets.UTF_8));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(sig);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("Failed to sign WOPI access token", e);
+        }
+    }
+
+    private static GatewayPrincipal.AuthType parseAuthType(String raw) {
+        if (raw == null) {
+            return GatewayPrincipal.AuthType.DEV_PERSONA;
+        }
+        try {
+            return GatewayPrincipal.AuthType.valueOf(raw);
+        } catch (IllegalArgumentException e) {
+            return GatewayPrincipal.AuthType.DEV_PERSONA;
+        }
+    }
+
+    private static Set<String> readStringSet(JsonArray arr) {
+        Set<String> set = new LinkedHashSet<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.size(); i++) {
+                String v = arr.getString(i);
+                if (v != null && !v.isBlank()) {
+                    set.add(v);
+                }
+            }
+        }
+        return set;
+    }
+
+    public record IssuedToken(String accessToken, long accessTokenTtlMillis, String fileId) {
+    }
+
+    public record VerifiedToken(GatewayPrincipal principal, boolean canWrite, String fileId, long expiresAtEpochMillis) {
+    }
+}

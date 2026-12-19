@@ -1,0 +1,11 @@
+{
+  "standard": "MDTO-1.0",
+  "identificatie": { "identificatieKenmerk": "DOC-2026-0042-03" },
+  "naam": "Gecomprimeerde bijlagen vergunning",
+  "aggregatieniveau": "Bestand",
+  "documentType": "BijlageArchief",
+  "vertrouwelijkheid": "Vertrouwelijk",
+  "waardering": "Vernietigen na 10 jaar",
+  "zaakNummer": "Z-2026-0042",
+  "checksum": { "checksumAlgoritme": "SHA-256", "checksumWaarde": "42de11619e70f1eeada5fcffe73df60184a5b4c28b10220f9718be1cda47c76b" }
+}

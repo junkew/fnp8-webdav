@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdto xmlns="https://www.nationaalarchief.nl/mdto">
+  <informatieobject>
+    <identificatie>
+      <identificatieKenmerk>DOC-2026-0042-02</identificatieKenmerk>
+    </identificatie>
+    <naam>Bouwtekening Hoofdstraat 12</naam>
+    <aggregatieniveau>Stuk</aggregatieniveau>
+    <classificatie>Omgevingsvergunningen</classificatie>
+    <documentType>Tekening</documentType>
+    <vertrouwelijkheid>Openbaar</vertrouwelijkheid>
+    <waardering>Blijvend bewaren</waardering>
+    <zaakNummer>Z-2026-0042</zaakNummer>
+    <checksum>
+      <checksumAlgoritme>SHA-256</checksumAlgoritme>
+      <checksumWaarde>fe2b898e95b8d9fd5aaa60888ffe1dbeeda70d06899e56d189a521253dd490c4</checksumWaarde>
+    </checksum>
+  </informatieobject>
+</mdto>

@@ -1,0 +1,7 @@
+{
+  "standard": "MDTO-1.0",
+  "identificatie": { "identificatieKenmerk": "DOC-IT-CORRUPT-99" },
+  "naam": "Bewust corrupte test-export (quarantaine test)",
+  "aggregatieniveau": "Bestand",
+  "checksum": { "checksumAlgoritme": "SHA-256", "checksumWaarde": "0000000000000000000000000000000000000000000000000000000000000000" }
+}

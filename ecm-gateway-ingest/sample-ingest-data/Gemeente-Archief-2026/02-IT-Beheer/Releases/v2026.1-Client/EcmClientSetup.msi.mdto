@@ -1,0 +1,11 @@
+{
+  "standard": "MDTO-1.0",
+  "identificatie": { "identificatieKenmerk": "BIN-IT-2026-01" },
+  "naam": "ECM Desktop Client Installer v2026.1",
+  "aggregatieniveau": "Bestand",
+  "classificatie": "ICT Software Distributie",
+  "documentType": "SoftwarePackage",
+  "vertrouwelijkheid": "Intern",
+  "waardering": "Vernietigen na 5 jaar",
+  "checksum": { "checksumAlgoritme": "SHA-256", "checksumWaarde": "3316353820eea06dcf10c2a8f02b4b9073c366e2170dfab3d0f2e26ef1fcf587" }
+}

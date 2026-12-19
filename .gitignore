@@ -48,3 +48,6 @@ config/
 # Local FileNet credentials & proprietary IBM FileNet JARs (Jace.jar, p8cel10n.jar)
 filenet.properties
 local-repo/
+
+# Local filesystem sandbox ("speeltuin") data directory
+sandbox-data/

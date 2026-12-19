@@ -1,0 +1,10 @@
+{
+  "standard": "MDTO-1.0",
+  "identificatie": { "identificatieKenmerk": "DOC-IT-2026-02" },
+  "naam": "Release Notes v2026.1",
+  "aggregatieniveau": "Stuk",
+  "documentType": "Documentatie",
+  "vertrouwelijkheid": "Openbaar",
+  "waardering": "Vernietigen na 5 jaar",
+  "checksum": { "checksumAlgoritme": "SHA-256", "checksumWaarde": "d8ea3660ddd14870fdbf5c28e3a536b259c653aeee5aec311605ff02fd7b7d1c" }
+}

@@ -1,0 +1,267 @@
+package nl.ecm.gateway.protocol.webdav;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import io.vertx.core.buffer.Buffer;
+import io.vertx.ext.web.Router;
+import io.vertx.ext.web.RoutingContext;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.event.Observes;
+import jakarta.inject.Inject;
+import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.domain.DavException;
+import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.service.FilteringDavRepository;
+import nl.ecm.gateway.core.service.RepositoryRegistry;
+import nl.ecm.gateway.core.service.VirtualThreadExecutor;
+import nl.ecm.gateway.observability.GatewayWireTapFilter;
+import nl.ecm.gateway.protocol.http.TempFileUploadStreamer;
+import nl.ecm.gateway.protocol.webdav.xml.DavErrorWriter;
+import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
+import nl.ecm.gateway.security.SecurityAlertEmitter;
+import nl.ecm.gateway.security.WebDavAuthFilter;
+import org.jboss.logging.Logger;
+
+/**
+ * Mounts the WebDAV wire-tap filter, auth filter, MS-WDVME headers, and all discovered
+ * {@link WebDavMethodHandler} beans onto the Quarkus Vert.x {@link Router}.
+ */
+@ApplicationScoped
+public class WebDavRouterRegistrar {
+
+    private static final Logger LOG = Logger.getLogger(WebDavRouterRegistrar.class);
+
+    @Inject
+    GatewayConfig config;
+
+    @Inject
+    GatewayWireTapFilter wireTapFilter;
+
+    @Inject
+    WebDavAuthFilter authFilter;
+
+    @Inject
+    WebDavMethodRegistry registry;
+
+    @Inject
+    RepositoryRegistry repositoryRegistry;
+
+    @Inject
+    VirtualThreadExecutor virtualThreads;
+
+    @Inject
+    TempFileUploadStreamer uploadStreamer;
+
+    @Inject
+    SecurityAlertEmitter alertEmitter;
+
+    void registerRoutes(@Observes Router router) {
+        router.route("/*").order(-1000).handler(ctx -> {
+            if (isNonWebDavRoute(ctx)) {
+                ctx.next();
+                return;
+            }
+            wireTapFilter.handleWebDav(ctx);
+        });
+
+        router.route("/*").order(-900).handler(ctx -> {
+            if (isNonWebDavRoute(ctx)) {
+                ctx.next();
+                return;
+            }
+            authFilter.handle(ctx);
+        });
+
+        router.route("/*").order(-800).handler(ctx -> {
+            if (isNonWebDavRoute(ctx)) {
+                ctx.next();
+                return;
+            }
+            if (config.webdav().msWdvmeEnabled()) {
+                ctx.response().putHeader("MS-Author-Via", "DAV");
+            }
+            ctx.next();
+        });
+
+        for (WebDavMethodHandler handler : registry.allHandlers()) {
+            router.route(handler.method(), "/*").order(100).handler(ctx -> {
+                if (isNonWebDavRoute(ctx)) {
+                    ctx.next();
+                    return;
+                }
+                dispatch(ctx, handler);
+            });
+        }
+
+        LOG.infof("WebDAV Router initialized (backend=%s, auth=%s, versioning=%s, msWdvme=%s)",
+                config.backend(), config.webdav().authMode(), config.versioning().policy(), config.webdav().msWdvmeEnabled());
+    }
+
+    private void dispatch(RoutingContext ctx, WebDavMethodHandler handler) {
+        if (!requestMayHaveBody(ctx)) {
+            runOnVirtualThread(ctx, handler, Buffer.buffer(), null);
+            return;
+        }
+        if (handler.streamsRequestBody()) {
+            uploadStreamer.streamToTempFile(
+                    ctx,
+                    "ecm-webdav-put-",
+                    tempFile -> runOnVirtualThread(ctx, handler, null, tempFile),
+                    err -> sendError(ctx, DavException.internalError("Failed streaming request body", err))
+            );
+            return;
+        }
+
+        int maxXmlBytes = Math.max(4096, config.security().maxXmlBodyBytes());
+        Buffer acc = Buffer.buffer();
+        AtomicBoolean overflowed = new AtomicBoolean(false);
+        ctx.request()
+                .exceptionHandler(err -> sendError(ctx, DavException.internalError("Failed to read request body", err)))
+                .handler(chunk -> {
+                    if (overflowed.get()) {
+                        return;
+                    }
+                    if (acc.length() + chunk.length() > maxXmlBytes) {
+                        overflowed.set(true);
+                        alertEmitter.emit(
+                                SecurityAlertEmitter.AlertType.XML_BODY_TOO_LARGE,
+                                SecurityAlertEmitter.Severity.MEDIUM,
+                                ctx.get(RateLimitAndAbuseFilter.CTX_REMOTE_IP),
+                                ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
+                                ctx.request().method().name(),
+                                ctx.request().path(),
+                                "WebDAV XML body exceeded maxXmlBodyBytes=" + maxXmlBytes
+                        );
+                        sendError(ctx, new DavException(413, "XML request body exceeds limit of " + maxXmlBytes + " bytes"));
+                        return;
+                    }
+                    acc.appendBuffer(chunk);
+                })
+                .endHandler(v -> {
+                    if (overflowed.get()) {
+                        return;
+                    }
+                    if (acc.length() > 0) {
+                        wireTapFilter.recordRequestXml(ctx, acc.toString(StandardCharsets.UTF_8));
+                    }
+                    runOnVirtualThread(ctx, handler, acc, null);
+                })
+                .resume();
+    }
+
+    private void runOnVirtualThread(
+            RoutingContext ctx,
+            WebDavMethodHandler handler,
+            Buffer bufferedBody,
+            Path streamedBodyFile
+    ) {
+        virtualThreads.execute(() -> {
+            try {
+                FilteringDavRepository repo = repositoryRegistry.active();
+                if (handler.isWriteOperation() && repo.isReadOnly()) {
+                    throw DavException.forbidden(
+                            "Write operation " + handler.method().name()
+                                    + " is blocked because backend '" + repo.backendName() + "' is read-only"
+                    );
+                }
+                DavPath path = DavPath.fromEncodedUriPath(ctx.request().path());
+                GatewayPrincipal principal = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL);
+                if (principal == null) {
+                    principal = GatewayPrincipal.serviceAccount("service-account");
+                }
+                DavContext davContext = new DavContext(
+                        ctx, path, principal, repo, config, wireTapFilter, bufferedBody, streamedBodyFile
+                );
+                handler.handle(davContext);
+            } catch (DavException e) {
+                emitSecurityAlertIfRelevant(ctx, e);
+                sendError(ctx, e);
+            } catch (Exception e) {
+                LOG.errorf(e, "Unhandled error processing %s %s", ctx.request().method(), ctx.request().uri());
+                sendError(ctx, DavException.internalError(e.getMessage(), e));
+            } finally {
+                TempFileUploadStreamer.deleteQuietly(streamedBodyFile);
+            }
+        });
+    }
+
+    private void emitSecurityAlertIfRelevant(RoutingContext ctx, DavException ex) {
+        String msg = ex.getMessage() == null ? "" : ex.getMessage();
+        String ip = ctx.get(RateLimitAndAbuseFilter.CTX_REMOTE_IP);
+        String user = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME);
+        String method = ctx.request().method().name();
+        String path = ctx.request().path();
+
+        if (msg.contains("Path traversal")) {
+            alertEmitter.emit(SecurityAlertEmitter.AlertType.PATH_TRAVERSAL_ATTEMPT,
+                    SecurityAlertEmitter.Severity.HIGH, ip, user, method, path, msg);
+        } else if (msg.contains("URL fragment")) {
+            alertEmitter.emit(SecurityAlertEmitter.AlertType.URL_FRAGMENT_REJECTED,
+                    SecurityAlertEmitter.Severity.MEDIUM, ip, user, method, path, msg);
+        } else if (msg.contains("Cross-origin Destination")) {
+            alertEmitter.emit(SecurityAlertEmitter.AlertType.CROSS_ORIGIN_DESTINATION_BLOCKED,
+                    SecurityAlertEmitter.Severity.HIGH, ip, user, method, path, msg);
+        }
+    }
+
+    private void sendError(RoutingContext ctx, DavException ex) {
+        if (ctx.response().ended()) {
+            return;
+        }
+        wireTapFilter.recordError(ctx, ex.getMessage());
+        if (ex.preconditionElement() != null && !ex.preconditionElement().isBlank()) {
+            String xml = DavErrorWriter.writePreconditionError(ex.preconditionElement(), ex.getMessage());
+            wireTapFilter.recordResponseXml(ctx, xml);
+            byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
+            var response = ctx.response()
+                    .setStatusCode(ex.statusCode())
+                    .putHeader("Content-Type", "application/xml; charset=utf-8")
+                    .putHeader("Content-Length", String.valueOf(bytes.length));
+            if (ex.statusCode() == 403 && ex.getMessage() != null && !ex.getMessage().isBlank()) {
+                response.putHeader("X-ECM-Deny-Reason", sanitizeHeader(ex.getMessage()));
+            }
+            response.end(Buffer.buffer(bytes));
+            return;
+        }
+        String message = ex.getMessage() == null ? "" : ex.getMessage();
+        var response = ctx.response()
+                .setStatusCode(ex.statusCode())
+                .putHeader("Content-Type", "text/plain; charset=utf-8");
+        if (ex.statusCode() == 403 && !message.isBlank()) {
+            response.putHeader("X-ECM-Deny-Reason", sanitizeHeader(message));
+        }
+        response.end(message);
+    }
+
+    private static String sanitizeHeader(String raw) {
+        return raw.replaceAll("[\\r\\n]+", " ").replaceAll("[^\\x20-\\x7E]", "?");
+    }
+
+    private static boolean requestMayHaveBody(RoutingContext ctx) {
+        if (ctx.request().isEnded()) {
+            return false;
+        }
+        String transferEncoding = ctx.request().getHeader("Transfer-Encoding");
+        if (transferEncoding != null && !transferEncoding.isBlank()) {
+            return true;
+        }
+        String contentLength = ctx.request().getHeader("Content-Length");
+        if (contentLength == null || contentLength.isBlank()) {
+            return false;
+        }
+        try {
+            return Long.parseLong(contentLength.trim()) > 0L;
+        } catch (NumberFormatException e) {
+            return true;
+        }
+    }
+
+    private static boolean isNonWebDavRoute(RoutingContext ctx) {
+        String p = ctx.request().path();
+        return p != null && ("/q".equals(p) || p.startsWith("/q/")
+                || "/wopi".equals(p) || p.startsWith("/wopi/"));
+    }
+}

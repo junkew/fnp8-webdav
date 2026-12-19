@@ -1,0 +1,160 @@
+package nl.ecm.gateway.backend.filenet;
+
+import java.io.InputStream;
+import java.time.Instant;
+import java.util.Date;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+
+import com.filenet.api.collection.ContentElementList;
+import com.filenet.api.constants.PropertyState;
+import com.filenet.api.core.ContentTransfer;
+import com.filenet.api.core.Document;
+import com.filenet.api.core.Factory;
+import com.filenet.api.core.Folder;
+import com.filenet.api.core.ObjectStore;
+import com.filenet.api.property.Properties;
+import com.filenet.api.property.Property;
+import jakarta.enterprise.context.ApplicationScoped;
+import nl.ecm.gateway.core.domain.DavCollection;
+import nl.ecm.gateway.core.domain.DavDocument;
+import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.domain.DavPropertyName;
+
+/**
+ * Pure mapper translating FileNet P8 CE API {@link Folder} and {@link Document} objects into
+ * backend-agnostic gateway domain nodes, ETags, content transfers, and scalar properties.
+ */
+@ApplicationScoped
+public class FileNetNodeMapper {
+
+    public static final String FILENET_NAMESPACE = "urn:filenet:p8:props";
+
+    private static final Set<String> SYSTEM_SKIP_PROPS = Set.of(
+            "Id", "Name", "DateCreated", "DateLastModified", "ContentSize",
+            "MimeType", "MajorVersionNumber", "MinorVersionNumber", "IsReserved",
+            "IsCurrentVersion", "VersionSeries", "ContentElements", "Permissions"
+    );
+
+    public DavCollection toCollection(DavPath path, Folder folder) {
+        String id = String.valueOf(folder.get_Id());
+        Instant created = toInstant(folder.get_DateCreated());
+        Instant modified = folder.get_DateLastModified() != null ? toInstant(folder.get_DateLastModified()) : created;
+        String display = path.isRoot() ? "/" : safeString(folder.get_FolderName(), path.name());
+        String etag = "\"" + id + "-" + modified.toEpochMilli() + "\"";
+        return new DavCollection(path, id, display, created, modified, etag, extractScalarProps(folder.getProperties()));
+    }
+
+    public DavDocument toDocument(DavPath path, String containmentName, Document doc) {
+        String id = String.valueOf(doc.get_Id());
+        Instant created = toInstant(doc.get_DateCreated());
+        Instant modified = toInstant(doc.get_DateLastModified());
+        long size = doc.get_ContentSize() != null ? doc.get_ContentSize().longValue() : 0L;
+        String mime = safeString(doc.get_MimeType(), "application/octet-stream");
+        int major = doc.get_MajorVersionNumber() != null ? doc.get_MajorVersionNumber() : 1;
+        int minor = doc.get_MinorVersionNumber() != null ? doc.get_MinorVersionNumber() : 0;
+        boolean reserved = Boolean.TRUE.equals(doc.get_IsReserved());
+        return new DavDocument(
+                path,
+                id,
+                containmentName,
+                mime,
+                size,
+                created,
+                modified,
+                buildDocumentEtag(doc),
+                major + "." + minor,
+                reserved,
+                extractScalarProps(doc.getProperties())
+        );
+    }
+
+    /**
+     * Resolves a Dynamic RCR head (which points to the latest Released Major version) to the
+     * actual {@code CurrentVersion} when newer In-Process Minor versions exist.
+     */
+    public Document resolveCurrentVersion(ObjectStore os, Document doc) {
+        if (Boolean.TRUE.equals(doc.get_IsCurrentVersion())) {
+            return doc;
+        }
+        Document current = (Document) doc.get_CurrentVersion();
+        return current != null ? Factory.Document.fetchInstance(os, current.get_Id(), null) : doc;
+    }
+
+    public Document resolveReadableDocument(Document doc) {
+        if (Boolean.TRUE.equals(doc.get_IsReserved())) {
+            try {
+                Document res = (Document) doc.get_Reservation();
+                if (res != null && findFirstContentTransfer(res) != null) {
+                    return res;
+                }
+            } catch (Exception ignore) {
+            }
+        }
+        return doc;
+    }
+
+    public ContentTransfer findFirstContentTransfer(Document doc) {
+        ContentElementList elements = doc.get_ContentElements();
+        if (elements == null || elements.isEmpty()) {
+            return null;
+        }
+        Iterator<?> it = elements.iterator();
+        while (it.hasNext()) {
+            Object el = it.next();
+            if (el instanceof ContentTransfer ct) {
+                return ct;
+            }
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public void attachContent(Document doc, InputStream stream, String mimeType, String fileName) {
+        ContentElementList cel = Factory.ContentElement.createList();
+        ContentTransfer ct = Factory.ContentTransfer.createInstance();
+        ct.setCaptureSource(stream);
+        ct.set_ContentType(mimeType);
+        ct.set_RetrievalName(fileName);
+        cel.add(ct);
+        doc.set_ContentElements(cel);
+        doc.set_MimeType(mimeType);
+    }
+
+    public String buildDocumentEtag(Document doc) {
+        int major = doc.get_MajorVersionNumber() != null ? doc.get_MajorVersionNumber() : 0;
+        int minor = doc.get_MinorVersionNumber() != null ? doc.get_MinorVersionNumber() : 0;
+        long size = doc.get_ContentSize() != null ? doc.get_ContentSize().longValue() : 0L;
+        return "\"" + doc.get_Id() + "-" + major + "." + minor + "-" + size + "\"";
+    }
+
+    public Instant toInstant(Date d) {
+        return d == null ? Instant.EPOCH : d.toInstant();
+    }
+
+    public String safeString(String v, String fallback) {
+        return (v == null || v.isBlank()) ? fallback : v;
+    }
+
+    private Map<DavPropertyName, String> extractScalarProps(Properties props) {
+        Map<DavPropertyName, String> out = new LinkedHashMap<>();
+        Iterator<?> it = props.iterator();
+        while (it.hasNext()) {
+            Property p = (Property) it.next();
+            String name = p.getPropertyName();
+            if (SYSTEM_SKIP_PROPS.contains(name) || p.getState() != PropertyState.VALUE) {
+                continue;
+            }
+            try {
+                Object val = p.getObjectValue();
+                if (val instanceof String || val instanceof Number || val instanceof Boolean || val instanceof Date) {
+                    out.put(new DavPropertyName(FILENET_NAMESPACE, name), String.valueOf(val));
+                }
+            } catch (Exception ignore) {
+            }
+        }
+        return out;
+    }
+}
