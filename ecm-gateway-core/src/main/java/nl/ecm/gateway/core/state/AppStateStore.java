@@ -1,6 +1,7 @@
 package nl.ecm.gateway.core.state;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -60,4 +61,15 @@ public interface AppStateStore {
     UserSubscription saveSubscription(UserSubscription subscription);
 
     boolean removeSubscription(String userId, String nodePath);
+
+    // --- Backend-Agnostic Node Metadata & Folder Write-Policy Overlay (for FileNet/OpenText without schema edits) ---
+    default Map<String, String> findNodeMetadata(DavPath path) {
+        return Map.of();
+    }
+
+    default void saveNodeMetadata(DavPath path, Map<String, String> properties) {
+    }
+
+    default void deleteNodeMetadata(DavPath path) {
+    }
 }

@@ -270,6 +270,104 @@ public class FileSystemAppStateStore implements AppStateStore {
         }
     }
 
+    @Override
+    public Map<String, String> findNodeMetadata(DavPath path) {
+        if (path == null) {
+            return Map.of();
+        }
+        lock.readLock().lock();
+        try {
+            Map<String, Map<String, String>> all = readNodeMetadataInternal();
+            Map<String, String> entry = all.get(path.value());
+            return entry == null ? Map.of() : Map.copyOf(entry);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public void saveNodeMetadata(DavPath path, Map<String, String> properties) {
+        if (path == null) {
+            return;
+        }
+        lock.writeLock().lock();
+        try {
+            Map<String, Map<String, String>> all = readNodeMetadataInternal();
+            if (properties == null || properties.isEmpty()) {
+                all.remove(path.value());
+            } else {
+                all.put(path.value(), new LinkedHashMap<>(properties));
+            }
+            writeNodeMetadataInternal(all);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public void deleteNodeMetadata(DavPath path) {
+        if (path == null) {
+            return;
+        }
+        lock.writeLock().lock();
+        try {
+            Map<String, Map<String, String>> all = readNodeMetadataInternal();
+            String prefix = path.value();
+            boolean changed = all.remove(prefix) != null;
+            if (!"/".equals(prefix)) {
+                String childPrefix = prefix + "/";
+                changed |= all.entrySet().removeIf(e -> e.getKey().startsWith(childPrefix));
+            }
+            if (changed) {
+                writeNodeMetadataInternal(all);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private Map<String, Map<String, String>> readNodeMetadataInternal() {
+        Path file = rootDir().resolve("node-metadata.json");
+        Map<String, Map<String, String>> map = new LinkedHashMap<>();
+        if (!Files.isRegularFile(file)) {
+            return map;
+        }
+        try {
+            String raw = Files.readString(file, StandardCharsets.UTF_8).trim();
+            if (raw.isEmpty()) {
+                return map;
+            }
+            JsonObject root = new JsonObject(raw);
+            for (String pathKey : root.fieldNames()) {
+                JsonObject propsObj = root.getJsonObject(pathKey);
+                if (propsObj != null) {
+                    Map<String, String> props = new LinkedHashMap<>();
+                    for (String k : propsObj.fieldNames()) {
+                        String v = propsObj.getString(k);
+                        if (v != null) {
+                            props.put(k, v);
+                        }
+                    }
+                    map.put(pathKey, props);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return map;
+    }
+
+    private void writeNodeMetadataInternal(Map<String, Map<String, String>> map) {
+        JsonObject root = new JsonObject();
+        for (Map.Entry<String, Map<String, String>> entry : map.entrySet()) {
+            JsonObject obj = new JsonObject();
+            for (Map.Entry<String, String> prop : entry.getValue().entrySet()) {
+                obj.put(prop.getKey(), prop.getValue());
+            }
+            root.put(entry.getKey(), obj);
+        }
+        writeAtomic(rootDir().resolve("node-metadata.json"), root.encodePrettily());
+    }
+
     private Path rootDir() {
         if (rootDirOverride != null) {
             return rootDirOverride;

@@ -19,6 +19,8 @@ import nl.ecm.gateway.core.port.MetadataEnricher;
 import nl.ecm.gateway.core.port.NamingConventionRule;
 import nl.ecm.gateway.core.port.NodeVisibilityPolicy;
 import nl.ecm.gateway.core.port.NodeWritePolicy;
+import nl.ecm.gateway.core.state.AppStateStore;
+import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import org.jboss.logging.Logger;
 
 /**
@@ -58,6 +60,9 @@ public class RepositoryRegistry {
 
     @Inject
     ShortLivedPathAliasCache aliasCache;
+
+    @Inject
+    AppStateStoreRegistry stateStoreRegistry;
 
     private final Map<String, DavRepository> byNameOrAlias = new LinkedHashMap<>();
     private final List<NodeVisibilityPolicy> visibilityPolicies = new ArrayList<>();
@@ -105,13 +110,19 @@ public class RepositoryRegistry {
                     "Unsupported gateway.backend='" + config.backend() + "'. Discovered backends: " + byNameOrAlias.keySet()
             );
         }
+        AppStateStore overlayStore = (stateStoreRegistry != null
+                && !"memory".equalsIgnoreCase(raw.backendName())
+                && !"filesystem".equalsIgnoreCase(raw.backendName()))
+                ? stateStoreRegistry.active()
+                : null;
         return new FilteringDavRepository(
                 raw,
                 visibilityPolicies,
                 writePolicies,
                 namingRules,
                 metadataEnrichers,
-                aliasCache
+                aliasCache,
+                overlayStore
         );
     }
 

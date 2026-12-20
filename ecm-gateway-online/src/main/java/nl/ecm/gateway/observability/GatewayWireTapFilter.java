@@ -273,8 +273,11 @@ public class GatewayWireTapFilter {
         if (q >= 0) {
             lower = lower.substring(0, q);
         }
-        int slash = lower.lastIndexOf('/');
-        String name = slash >= 0 ? lower.substring(slash + 1) : lower;
+        String trimmed = lower.endsWith("/") && lower.length() > 1
+                ? lower.substring(0, lower.length() - 1)
+                : lower;
+        int slash = trimmed.lastIndexOf('/');
+        String name = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
         return "desktop.ini".equals(name)
                 || "thumbs.db".equals(name)
                 || "folder.jpg".equals(name)
@@ -282,6 +285,8 @@ public class GatewayWireTapFilter {
                 || "favicon.ico".equals(name)
                 || "autorun.inf".equals(name)
                 || ".ds_store".equals(name)
+                || ".duckversions".equals(name)
+                || "vault.uvf".equals(name)
                 || name.startsWith("._");
     }
 

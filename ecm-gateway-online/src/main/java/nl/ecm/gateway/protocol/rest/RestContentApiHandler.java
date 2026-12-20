@@ -16,6 +16,7 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.backend.filenet.FileNetCbrOpenSearchSetup;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
@@ -34,6 +35,7 @@ import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
+import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.GatewaySearchService;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
@@ -63,6 +65,12 @@ public class RestContentApiHandler {
 
     @Inject
     GatewayMetrics metrics;
+
+    @Inject
+    EcmOpenSearchIndexer openSearchIndexer;
+
+    @Inject
+    FileNetCbrOpenSearchSetup fileNetCbrSetup;
 
     @Inject
     EffectivePermissionEvaluator permissionEvaluator;
@@ -160,6 +168,63 @@ public class RestContentApiHandler {
         RestApiRouterRegistrar.sendJson(ctx, 200, json);
     }
 
+    public void reindexOpenSearch(RoutingContext ctx, GatewayPrincipal principal) {
+        DavPath root = parsePathParam(ctx, "/");
+        JsonObject summary = openSearchIndexer.reindexTree(principal, root);
+        int status = Boolean.TRUE.equals(summary.getBoolean("ok")) ? 200 : 400;
+        RestApiRouterRegistrar.sendJson(ctx, status, summary);
+    }
+
+    public void fileNetCbrStatus(RoutingContext ctx, GatewayPrincipal principal) {
+        JsonObject status = fileNetCbrSetup.inspectStatus(principal);
+        RestApiRouterRegistrar.sendJson(ctx, 200, status);
+    }
+
+    public void setupFileNetCbr(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
+        List<String> nodes = new java.util.ArrayList<>();
+        JsonArray nodesArr = body.getJsonArray("clusterNodes");
+        if (nodesArr != null) {
+            for (int i = 0; i < nodesArr.size(); i++) {
+                String n = nodesArr.getString(i);
+                if (n != null && !n.isBlank()) {
+                    nodes.add(n.trim());
+                }
+            }
+        }
+        List<String> analyzers = new java.util.ArrayList<>();
+        JsonArray anArr = body.getJsonArray("analyzers");
+        if (anArr != null) {
+            for (int i = 0; i < anArr.size(); i++) {
+                String a = anArr.getString(i);
+                if (a != null && !a.isBlank()) {
+                    analyzers.add(a.trim());
+                }
+            }
+        }
+        if (analyzers.isEmpty()) {
+            analyzers = List.of("dutch", "english", "simple");
+        }
+        boolean isProd = LaunchMode.current() == LaunchMode.NORMAL;
+        FileNetCbrOpenSearchSetup.CbrSetupRequest req = new FileNetCbrOpenSearchSetup.CbrSetupRequest(
+                body.getString("clusterDisplayName", "OpenSearch-Cluster"),
+                nodes,
+                body.getString("principal", "admin"),
+                body.getString("credential", ""),
+                body.getBoolean("sslEnabled", true),
+                body.getBoolean("validateServerCertificate", isProd),
+                body.getBoolean("validateCertificateHost", isProd),
+                body.getString("indexAreaName", "ES_IA"),
+                body.getInteger("shards", 1),
+                body.getInteger("replicas", 0),
+                analyzers,
+                body.getBoolean("enableDocumentClass", true),
+                body.getBoolean("enableFolderClass", false),
+                body.getBoolean("submitInitialIndexJob", true)
+        );
+        JsonObject res = fileNetCbrSetup.configureOpenSearchCbr(principal, req);
+        RestApiRouterRegistrar.sendJson(ctx, 200, res);
+    }
+
     public void listChildren(RoutingContext ctx, GatewayPrincipal principal) {
         DavPath path = parsePathParam(ctx, "/");
         int offset = parseIntParam(ctx, "offset", 0, 0, 100_000);
@@ -218,6 +283,7 @@ public class RestContentApiHandler {
 
         DavPath target = parentPath.resolve(name.trim());
         DavCollection created = repositoryRegistry.active().createCollection(principal, target);
+        openSearchIndexer.indexNodeAsync(principal, created.path());
         RestApiRouterRegistrar.sendJson(ctx, 201, new JsonObject()
                 .put("ok", true)
                 .put("node", serializeNode(created, permissionEvaluator.evaluate(principal, created.path()), roleIndex())));
@@ -274,6 +340,7 @@ public class RestContentApiHandler {
                     principal, path, in, length, contentType, null
             );
         }
+        openSearchIndexer.indexNodeAsync(principal, saved.path());
         RestApiRouterRegistrar.sendJson(ctx, 201, new JsonObject()
                 .put("ok", true)
                 .put("node", serializeNode(saved, permissionEvaluator.evaluate(principal, saved.path()), roleIndex())));
@@ -290,6 +357,7 @@ public class RestContentApiHandler {
         enforceIfEnabled(perms, EcmCapability.NODE_TRASH_RESTORE, isFolder);
 
         repo.delete(principal, path);
+        openSearchIndexer.deleteNodeAsync(path);
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject().put("ok", true).put("deleted", path.value()));
     }
 

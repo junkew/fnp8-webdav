@@ -1,0 +1,416 @@
+package nl.ecm.gateway.core.search;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HexFormat;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
+import jakarta.inject.Inject;
+import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.domain.DavContentStream;
+import nl.ecm.gateway.core.domain.DavDocument;
+import nl.ecm.gateway.core.domain.DavNode;
+import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.domain.DavPropertyName;
+import nl.ecm.gateway.core.domain.FolderWritePolicy;
+import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.port.NativeAclSyncPort;
+import nl.ecm.gateway.core.rbac.AclAssignment;
+import nl.ecm.gateway.core.rbac.NodeAcl;
+import nl.ecm.gateway.core.service.FilteringDavRepository;
+import nl.ecm.gateway.core.service.RepositoryRegistry;
+import nl.ecm.gateway.core.service.VirtualThreadExecutor;
+import nl.ecm.gateway.core.state.AppStateStoreRegistry;
+import org.jboss.logging.Logger;
+
+/**
+ * Indexes ECM folders and documents (including IBM FileNet P8 5.7 native {@code AccessPermission}
+ * ACLs via {@link NativeAclSyncPort} and full-text content via {@link DocumentTextExtractor})
+ * into OpenSearch so {@code /api/v1/search} and OpenSearch Dashboards enforce real Document-Level
+ * Security (DLS) and Field-Level Security (FLS).
+ */
+@ApplicationScoped
+public class EcmOpenSearchIndexer {
+
+    private static final Logger LOG = Logger.getLogger(EcmOpenSearchIndexer.class);
+    private static final int MAX_REINDEX_NODES = 50_000;
+
+    @Inject
+    GatewayConfig config;
+
+    @Inject
+    OpenSearchClient openSearch;
+
+    @Inject
+    RepositoryRegistry repositoryRegistry;
+
+    @Inject
+    AppStateStoreRegistry stateStoreRegistry;
+
+    @Inject
+    Instance<NativeAclSyncPort> nativeAclPorts;
+
+    @Inject
+    VirtualThreadExecutor virtualThreads;
+
+    /**
+     * Full or subtree crawl &amp; idempotent index into OpenSearch ({@code ecm-documents}).
+     */
+    public JsonObject reindexTree(GatewayPrincipal principal, DavPath rootPath) {
+        if (!openSearch.isEnabled()) {
+            return new JsonObject()
+                    .put("ok", false)
+                    .put("error", "OpenSearch integration is disabled (set gateway.opensearch.enabled=true)");
+        }
+        long startNs = System.nanoTime();
+        openSearch.ensureIndex();
+
+        FilteringDavRepository repo = repositoryRegistry.active();
+        Optional<NativeAclSyncPort> nativeAcl = findNativeAclPort(repo.backendName());
+        DavPath root = rootPath == null ? DavPath.ROOT : rootPath;
+
+        int foldersIndexed = 0;
+        int documentsIndexed = 0;
+        int errors = 0;
+        int visited = 0;
+
+        Deque<DavPath> queue = new ArrayDeque<>();
+        queue.add(root);
+
+        while (!queue.isEmpty() && visited < MAX_REINDEX_NODES) {
+            DavPath current = queue.poll();
+            Optional<DavNode> nodeOpt;
+            try {
+                nodeOpt = repo.find(principal, current);
+            } catch (Exception e) {
+                errors++;
+                continue;
+            }
+            if (nodeOpt.isEmpty()) {
+                continue;
+            }
+            DavNode node = nodeOpt.get();
+            if (isVirtualGeneratedFile(node)) {
+                continue;
+            }
+            visited++;
+
+            if (!current.isRoot()) {
+                try {
+                    boolean indexed = indexSingleNode(principal, repo, nativeAcl, node);
+                    if (indexed) {
+                        if (node.isCollection()) {
+                            foldersIndexed++;
+                        } else {
+                            documentsIndexed++;
+                        }
+                    } else {
+                        errors++;
+                    }
+                } catch (Exception e) {
+                    errors++;
+                    LOG.warnf("Failed indexing %s into OpenSearch: %s", current, e.getMessage());
+                }
+            }
+
+            if (node.isCollection()) {
+                try {
+                    for (DavNode child : repo.listChildren(principal, current)) {
+                        if (!isVirtualGeneratedFile(child)) {
+                            queue.add(child.path());
+                        }
+                    }
+                } catch (Exception e) {
+                    errors++;
+                    LOG.warnf("Failed listing children of %s during OpenSearch reindex: %s", current, e.getMessage());
+                }
+            }
+        }
+
+        openSearch.refreshIndex();
+        long durationMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+        LOG.infof("OpenSearch reindex complete (backend=%s, root=%s, index=%s, folders=%d, documents=%d, errors=%d, ms=%d)",
+                repo.backendName(), root.value(), openSearch.indexName(), foldersIndexed, documentsIndexed, errors, durationMs);
+
+        return new JsonObject()
+                .put("ok", true)
+                .put("backend", repo.backendName())
+                .put("indexName", openSearch.indexName())
+                .put("rootPath", root.value())
+                .put("foldersIndexed", foldersIndexed)
+                .put("documentsIndexed", documentsIndexed)
+                .put("errors", errors)
+                .put("durationMs", durationMs);
+    }
+
+    /**
+     * Best-effort asynchronous incremental indexing hook for live PUT/MKCOL/ACL updates.
+     */
+    public void indexNodeAsync(GatewayPrincipal principal, DavPath path) {
+        if (!openSearch.isEnabled() || path == null || path.isRoot()) {
+            return;
+        }
+        virtualThreads.execute(() -> {
+            try {
+                FilteringDavRepository repo = repositoryRegistry.active();
+                Optional<DavNode> node = repo.find(principal, path);
+                if (node.isPresent() && !isVirtualGeneratedFile(node.get())) {
+                    indexSingleNode(principal, repo, findNativeAclPort(repo.backendName()), node.get());
+                }
+            } catch (Exception e) {
+                LOG.debugf("Async OpenSearch index skipped for %s: %s", path, e.getMessage());
+            }
+        });
+    }
+
+    public void deleteNodeAsync(DavPath path) {
+        if (!openSearch.isEnabled() || path == null || path.isRoot()) {
+            return;
+        }
+        virtualThreads.execute(() -> openSearch.deleteByPath(path));
+    }
+
+    private boolean indexSingleNode(
+            GatewayPrincipal principal,
+            FilteringDavRepository repo,
+            Optional<NativeAclSyncPort> nativeAclPort,
+            DavNode node
+    ) {
+        Set<String> allowedPrincipals = new LinkedHashSet<>();
+        Set<String> allowedGroups = new LinkedHashSet<>();
+        Set<String> deniedPrincipals = new LinkedHashSet<>();
+
+        // 1. Extract native IBM FileNet P8 AccessPermissions (ALLOW/DENY) when available
+        boolean hadNativeAcl = false;
+        if (nativeAclPort.isPresent()) {
+            try {
+                JsonObject nativeAcl = nativeAclPort.get().inspectNativeAcl(principal, node.path());
+                JsonArray perms = nativeAcl.getJsonArray("permissions", new JsonArray());
+                for (int i = 0; i < perms.size(); i++) {
+                    JsonObject p = perms.getJsonObject(i);
+                    if (p == null) {
+                        continue;
+                    }
+                    hadNativeAcl = true;
+                    String grantee = p.getString("granteeName", "");
+                    String granteeType = p.getString("granteeType", "");
+                    String accessType = p.getString("accessType", "");
+                    int mask = p.getInteger("accessMask", 0);
+                    // FileNet AccessRight.READ (131073) or VIEW_CONTENT (1) or READ_ACL (131072)
+                    boolean hasRead = (mask & 1) != 0 || (mask & 2) != 0 || mask > 0;
+                    if (!hasRead || grantee.isBlank()) {
+                        continue;
+                    }
+                    boolean isDeny = accessType.toUpperCase(Locale.ROOT).contains("DENY");
+                    classifyGrantee(grantee, granteeType, isDeny, allowedPrincipals, allowedGroups, deniedPrincipals);
+                }
+            } catch (Exception e) {
+                LOG.debugf("Could not inspect native FileNet ACL for %s: %s", node.path(), e.getMessage());
+            }
+        }
+
+        // 2. Also include Gateway AppStateStore RBAC ACL assignments on this path/ancestors
+        if (stateStoreRegistry != null) {
+            DavPath cursor = node.path();
+            int guard = 0;
+            while (cursor != null && guard++ < 16) {
+                Optional<NodeAcl> aclOpt = stateStoreRegistry.active().findNodeAcl(cursor);
+                if (aclOpt.isPresent()) {
+                    for (AclAssignment a : aclOpt.get().localAssignments()) {
+                        if (a.granteeType() == AclAssignment.GranteeType.GROUP) {
+                            addGroupVariants(a.grantee(), allowedGroups);
+                        } else {
+                            allowedPrincipals.add("user:" + extractShortName(a.grantee()));
+                        }
+                    }
+                    if (!aclOpt.get().inheritFromParent()) {
+                        break;
+                    }
+                }
+                if (cursor.isRoot()) {
+                    break;
+                }
+                cursor = cursor.parent();
+            }
+        }
+
+        // Fallback when no explicit ACL was retrieved (e.g. filesystem sandbox): allow authenticated users
+        if (!hadNativeAcl && allowedPrincipals.isEmpty() && allowedGroups.isEmpty()) {
+            allowedPrincipals.add("#AUTHENTICATED-USERS");
+        }
+
+        // 3. Extract document full-text content safely (capped by maxTextExtractBytes)
+        String extractedText = "";
+        if (node instanceof DavDocument doc && doc.contentLength() > 0) {
+            long cap = config != null && config.opensearch() != null
+                    ? config.opensearch().maxTextExtractBytes()
+                    : 10 * 1024 * 1024L;
+            try (DavContentStream stream = repo.openContent(principal, node.path())) {
+                extractedText = DocumentTextExtractor.extract(
+                        doc.displayName(), doc.contentType(), stream.stream(), cap
+                );
+            } catch (Exception e) {
+                LOG.debugf("Skipped text extraction for %s: %s", node.path(), e.getMessage());
+            }
+        }
+
+        // 4. Build OpenSearch document matching roles.yml DLS/FLS schema
+        Map<DavPropertyName, String> props = node.customProperties() == null ? Map.of() : node.customProperties();
+        String owner = findProp(props, "Owner");
+        String creator = findProp(props, "Creator");
+        if (owner != null && !owner.isBlank()) {
+            allowedPrincipals.add("user:" + extractShortName(owner));
+        }
+
+        JsonObject docJson = new JsonObject()
+                .put("id", node.id())
+                .put("path", node.path().value())
+                .put("parentPath", node.path().parent().value())
+                .put("name", node.displayName())
+                .put("nodeType", node.isCollection() ? "folder" : "document")
+                .put("backend", repo.backendName())
+                .put("lastModifiedAt", (node.lastModifiedAt() == null ? Instant.now() : node.lastModifiedAt()).toString())
+                .put("allowed_principals", toJsonArray(allowedPrincipals))
+                .put("allowed_groups", toJsonArray(allowedGroups))
+                .put("denied_principals", toJsonArray(deniedPrincipals));
+
+        if (node instanceof DavDocument doc) {
+            docJson.put("contentType", doc.contentType())
+                    .put("sizeBytes", doc.contentLength())
+                    .put("versionLabel", doc.versionLabel());
+        } else {
+            docJson.put("contentType", "")
+                    .put("sizeBytes", 0L)
+                    .put("versionLabel", "");
+        }
+
+        putIfNonBlank(docJson, "owner", owner);
+        putIfNonBlank(docJson, "creator", creator);
+        putIfNonBlank(docJson, "zaakNummer", findProp(props, "ZaakNummer"));
+        putIfNonBlank(docJson, "documentType", findProp(props, "DocumentType"));
+        putIfNonBlank(docJson, "vertrouwelijkheid", findProp(props, "Vertrouwelijkheid"));
+        putIfNonBlank(docJson, "documentStatus", findProp(props, "DocumentStatus"));
+        putIfNonBlank(docJson, "folderType", findProp(props, "folderType"));
+        if (!extractedText.isBlank()) {
+            docJson.put("content_text", extractedText);
+        }
+
+        String docId = stableDocId(repo.backendName(), node);
+        return openSearch.indexDocument(docId, docJson);
+    }
+
+    private static void classifyGrantee(
+            String grantee,
+            String granteeType,
+            boolean isDeny,
+            Set<String> allowedPrincipals,
+            Set<String> allowedGroups,
+            Set<String> deniedPrincipals
+    ) {
+        String trimmed = grantee.trim();
+        if (trimmed.equalsIgnoreCase("#AUTHENTICATED-USERS") || trimmed.toUpperCase(Locale.ROOT).startsWith("#REALM-USERS")) {
+            if (!isDeny) {
+                allowedPrincipals.add("#AUTHENTICATED-USERS");
+            }
+            return;
+        }
+        String shortName = extractShortName(trimmed);
+        if (shortName.isBlank()) {
+            return;
+        }
+        boolean isGroup = granteeType != null && granteeType.toUpperCase(Locale.ROOT).contains("GROUP");
+        if (!isGroup && trimmed.toLowerCase(Locale.ROOT).contains("ou=groups")) {
+            isGroup = true;
+        }
+        if (isDeny) {
+            deniedPrincipals.add((isGroup ? "group:" : "user:") + shortName);
+        } else if (isGroup) {
+            addGroupVariants(shortName, allowedGroups);
+        } else {
+            allowedPrincipals.add("user:" + shortName);
+        }
+    }
+
+    private static void addGroupVariants(String rawGroup, Set<String> out) {
+        String shortName = extractShortName(rawGroup);
+        if (!shortName.isBlank()) {
+            out.add(shortName);
+            out.add("/" + shortName);
+        }
+    }
+
+    private static String extractShortName(String dnOrName) {
+        String s = dnOrName.trim();
+        if (s.startsWith("/")) {
+            s = s.substring(1);
+        }
+        if (s.regionMatches(true, 0, "cn=", 0, 3)) {
+            int comma = s.indexOf(',');
+            return comma > 3 ? s.substring(3, comma).trim() : s.substring(3).trim();
+        }
+        int at = s.indexOf('@');
+        if (at > 0) {
+            return s.substring(0, at).trim();
+        }
+        return s;
+    }
+
+    private Optional<NativeAclSyncPort> findNativeAclPort(String backendName) {
+        if (nativeAclPorts == null || backendName == null) {
+            return Optional.empty();
+        }
+        for (NativeAclSyncPort port : nativeAclPorts) {
+            if (port.backendName().equalsIgnoreCase(backendName)) {
+                return Optional.of(port);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static String findProp(Map<DavPropertyName, String> props, String localName) {
+        for (Map.Entry<DavPropertyName, String> e : props.entrySet()) {
+            if (e.getKey() != null && localName.equalsIgnoreCase(e.getKey().localName()) && e.getValue() != null) {
+                return e.getValue();
+            }
+        }
+        return null;
+    }
+
+    private static void putIfNonBlank(JsonObject target, String key, String value) {
+        if (value != null && !value.isBlank()) {
+            target.put(key, value.trim());
+        }
+    }
+
+    private static JsonArray toJsonArray(Set<String> values) {
+        JsonArray arr = new JsonArray();
+        values.forEach(arr::add);
+        return arr;
+    }
+
+    private static boolean isVirtualGeneratedFile(DavNode node) {
+        return node.customProperties() != null
+                && "true".equalsIgnoreCase(node.customProperties().get(FolderWritePolicy.PROP_INTERNAL_VIRTUAL_INFO));
+    }
+
+    private static String stableDocId(String backend, DavNode node) {
+        String seed = backend + ":" + (node.id() != null && !node.id().isBlank() ? node.id() : node.path().value());
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(seed.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest).substring(0, 32);
+        } catch (Exception e) {
+            return Integer.toHexString(seed.hashCode());
+        }
+    }
+}

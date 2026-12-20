@@ -3,8 +3,10 @@ package nl.ecm.gateway.backend.filenet;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.filenet.api.collection.FolderSet;
 import com.filenet.api.collection.IndependentObjectSet;
@@ -14,11 +16,13 @@ import com.filenet.api.query.SearchSQL;
 import com.filenet.api.query.SearchScope;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.domain.SearchHit;
 import nl.ecm.gateway.core.domain.SearchResult;
 import nl.ecm.gateway.core.port.NodeSearchPort;
+import org.jboss.logging.Logger;
 
 /**
  * Native IBM FileNet P8 5.7 CPE {@link SearchSQL} + {@link SearchScope} implementation of
@@ -31,7 +35,11 @@ import nl.ecm.gateway.core.port.NodeSearchPort;
 @ApplicationScoped
 public class FileNetSearchAdapter implements NodeSearchPort {
 
+    private static final Logger LOG = Logger.getLogger(FileNetSearchAdapter.class);
     private static final int QUERY_TIME_LIMIT_SECONDS = 10;
+
+    @Inject
+    GatewayConfig config;
 
     @Inject
     FileNetExecutionBridge bridge;
@@ -91,49 +99,95 @@ public class FileNetSearchAdapter implements NodeSearchPort {
             }
 
             if (wantDocuments && found.size() < cappedLimit) {
-                int remaining = cappedLimit - found.size();
-                SearchSQL docSql = buildDocumentSearchSql(safeTerm, fnFolderScope, remaining);
-                IndependentObjectSet dSet = scope.fetchObjects(docSql, remaining, null, Boolean.FALSE);
-                Iterator<?> it = dSet.iterator();
-                while (it.hasNext() && found.size() < cappedLimit) {
-                    Object item = it.next();
-                    if (item instanceof Document doc) {
-                        String title = doc.get_Name() != null ? doc.get_Name() : "document";
-                        String folderPath = resolveFirstParentPath(doc);
-                        DavPath docPath = DavPath.of(folderPath).resolve(title);
-                        String verLabel = (doc.get_MajorVersionNumber() != null ? doc.get_MajorVersionNumber() : 1)
-                                + "." + (doc.get_MinorVersionNumber() != null ? doc.get_MinorVersionNumber() : 0);
-                        long size = doc.get_ContentSize() != null ? doc.get_ContentSize().longValue() : 0L;
-                        Instant mod = mapper.toInstant(doc.get_DateLastModified());
-                        found.add(new SearchHit(
-                                doc.get_Id() == null ? docPath.value() : doc.get_Id().toString(),
-                                docPath.value(),
-                                docPath.parent().value(),
-                                title,
-                                false,
-                                mapper.safeString(doc.get_MimeType(), "application/octet-stream"),
-                                size,
-                                verLabel,
-                                mod,
-                                "documentTitle",
-                                Map.of()
-                        ));
+                Set<String> seenIds = new LinkedHashSet<>();
+                boolean useCbr = config != null && config.filenet() != null && config.filenet().cbrEnabled();
+                if (useCbr) {
+                    try {
+                        int remaining = cappedLimit - found.size();
+                        SearchSQL cbrSql = buildCbrDocumentSearchSql(safeTerm, fnFolderScope, remaining);
+                        collectDocuments(scope.fetchObjects(cbrSql, remaining, null, Boolean.FALSE), found, seenIds, cappedLimit, "filenet-cbr-fulltext");
+                    } catch (Exception e) {
+                        LOG.warnf("FileNet CBR CONTAINS query failed (falling back to DocumentTitle LIKE): %s", e.getMessage());
                     }
+                }
+                if (found.size() < cappedLimit) {
+                    int remaining = cappedLimit - found.size();
+                    SearchSQL docSql = buildDocumentSearchSql(safeTerm, fnFolderScope, remaining);
+                    collectDocuments(scope.fetchObjects(docSql, remaining, null, Boolean.FALSE), found, seenIds, cappedLimit, "documentTitle");
                 }
             }
             return found;
         });
 
+        boolean usedCbr = config != null && config.filenet() != null && config.filenet().cbrEnabled();
         long elapsedMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
         return new SearchResult(
                 query,
                 basePath.value(),
-                "filenet-search-sql",
+                usedCbr ? "filenet-cbr-opensearch" : "filenet-search-sql",
                 elapsedMs,
                 hits.size(),
                 hits.size() >= cappedLimit,
                 List.copyOf(hits)
         );
+    }
+
+    private void collectDocuments(
+            IndependentObjectSet dSet,
+            List<SearchHit> found,
+            Set<String> seenIds,
+            int cappedLimit,
+            String matchedIn
+    ) {
+        Iterator<?> it = dSet.iterator();
+        while (it.hasNext() && found.size() < cappedLimit) {
+            Object item = it.next();
+            if (item instanceof Document doc) {
+                String title = doc.get_Name() != null ? doc.get_Name() : "document";
+                String folderPath = resolveFirstParentPath(doc);
+                DavPath docPath = DavPath.of(folderPath).resolve(title);
+                String id = doc.get_Id() == null ? docPath.value() : doc.get_Id().toString();
+                if (!seenIds.add(id)) {
+                    continue;
+                }
+                String verLabel = (doc.get_MajorVersionNumber() != null ? doc.get_MajorVersionNumber() : 1)
+                        + "." + (doc.get_MinorVersionNumber() != null ? doc.get_MinorVersionNumber() : 0);
+                long size = doc.get_ContentSize() != null ? doc.get_ContentSize().longValue() : 0L;
+                Instant mod = mapper.toInstant(doc.get_DateLastModified());
+                found.add(new SearchHit(
+                        id,
+                        docPath.value(),
+                        docPath.parent().value(),
+                        title,
+                        false,
+                        mapper.safeString(doc.get_MimeType(), "application/octet-stream"),
+                        size,
+                        verLabel,
+                        mod,
+                        matchedIn,
+                        Map.of()
+                ));
+            }
+        }
+    }
+
+    /**
+     * Builds an IBM FileNet P8 native CBR {@code SearchSQL} using {@code CONTAINS(d.*, '...')}
+     * backed by CPE's OpenSearch/Elasticsearch cluster (with native FileNet ACL enforcement).
+     */
+    public static SearchSQL buildCbrDocumentSearchSql(String escapedTerm, String folderScope, int maxRecords) {
+        StringBuilder where = new StringBuilder("d.IsCurrentVersion = TRUE AND CONTAINS(d.*, '")
+                .append(escapeSingleQuotes(escapedTerm)).append("')");
+        if (folderScope != null && !folderScope.isBlank() && !"/".equals(folderScope)) {
+            where.append(" AND d.This INSUBFOLDER '").append(escapeSingleQuotes(folderScope)).append("'");
+        }
+        SearchSQL sql = new SearchSQL();
+        sql.setSelectList("d.Id, d.DocumentTitle, d.Name, d.MimeType, d.ContentSize, d.DateLastModified, d.MajorVersionNumber, d.MinorVersionNumber, d.FoldersFiledIn");
+        sql.setFromClauseInitialValue("Document", "d", true);
+        sql.setWhereClause(where.toString());
+        sql.setMaxRecords(maxRecords);
+        sql.setTimeLimit(QUERY_TIME_LIMIT_SECONDS);
+        return sql;
     }
 
     public static SearchSQL buildDocumentSearchSql(String escapedLikeTerm, String folderScope, int maxRecords) {

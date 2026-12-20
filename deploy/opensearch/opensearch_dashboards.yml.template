@@ -1,0 +1,29 @@
+# ==============================================================================
+# OpenSearch Dashboards Template (rendered by scripts/setup-opensearch.ps1)
+# ==============================================================================
+server.host: "0.0.0.0"
+server.port: 5601
+server.ssl.enabled: true
+server.ssl.certificate: /usr/share/opensearch-dashboards/config/dashboards.pem
+server.ssl.key: /usr/share/opensearch-dashboards/config/dashboards-key.pem
+
+opensearch.hosts: ["https://opensearch:9200"]
+opensearch.ssl.verificationMode: certificate
+opensearch.ssl.certificateAuthorities: ["/usr/share/opensearch-dashboards/config/root-ca.pem"]
+opensearch.username: "kibanaserver"
+opensearch.password: "kibanaserver"
+opensearch.requestHeadersAllowlist: ["authorization", "securitytenant"]
+
+# Keycloak OIDC SSO (reusing IBM ISVD LDAP users & groups)
+opensearch_security.auth.type: "openid"
+opensearch_security.openid.connect_url: "${KEYCLOAK_OIDC_DISCOVERY_URL}"
+opensearch_security.openid.client_id: "${KEYCLOAK_CLIENT_ID}"
+opensearch_security.openid.client_secret: "${KEYCLOAK_CLIENT_SECRET}"
+opensearch_security.openid.base_redirect_url: "https://localhost:5601"
+opensearch_security.openid.scope: "openid profile email"
+opensearch_security.openid.root_ca: "/usr/share/opensearch-dashboards/config/trusted-cas.pem"
+opensearch_security.openid.verify_hostnames: false
+opensearch_security.cookie.secure: true
+opensearch_security.cookie.password: "${DASHBOARDS_COOKIE_PASSWORD}"
+opensearch_security.multitenancy.enabled: false
+opensearch_security.readonly_mode.roles: ["kibana_read_only"]

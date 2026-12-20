@@ -81,6 +81,9 @@ public class RestApiRouterRegistrar {
 
         // Content & Structure (REST/JSON counterpart of WebDAV)
         router.get("/api/v1/search").order(10).handler(ctx -> runAuth(ctx, contentApi::search));
+        router.post("/api/v1/search/reindex").order(10).handler(ctx -> runAuth(ctx, contentApi::reindexOpenSearch));
+        router.get("/api/v1/search/filenet/cbr-status").order(10).handler(ctx -> runAuth(ctx, contentApi::fileNetCbrStatus));
+        router.post("/api/v1/search/filenet/setup-cbr").order(10).handler(ctx -> runAuthWithBody(ctx, contentApi::setupFileNetCbr));
         router.get("/api/v1/nodes").order(10).handler(ctx -> runAuth(ctx, contentApi::getNode));
         router.get("/api/v1/nodes/children").order(10).handler(ctx -> runAuth(ctx, contentApi::listChildren));
         router.get("/api/v1/nodes/tree").order(10).handler(ctx -> runAuth(ctx, contentApi::getTree));

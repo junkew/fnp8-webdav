@@ -117,6 +117,15 @@ public class PostgresDataSourceProvider {
                     )
                     """,
                     "CREATE INDEX IF NOT EXISTS idx_ecm_oidc_state_exp ON ecm_oidc_states (expires_at)"
+            )),
+            new Migration(4, "Backend-agnostic folder policies and smart-folder metadata overlay", List.of(
+                    """
+                    CREATE TABLE IF NOT EXISTS ecm_node_metadata (
+                        node_path VARCHAR(1024) PRIMARY KEY,
+                        payload_json TEXT NOT NULL,
+                        updated_at TIMESTAMP NOT NULL
+                    )
+                    """
             ))
     );
 

@@ -5,6 +5,7 @@ import jakarta.enterprise.inject.Produces;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.backend.filenet.FileNetExecutionBridge;
 import nl.ecm.gateway.core.lock.DelegatingLockManager;
+import nl.ecm.gateway.core.search.OpenSearchClient;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
@@ -42,6 +43,9 @@ public class GatewayHealthChecks {
 
     @Inject
     VirtualThreadExecutor virtualThreads;
+
+    @Inject
+    OpenSearchClient openSearchClient;
 
     @Produces
     @Liveness
@@ -90,6 +94,11 @@ public class GatewayHealthChecks {
                 if (!pgOk) {
                     ready = false;
                 }
+            }
+
+            if (openSearchClient != null && openSearchClient.isEnabled()) {
+                boolean osOk = openSearchClient.ping();
+                builder.withData("opensearch", osOk ? "UP" : "DOWN");
             }
 
             boolean saturated = virtualThreads.isSaturated();

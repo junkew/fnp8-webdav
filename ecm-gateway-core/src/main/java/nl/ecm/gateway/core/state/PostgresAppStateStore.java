@@ -8,7 +8,9 @@ import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -391,6 +393,81 @@ public class PostgresAppStateStore implements AppStateStore {
             return ps.executeUpdate() > 0;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed deleting subscription from PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public Map<String, String> findNodeMetadata(DavPath path) {
+        if (path == null) {
+            return Map.of();
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement("SELECT payload_json FROM ecm_node_metadata WHERE node_path = ?")) {
+            ps.setString(1, path.value());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    JsonObject obj = new JsonObject(rs.getString(1));
+                    Map<String, String> out = new LinkedHashMap<>();
+                    for (String k : obj.fieldNames()) {
+                        String v = obj.getString(k);
+                        if (v != null) {
+                            out.put(k, v);
+                        }
+                    }
+                    return Map.copyOf(out);
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed reading node metadata from PostgreSQL", e);
+        }
+        return Map.of();
+    }
+
+    @Override
+    public void saveNodeMetadata(DavPath path, Map<String, String> properties) {
+        if (path == null) {
+            return;
+        }
+        if (properties == null || properties.isEmpty()) {
+            deleteNodeMetadata(path);
+            return;
+        }
+        ensureSchema();
+        JsonObject obj = new JsonObject();
+        properties.forEach(obj::put);
+        String sql = """
+                INSERT INTO ecm_node_metadata (node_path, payload_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (node_path) DO UPDATE
+                SET payload_json = EXCLUDED.payload_json,
+                    updated_at = EXCLUDED.updated_at
+                """;
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, path.value());
+            ps.setString(2, obj.encode());
+            ps.setTimestamp(3, Timestamp.from(Instant.now()));
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed saving node metadata to PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public void deleteNodeMetadata(DavPath path) {
+        if (path == null) {
+            return;
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "DELETE FROM ecm_node_metadata WHERE node_path = ? OR node_path LIKE ?")) {
+            ps.setString(1, path.value());
+            ps.setString(2, "/".equals(path.value()) ? "/%" : path.value() + "/%");
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed deleting node metadata from PostgreSQL", e);
         }
     }
 

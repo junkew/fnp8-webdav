@@ -1,12 +1,17 @@
 package nl.ecm.gateway;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import javax.security.auth.Subject;
 
@@ -24,6 +29,7 @@ import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.rbac.EcmCapability;
 import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
+import nl.ecm.gateway.core.search.DocumentTextExtractor;
 import nl.ecm.gateway.core.state.FileSystemAppStateStore;
 import nl.ecm.gateway.core.state.PostgresAppStateStore;
 import nl.ecm.gateway.security.ContentDownloadRateLimiter;
@@ -441,6 +447,53 @@ class RestRbacAndStateApiTest {
         HttpResponse<String> compDl = send("GET", "/api/v1/nodes/content?path=/contract.pdf", null, "compliance");
         assertEquals(200, compDl.statusCode());
         assertEquals("600", compDl.headers().firstValue("X-RateLimit-Limit").orElse(""));
+    }
+
+    @Test
+    void documentTextExtractorAndFolderMetadataOverlayWork() throws Exception {
+        // 1. Plain text & XML extraction
+        String txt = DocumentTextExtractor.extract(
+                "notitie.txt", "text/plain",
+                new ByteArrayInputStream("Geheim contract Bakker BV 2026".getBytes(StandardCharsets.UTF_8)),
+                1024 * 1024
+        );
+        assertTrue(txt.contains("Bakker BV 2026"));
+
+        // 2. Synthetic OOXML (.docx) ZIP extraction
+        ByteArrayOutputStream zipOut = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(zipOut)) {
+            zos.putNextEntry(new ZipEntry("word/document.xml"));
+            zos.write("<w:document><w:body><w:p><w:r><w:t>Jaarverslag OpenSearch FileNet</w:t></w:r></w:p></w:body></w:document>"
+                    .getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        String docxText = DocumentTextExtractor.extract(
+                "jaarverslag.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                new ByteArrayInputStream(zipOut.toByteArray()),
+                1024 * 1024
+        );
+        assertTrue(docxText.contains("Jaarverslag OpenSearch FileNet"));
+
+        // 3. AppStateStore node-metadata overlay (powers FileNet smart folders & icons without schema edits)
+        DavPath archivePath = DavPath.of("/Demo/Archief-2025");
+        fsStateStore.saveNodeMetadata(archivePath, Map.of(
+                "urn:ecm:folder:policy|allowFiles", "false",
+                "urn:ecm:folder:policy|allowSubfolders", "false",
+                "urn:ecm:folder:policy|folderType", "archief"
+        ));
+        Map<String, String> loaded = fsStateStore.findNodeMetadata(archivePath);
+        assertEquals("false", loaded.get("urn:ecm:folder:policy|allowFiles"));
+        assertEquals("archief", loaded.get("urn:ecm:folder:policy|folderType"));
+
+        fsStateStore.deleteNodeMetadata(DavPath.of("/Demo"));
+        assertTrue(fsStateStore.findNodeMetadata(archivePath).isEmpty());
+
+        // 4. Native FileNet P8 5.7 CBR CONTAINS SearchSQL builder (escapes quotes + respects folder scope)
+        var cbrSql = FileNetSearchAdapter.buildCbrDocumentSearchSql("O'Brien", "/Dossiers", 25);
+        String sqlStr = cbrSql.toString();
+        assertTrue(sqlStr.contains("CONTAINS(d.*, 'O''Brien')"));
+        assertTrue(sqlStr.contains("d.This INSUBFOLDER '/Dossiers'"));
     }
 
     private JsonObject simulate(String path, String userId, String group) throws Exception {

@@ -24,6 +24,8 @@ import nl.ecm.gateway.core.port.NodeSearchPort;
 import nl.ecm.gateway.core.rbac.EcmCapability;
 import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
+import nl.ecm.gateway.core.search.OpenSearchClient;
+import org.jboss.logging.Logger;
 
 /**
  * Unified server-side search orchestrator: delegates to a backend-native {@link NodeSearchPort}
@@ -34,6 +36,7 @@ import nl.ecm.gateway.core.rbac.EffectivePermissions;
 @ApplicationScoped
 public class GatewaySearchService {
 
+    private static final Logger LOG = Logger.getLogger(GatewaySearchService.class);
     private static final int MAX_SCAN_NODES = 25_000;
 
     @Inject
@@ -41,6 +44,9 @@ public class GatewaySearchService {
 
     @Inject
     Instance<NodeSearchPort> nativeSearchPorts;
+
+    @Inject
+    OpenSearchClient openSearchClient;
 
     @Inject
     EffectivePermissionEvaluator permissionEvaluator;
@@ -61,6 +67,15 @@ public class GatewaySearchService {
 
         if (query.isEmpty()) {
             return new SearchResult("", root.value(), "none", 0L, 0, false, List.of());
+        }
+
+        if (openSearchClient != null && openSearchClient.isEnabled()) {
+            try {
+                SearchResult osRes = openSearchClient.search(principal, root, query, typeFilter, cappedLimit);
+                return filterByRbacIfEnforced(principal, osRes);
+            } catch (Exception e) {
+                LOG.warnf("OpenSearch query failed, falling back to ECM native search: %s", e.getMessage());
+            }
         }
 
         FilteringDavRepository repo = repositoryRegistry.active();

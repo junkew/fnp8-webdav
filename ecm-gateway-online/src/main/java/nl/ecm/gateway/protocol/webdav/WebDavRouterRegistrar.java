@@ -14,6 +14,7 @@ import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
@@ -61,6 +62,9 @@ public class WebDavRouterRegistrar {
 
     @Inject
     WebDavRbacEnforcer rbacEnforcer;
+
+    @Inject
+    EcmOpenSearchIndexer openSearchIndexer;
 
     void registerRoutes(@Observes Router router) {
         router.route("/*").order(-1000).handler(ctx -> {
@@ -181,6 +185,14 @@ public class WebDavRouterRegistrar {
                         ctx, path, principal, repo, config, wireTapFilter, bufferedBody, streamedBodyFile
                 );
                 handler.handle(davContext);
+                if (handler.isWriteOperation() && ctx.response().getStatusCode() < 400) {
+                    String m = handler.method().name();
+                    if ("DELETE".equals(m)) {
+                        openSearchIndexer.deleteNodeAsync(path);
+                    } else if ("PUT".equals(m) || "MKCOL".equals(m) || "PROPPATCH".equals(m)) {
+                        openSearchIndexer.indexNodeAsync(principal, path);
+                    }
+                }
             } catch (DavException e) {
                 emitSecurityAlertIfRelevant(ctx, e);
                 sendError(ctx, e);

@@ -46,6 +46,7 @@ fnp8-webdav (ecm-gateway-parent — Maven Multi-Module Reactor)
 Zie ook de verdiepende documentatie:
 - [QUICKSTART-TESTFLOWS.md](QUICKSTART-TESTFLOWS.md) — Stap-voor-stap opstart- & installatie-instructies met kant-en-klare PowerShell-testcommando's voor slimme mappen, Windows-icoontjes, schrijfregels, RBAC-rechten (`ACL`) en WebDAV-sessiebeheer.
 - [ISVD-KEYCLOAK-SETUP.md](ISVD-KEYCLOAK-SETUP.md) — IBM ISVD (LDAP) LDIF-groepen ([scripts/isvd/ecm-roles-groups.ldif](scripts/isvd/ecm-roles-groups.ldif)), Keycloak User Federation + `groups` JWT mapper en FileNet ACCE ACL-koppeling.
+- [OPENSEARCH-SETUP.md](OPENSEARCH-SETUP.md) — Docker OpenSearch (`:9200`) + OpenSearch Dashboards (`:5601`) met Keycloak OIDC SSO, IBM ISVD rol-mapping en DLS/FLS beveiliging ([docker-compose.opensearch.yml](docker-compose.opensearch.yml)).
 - [ecm-gateway-ingest/README.md](ecm-gateway-ingest/README.md) — MDTO sidecar-specificatie, Pre-Flight dry-run, 2-fasen bulk ingest en herstartbaarheid.
 - [SECURITY.md](SECURITY.md) — Threat model, security hardening, rate limiting en Grafana/Loki alert-regels.
 - [TODO.md](TODO.md) — Enterprise roadmap & backlog (o.a. Windows `cfapi` Sync Client, SharePoint SPFx/Intake, OpenText-adapter, 10–30 TB MDTO-opschaling en Kubernetes/OpenShift multi-pod checklist).

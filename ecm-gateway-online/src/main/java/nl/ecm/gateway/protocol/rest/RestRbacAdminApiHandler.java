@@ -24,6 +24,7 @@ import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
+import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.state.AppStateStore;
@@ -53,6 +54,9 @@ public class RestRbacAdminApiHandler {
 
     @Inject
     ContentDownloadRateLimiter contentDownloadRateLimiter;
+
+    @Inject
+    EcmOpenSearchIndexer openSearchIndexer;
 
     public void listCapabilities(RoutingContext ctx, GatewayPrincipal principal) {
         JsonArray groups = new JsonArray();
@@ -189,6 +193,7 @@ public class RestRbacAdminApiHandler {
                         .put("reason", "Active backend does not expose native ACL sync"));
             }
         }
+        openSearchIndexer.indexNodeAsync(principal, path);
         RestApiRouterRegistrar.sendJson(ctx, 200, resp);
     }
 

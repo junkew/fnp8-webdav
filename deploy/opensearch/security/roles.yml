@@ -1,0 +1,84 @@
+# ==============================================================================
+# OpenSearch ECM Roles — Separation of Duties, DLS (ACL trimming) & FLS
+# ==============================================================================
+# Every indexed ECM document carries:
+#   allowed_principals: ["user:jdoe", "group:FN_Readers", "group:FN_Editors", ...]
+#   content_text:       extracted PDF/Office full-text (hidden from viewer_meta via FLS!)
+# ==============================================================================
+_meta:
+  type: "roles"
+  config_version: 2
+
+# 1. Content Readers / Editors / Case Managers: full-text search with Document-Level Security (DLS)
+ecm_search_reader:
+  reserved: false
+  description: "Search ECM documents & full-text restricted by FileNet/Gateway ACLs (DLS)"
+  cluster_permissions:
+    - "cluster_composite_ops_ro"
+  index_permissions:
+    - index_patterns:
+        - "ecm-documents*"
+      dls: '{"bool":{"should":[{"terms":{"allowed_principals":["user:${user.name}","#AUTHENTICATED-USERS"]}},{"terms":{"allowed_groups":${user.roles}}}]}}'
+      allowed_actions:
+        - "read"
+        - "search"
+
+# 2. Zoeker / Zien (GRP_KCC_Frontoffice): metadata search ONLY — FLS strips extracted document text!
+ecm_meta_viewer:
+  reserved: false
+  description: "Metadata-only ECM search (Zien without Inzien: FLS excludes content_text)"
+  cluster_permissions:
+    - "cluster_composite_ops_ro"
+  index_permissions:
+    - index_patterns:
+        - "ecm-documents*"
+      dls: '{"bool":{"should":[{"terms":{"allowed_principals":["user:${user.name}","#AUTHENTICATED-USERS"]}},{"terms":{"allowed_groups":${user.roles}}}]}}'
+      fls:
+        - "~content_text"
+        - "~content_snippet"
+      allowed_actions:
+        - "read"
+        - "search"
+
+# 3. Archief & Compliance: read-only access across all ECM documents & audit logs
+ecm_compliance:
+  reserved: false
+  description: "Compliance & Audit read-only access across ecm-* indices"
+  cluster_permissions:
+    - "cluster_composite_ops_ro"
+  index_permissions:
+    - index_patterns:
+        - "ecm-*"
+      allowed_actions:
+        - "read"
+        - "search"
+
+# 4. Gateway / FileNet Indexer service role
+ecm_indexer:
+  reserved: false
+  description: "Read/write access for ecm-gateway / FileNet Jace.jar indexing pipeline"
+  cluster_permissions:
+    - "cluster_composite_ops"
+    - "indices:data/write/bulk*"
+    - "cluster:admin/ingest/pipeline/*"
+  index_permissions:
+    - index_patterns:
+        - "ecm-*"
+      allowed_actions:
+        - "crud"
+        - "create_index"
+        - "manage"
+
+# 5. Native IBM FileNet P8 5.7 CPE CBR role (IBM Whitepaper: base URL read + full control on fncm_*)
+fncm_cpe_cbr:
+  reserved: false
+  description: "Native IBM FileNet P8 CPE Content-Based Retrieval (CBR) indexing & search on fncm_*"
+  cluster_permissions:
+    - "cluster_monitor"
+    - "cluster_composite_ops"
+    - "indices:data/write/bulk*"
+  index_permissions:
+    - index_patterns:
+        - "fncm_*"
+      allowed_actions:
+        - "unlimited"

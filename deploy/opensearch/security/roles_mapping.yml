@@ -1,0 +1,84 @@
+# ==============================================================================
+# OpenSearch Role Mappings -> IBM ISVD LDAP Groups (via Keycloak JWT "groups" claim)
+# ==============================================================================
+# Supports both short group names ("FN_Readers") and full paths ("/FN_Readers").
+# ==============================================================================
+_meta:
+  type: "rolesmapping"
+  config_version: 2
+
+all_access:
+  reserved: false
+  backend_roles:
+    - "admin"
+    - "p8admins"
+    - "/p8admins"
+    - "GRP_PlatformAdmins"
+    - "/GRP_PlatformAdmins"
+    - "GRP_TechBeheer"
+    - "/GRP_TechBeheer"
+  users:
+    - "admin"
+
+kibana_user:
+  reserved: false
+  backend_roles:
+    - "p8users"
+    - "/p8users"
+    - "p8admins"
+    - "/p8admins"
+    - "FN_Readers"
+    - "/FN_Readers"
+    - "FN_Editors"
+    - "/FN_Editors"
+    - "GRP_KCC_Frontoffice"
+    - "/GRP_KCC_Frontoffice"
+    - "GRP_Dossierregie"
+    - "/GRP_Dossierregie"
+    - "GRP_Compliance"
+    - "/GRP_Compliance"
+    - "GRP_PlatformAdmins"
+    - "/GRP_PlatformAdmins"
+    - "GRP_TechBeheer"
+    - "/GRP_TechBeheer"
+  users:
+    - "admin"
+
+kibana_server:
+  reserved: true
+  users:
+    - "kibanaserver"
+
+ecm_search_reader:
+  reserved: false
+  backend_roles:
+    - "FN_Readers"
+    - "/FN_Readers"
+    - "FN_Editors"
+    - "/FN_Editors"
+    - "GRP_Dossierregie"
+    - "/GRP_Dossierregie"
+    - "p8users"
+    - "/p8users"
+
+ecm_meta_viewer:
+  reserved: false
+  backend_roles:
+    - "GRP_KCC_Frontoffice"
+    - "/GRP_KCC_Frontoffice"
+
+ecm_compliance:
+  reserved: false
+  backend_roles:
+    - "GRP_Compliance"
+    - "/GRP_Compliance"
+
+ecm_indexer:
+  reserved: false
+  users:
+    - "admin"
+
+fncm_cpe_cbr:
+  reserved: false
+  users:
+    - "admin"
