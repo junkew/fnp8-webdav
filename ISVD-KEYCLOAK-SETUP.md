@@ -2,6 +2,8 @@
 
 Deze gids beschrijft hoe je de 8 Separation-of-Duties rollen uit de ECM Gateway (`DefaultRoleCatalog`) opvoert in **IBM Security Verify Directory (ISVD)**, deze via **Keycloak LDAP User Federation** meeneemt in het OIDC JWT-token (`groups`-claim), en ze live synchroniseert naar **IBM FileNet P8 (ACCE)**.
 
+> **Referentie-labomgeving:** deze volledige lokale teststack (**MicroShift + PostgreSQL + Keycloak + IBM ISVD LDAP + IBM FileNet Content Manager 5.7**) is eenvoudig lokaal op te zetten op basis van [t1mlab-microshift-fncm-setup](https://gitlab.com/t1mlab/t1mlab-microshift-fncm-setup).
+
 ---
 
 ## 1. Architectuur van de identiteitsketen

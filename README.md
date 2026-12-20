@@ -68,7 +68,9 @@ local-repo/com/ibm/filenet/p8cel10n/5.7.0/p8cel10n-5.7.0.jar
 ```
 Kopieer [filenet.properties.example](filenet.properties.example) naar `filenet.properties` en [.env.example](.env.example) naar `.env` (beide staan in `.gitignore`) en vul je eigen FileNet- en Keycloak-gegevens in.
 
-*(In Eclipse: gebruik **File → Import → Existing Maven Projects** op deze map zodat alle 3 submodules netjes als projecten worden ingelezen, of druk **Alt+F5 → Maven → Update Project**.)*
+> **Tip (complete lokale IBM FileNet 5.7 teststack):** wil je de volledige backoffice-stack (**MicroShift + PostgreSQL + Keycloak + IBM ISVD LDAP + IBM FileNet 5.7**) lokaal draaien om alle enterprise-flows end-to-end te testen, bekijk dan de publieke referentie-setup [t1mlab-microshift-fncm-setup](https://gitlab.com/t1mlab/t1mlab-microshift-fncm-setup).
+
+*(In Eclipse: gebruik **File → Import → Existing Maven Projects** op deze map zodat alle 4 submodules netjes als projecten worden ingelezen, of druk **Alt+F5 → Maven → Update Project**.)*
 
 ### 1. Volledige reactor testen & Checkstyle draaien (offline, zonder FileNet/Docker)
 ```powershell
