@@ -1,0 +1,78 @@
+# ==============================================================================
+# IBM Security Verify Directory (ISVD) — ECM Gateway Separation-of-Duties Groups
+# ==============================================================================
+# Vervang 'dc=example,dc=local' en de voorbeeld-leden ('cn=p8admin', 'cn=jdoe')
+# door jouw eigen Base DN en bestaande gebruikers voordat je dit bestand importeert.
+#
+# Voorbeeld voor IBM ISVD 10.x (OpenShift / MicroShift):
+#   sed 's/dc=example,dc=local/dc=jouwdomein,dc=local/g' scripts/isvd/ecm-roles-groups.ldif > /tmp/ecm-groups.ldif
+#   oc -n fncm-ldap cp /tmp/ecm-groups.ldif "$POD":/tmp/ecm-groups.ldif
+#   oc -n fncm-ldap exec "$POD" -- /opt/ibm/ldap/V10.0.4/bin/64/ldapadd \
+#       -h localhost -p 9389 -D "cn=root" -w "$LDAP_PW" -c -i /tmp/ecm-groups.ldif
+# ==============================================================================
+
+# 1. Administrator (Platform- & identiteitsbeheer, 0 documentinhoud-toegang)
+dn: cn=GRP_PlatformAdmins,ou=groups,dc=example,dc=local
+objectClass: top
+objectClass: groupOfNames
+cn: GRP_PlatformAdmins
+description: ECM Gateway Administrator (platform- en identiteitsbeheer)
+member: cn=p8admin,ou=users,dc=example,dc=local
+
+# 2. Technisch beheerder (Infrastructuur, monitoring, bulk-ingest, 0 documentinhoud)
+dn: cn=GRP_TechBeheer,ou=groups,dc=example,dc=local
+objectClass: top
+objectClass: groupOfNames
+cn: GRP_TechBeheer
+description: ECM Gateway Technisch Beheerder
+member: cn=p8admin,ou=users,dc=example,dc=local
+
+# 3. Functioneel beheerder (Mappenstructuur, sjablonen, map-ACL's, geen documentinhoud)
+dn: cn=GRP_FunctioneelBeheer,ou=groups,dc=example,dc=local
+objectClass: top
+objectClass: groupOfNames
+cn: GRP_FunctioneelBeheer
+description: ECM Gateway Functioneel Beheerder (mappenstructuur & mapregels)
+member: cn=p8admin,ou=users,dc=example,dc=local
+
+# 4. Zoeker / Zien (Alleen metadata zien, geen inhoud openen of downloaden)
+dn: cn=GRP_KCC_Frontoffice,ou=groups,dc=example,dc=local
+objectClass: top
+objectClass: groupOfNames
+cn: GRP_KCC_Frontoffice
+description: ECM Gateway Zoeker (Zien — alleen metadata, geen documentinhoud)
+member: cn=jdoe,ou=users,dc=example,dc=local
+
+# 5. Lezer / Inzien (Documenten inzien en downloaden binnen DLP-quotum 60/min)
+dn: cn=FN_Readers,ou=groups,dc=example,dc=local
+objectClass: top
+objectClass: groupOfNames
+cn: FN_Readers
+description: ECM Gateway Lezer (Inzien — lezen & renditions, geen wijzigingen)
+member: cn=jdoe,ou=users,dc=example,dc=local
+member: cn=p8admin,ou=users,dc=example,dc=local
+
+# 6. Bewerker (Dagelijks zaakwerk: check-out/check-in, versies, DLP-quotum 120/min)
+dn: cn=FN_Editors,ou=groups,dc=example,dc=local
+objectClass: top
+objectClass: groupOfNames
+cn: FN_Editors
+description: ECM Gateway Bewerker (aanmaken, bewerken, versiebeheer)
+member: cn=jdoe,ou=users,dc=example,dc=local
+member: cn=p8admin,ou=users,dc=example,dc=local
+
+# 7. Dossierregisseur (Volledige dossierregie incl. ACL & zwartlakken, DLP 300/min)
+dn: cn=GRP_Dossierregie,ou=groups,dc=example,dc=local
+objectClass: top
+objectClass: groupOfNames
+cn: GRP_Dossierregie
+description: ECM Gateway Dossierregisseur
+member: cn=p8admin,ou=users,dc=example,dc=local
+
+# 8. Archief & Compliance (Retention, Legal Hold, Audit Trail, DLP 600/min)
+dn: cn=GRP_Compliance,ou=groups,dc=example,dc=local
+objectClass: top
+objectClass: groupOfNames
+cn: GRP_Compliance
+description: ECM Gateway Archief & Compliance Officer
+member: cn=p8admin,ou=users,dc=example,dc=local

@@ -209,17 +209,22 @@ $policyBody = @{
 Invoke-RestMethod -Method Put -Uri "$base/api/v1/nodes/policy?path=/Demo-Slimme-Mappen/Facturen" `
     -Headers $headers -ContentType "application/json" -Body $policyBody
 
-# 4. RBAC-rechten (ACL) toekennen op een map (bijv. jdoe = reader, FN_Editors = editor, FN_MetaOnly = viewer_meta)
+# 4. RBAC-rechten (ACL) toekennen op een map én doorzetten naar het FileNet ACCE Security-tabblad (syncNative = true)
+# Let op: gebruik voor syncNative=true alleen bestaande ISVD/LDAP gebruikers of groepen (bijv. jdoe, p8users, p8admins)
 $aclBody = @{
     path              = "/Demo-Slimme-Mappen/Bakker-BV"
     inheritFromParent = $true
-    assignments       = @(
-        @{ principalType = "USER";  principalId = "jdoe";       roleId = "reader" },
-        @{ principalType = "GROUP"; principalId = "FN_Editors"; roleId = "editor" }
+    syncNative        = $true
+    localAssignments  = @(
+        @{ granteeType = "USER";  grantee = "jdoe";    roleId = "reader" },
+        @{ granteeType = "GROUP"; grantee = "p8users"; roleId = "editor" }
     )
 } | ConvertTo-Json -Depth 4
 Invoke-RestMethod -Method Put -Uri "$base/api/v1/acl" `
     -Headers $headers -ContentType "application/json" -Body $aclBody
+
+# 4b. Huidige native FileNet ACL (Security-tabblad) live uitlezen via REST API
+Invoke-RestMethod "$base/api/v1/acl?path=/Demo-Slimme-Mappen/Bakker-BV&includeNative=true" -Headers $headers
 
 # 5. Rechten simuleren ("Test als gebruiker...") voor een specifiek pad
 $simBody = @{
