@@ -37,6 +37,7 @@ public class SecurityAlertEmitter {
 
     public enum AlertType {
         RATE_LIMIT_EXCEEDED,
+        CONTENT_DOWNLOAD_SPIKE,
         AUTH_FAILURE_SPIKE,
         URL_FRAGMENT_REJECTED,
         OPEN_REDIRECT_BLOCKED,

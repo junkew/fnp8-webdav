@@ -277,11 +277,16 @@ public final class DavContext {
     public void sendXml(int statusCode, String xmlBody) {
         wireTap.recordResponseXml(routingContext, xmlBody);
         byte[] bytes = xmlBody.getBytes(StandardCharsets.UTF_8);
-        response()
+        var resp = response()
                 .setStatusCode(statusCode)
-                .putHeader("Content-Type", "application/xml; charset=utf-8")
-                .putHeader("Content-Length", String.valueOf(bytes.length))
-                .end(Buffer.buffer(bytes));
+                .putHeader("Content-Type", "application/xml; charset=utf-8");
+        String acceptEncoding = header("Accept-Encoding");
+        if (bytes.length >= 1024 && acceptEncoding != null && acceptEncoding.toLowerCase().contains("gzip")) {
+            resp.headers().remove("Content-Encoding");
+        } else {
+            resp.putHeader("Content-Length", String.valueOf(bytes.length));
+        }
+        resp.end(Buffer.buffer(bytes));
     }
 
     public static String formatHttpDate(Instant instant) {

@@ -24,6 +24,7 @@ import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
 import nl.ecm.gateway.protocol.http.TempFileUploadStreamer;
+import nl.ecm.gateway.security.ContentDownloadRateLimiter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
 import org.jboss.logging.Logger;
 
@@ -55,6 +56,9 @@ public class WopiFileHandler {
 
     @Inject
     TempFileUploadStreamer uploadStreamer;
+
+    @Inject
+    ContentDownloadRateLimiter contentDownloadRateLimiter;
 
     public void checkFileInfo(RoutingContext ctx) {
         String fileId = ctx.pathParam("fileId");
@@ -120,6 +124,7 @@ public class WopiFileHandler {
         virtualThreads.execute(() -> {
             try {
                 DavPath path = WopiFileIdCodec.decode(fileId);
+                contentDownloadRateLimiter.enforce(ctx, user, path);
                 FilteringDavRepository repo = repositoryRegistry.active();
                 DavDocument doc = requireDocument(repo, user, path);
 

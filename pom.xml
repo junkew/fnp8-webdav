@@ -11,10 +11,12 @@
         <module>ecm-gateway-core</module>
         <module>ecm-gateway-online</module>
         <module>ecm-gateway-ingest</module>
+        <module>ecm-admin-portal</module>
     </modules>
 
     <properties>
         <compiler-plugin.version>3.16.0</compiler-plugin.version>
+        <jar-plugin.version>3.4.2</jar-plugin.version>
         <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
@@ -49,6 +51,11 @@
                 <artifactId>p8cel10n</artifactId>
                 <version>5.7.0</version>
             </dependency>
+            <dependency>
+                <groupId>com.zaxxer</groupId>
+                <artifactId>HikariCP</artifactId>
+                <version>6.2.1</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>
 
@@ -74,6 +81,10 @@
                     <configuration>
                         <parameters>true</parameters>
                     </configuration>
+                </plugin>
+                <plugin>
+                    <artifactId>maven-jar-plugin</artifactId>
+                    <version>${jar-plugin.version}</version>
                 </plugin>
                 <plugin>
                     <artifactId>maven-surefire-plugin</artifactId>

@@ -42,16 +42,25 @@ public class RateLimitAndAbuseFilter {
     SecurityAlertEmitter alertEmitter;
 
     private final ConcurrentHashMap<String, MinuteCounter> counters = new ConcurrentHashMap<>();
+    private volatile Integer readLimitOverride;
     private volatile Integer generalLimitOverride;
     private volatile Integer authLimitOverride;
 
     public void setLimitOverridesForTest(Integer generalPerMin, Integer authPerMin) {
+        this.readLimitOverride = generalPerMin;
         this.generalLimitOverride = generalPerMin;
+        this.authLimitOverride = authPerMin;
+    }
+
+    public void setLimitOverridesForTest(Integer readPerMin, Integer writePerMin, Integer authPerMin) {
+        this.readLimitOverride = readPerMin;
+        this.generalLimitOverride = writePerMin;
         this.authLimitOverride = authPerMin;
     }
 
     public void resetForTest() {
         counters.clear();
+        readLimitOverride = null;
         generalLimitOverride = null;
         authLimitOverride = null;
     }
@@ -91,9 +100,24 @@ public class RateLimitAndAbuseFilter {
         }
 
         boolean authSensitive = isAuthOrManagementPath(path);
-        int limit = authSensitive
-                ? (authLimitOverride != null ? authLimitOverride : config.security().rateLimitAuthRequestsPerMinute())
-                : (generalLimitOverride != null ? generalLimitOverride : config.security().rateLimitRequestsPerMinute());
+        boolean readMethod = !authSensitive && isReadMethod(ctx.request().method().name());
+
+        int limit;
+        String tierLabel;
+        String bucketPrefix;
+        if (authSensitive) {
+            limit = authLimitOverride != null ? authLimitOverride : config.security().rateLimitAuthRequestsPerMinute();
+            tierLabel = "auth/management";
+            bucketPrefix = "auth:";
+        } else if (readMethod) {
+            limit = readLimitOverride != null ? readLimitOverride : config.security().rateLimitReadRequestsPerMinute();
+            tierLabel = "read";
+            bucketPrefix = "read:";
+        } else {
+            limit = generalLimitOverride != null ? generalLimitOverride : config.security().rateLimitRequestsPerMinute();
+            tierLabel = "write";
+            bucketPrefix = "write:";
+        }
 
         if (limit <= 0) {
             ctx.next();
@@ -105,7 +129,7 @@ public class RateLimitAndAbuseFilter {
             counters.entrySet().removeIf(e -> nowSec - e.getValue().windowStartEpochSec >= 60);
         }
 
-        String bucketKey = (authSensitive ? "auth:" : "gen:") + remoteIp;
+        String bucketKey = bucketPrefix + remoteIp;
         MinuteCounter counter = counters.compute(bucketKey, (k, existing) -> {
             if (existing == null || nowSec - existing.windowStartEpochSec >= 60) {
                 return new MinuteCounter(nowSec);
@@ -116,6 +140,7 @@ public class RateLimitAndAbuseFilter {
         int current = counter.count.incrementAndGet();
         long retryAfter = Math.max(1L, 60L - (nowSec - counter.windowStartEpochSec));
         ctx.response()
+                .putHeader("X-RateLimit-Tier", tierLabel)
                 .putHeader("X-RateLimit-Limit", String.valueOf(limit))
                 .putHeader("X-RateLimit-Remaining", String.valueOf(Math.max(0, limit - current)));
 
@@ -129,7 +154,7 @@ public class RateLimitAndAbuseFilter {
                         ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
                         ctx.request().method().name(),
                         path,
-                        "Exceeded " + (authSensitive ? "auth/management" : "general")
+                        "Exceeded " + tierLabel
                                 + " rate limit (" + current + "/" + limit + " req/min)"
                 );
             }
@@ -137,11 +162,19 @@ public class RateLimitAndAbuseFilter {
                     .setStatusCode(429)
                     .putHeader("Retry-After", String.valueOf(retryAfter))
                     .putHeader("Content-Type", "text/plain; charset=utf-8")
-                    .end("Too Many Requests: rate limit exceeded (" + limit + "/min). Retry after " + retryAfter + "s.");
+                    .end("Too Many Requests: " + tierLabel + " rate limit exceeded (" + limit + "/min). Retry after " + retryAfter + "s.");
             return;
         }
 
         ctx.next();
+    }
+
+    private static boolean isReadMethod(String method) {
+        return "PROPFIND".equalsIgnoreCase(method)
+                || "GET".equalsIgnoreCase(method)
+                || "HEAD".equalsIgnoreCase(method)
+                || "OPTIONS".equalsIgnoreCase(method)
+                || "REPORT".equalsIgnoreCase(method);
     }
 
     public static String resolveClientIp(RoutingContext ctx, boolean trustForwardedHeaders) {

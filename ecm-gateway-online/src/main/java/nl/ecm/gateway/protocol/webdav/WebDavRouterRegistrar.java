@@ -23,6 +23,7 @@ import nl.ecm.gateway.protocol.webdav.xml.DavErrorWriter;
 import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
 import nl.ecm.gateway.security.SecurityAlertEmitter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
+import nl.ecm.gateway.security.WebDavRbacEnforcer;
 import org.jboss.logging.Logger;
 
 /**
@@ -57,6 +58,9 @@ public class WebDavRouterRegistrar {
 
     @Inject
     SecurityAlertEmitter alertEmitter;
+
+    @Inject
+    WebDavRbacEnforcer rbacEnforcer;
 
     void registerRoutes(@Observes Router router) {
         router.route("/*").order(-1000).handler(ctx -> {
@@ -172,6 +176,7 @@ public class WebDavRouterRegistrar {
                 if (principal == null) {
                     principal = GatewayPrincipal.serviceAccount("service-account");
                 }
+                rbacEnforcer.enforce(handler.method(), principal, path, repo);
                 DavContext davContext = new DavContext(
                         ctx, path, principal, repo, config, wireTapFilter, bufferedBody, streamedBodyFile
                 );
@@ -185,6 +190,9 @@ public class WebDavRouterRegistrar {
             } finally {
                 TempFileUploadStreamer.deleteQuietly(streamedBodyFile);
             }
+        }, () -> {
+            TempFileUploadStreamer.deleteQuietly(streamedBodyFile);
+            sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly."));
         });
     }
 
@@ -210,6 +218,9 @@ public class WebDavRouterRegistrar {
     private void sendError(RoutingContext ctx, DavException ex) {
         if (ctx.response().ended()) {
             return;
+        }
+        if (ex.statusCode() == 503) {
+            ctx.response().putHeader("Retry-After", "2");
         }
         wireTapFilter.recordError(ctx, ex.getMessage());
         if (ex.preconditionElement() != null && !ex.preconditionElement().isBlank()) {
@@ -262,6 +273,7 @@ public class WebDavRouterRegistrar {
     private static boolean isNonWebDavRoute(RoutingContext ctx) {
         String p = ctx.request().path();
         return p != null && ("/q".equals(p) || p.startsWith("/q/")
-                || "/wopi".equals(p) || p.startsWith("/wopi/"));
+                || "/wopi".equals(p) || p.startsWith("/wopi/")
+                || "/api".equals(p) || p.startsWith("/api/"));
     }
 }

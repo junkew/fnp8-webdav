@@ -382,6 +382,68 @@ class FolderWritePolicyTest {
         assertTrue(lockDecoded.contains("IconResource=" + WindowsDesktopIniPolicy.ICON_ARCHIVE_LOCKED));
     }
 
+    @Test
+    void stalePrefixedFolderPathAllowsNoOpGhostDeleteWhilePreservingCanonicalFolder() throws Exception {
+        // 1. Before /Facturen exists, PROPFIND /@pdf%20Facturen must still return 404 (so Explorer can create it)
+        assertEquals(404, send("PROPFIND", "/%40pdf%20Facturen", null, "Depth", "0").statusCode());
+
+        // 2. Create via Windows Explorer rename flow -> stripped to /Facturen
+        assertEquals(201, send("MKCOL", "/Nieuwe%20map", null).statusCode());
+        assertEquals(201, send("MOVE", "/Nieuwe%20map", null,
+                "Destination", baseUri.resolve("/%40pdf%20Facturen").toString(),
+                "Overwrite", "T").statusCode());
+
+        // 3. Within the short active alias window, PROPFIND Depth:1 and PUT work transparently on the prefixed path
+        HttpResponse<String> activeOne = send("PROPFIND", "/%40pdf%20Facturen", null, "Depth", "1");
+        assertEquals(207, activeOne.statusCode());
+        assertTrue(activeOne.body().contains("/%40pdf%20Facturen/" + FolderAttributeWritePolicy.FILE_PDF_ONLY));
+        assertEquals(403, send("PUT", "/%40pdf%20Facturen/fout.txt", "no").statusCode());
+        assertEquals(201, send("PUT", "/%40pdf%20Facturen/rekening.pdf", "%PDF-1.7").statusCode());
+        assertEquals(200, send("GET", "/Facturen/rekening.pdf", null).statusCode());
+
+        // 4. Simulate expired alias cache / stale Windows Explorer ghost entry "@pdf Facturen"
+        aliasCache.clear();
+
+        // PROPFIND Depth:0 succeeds as a normal writable folder (00000010, no READONLY bit) so Explorer
+        // does not get stuck in a PROPPATCH loop / "Administrator permissions required" prompt on DELETE
+        HttpResponse<String> staleZero = send("PROPFIND", "/%40pdf%20Facturen", null, "Depth", "0");
+        assertEquals(207, staleZero.statusCode());
+        assertTrue(staleZero.body().contains("/%40pdf%20Facturen/"));
+        assertTrue(staleZero.body().contains("<Z:Win32FileAttributes>00000010</Z:Win32FileAttributes>"));
+        HttpResponse<byte[]> staleIniGet = client.send(
+                HttpRequest.newBuilder(baseUri.resolve("/%40pdf%20Facturen/desktop.ini")).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+        );
+        assertEquals(200, staleIniGet.statusCode());
+        String iniText = new String(staleIniGet.body(), 2, staleIniGet.body().length - 2, StandardCharsets.UTF_16LE);
+        assertTrue(iniText.contains("IconResource=" + WindowsDesktopIniPolicy.ICON_PDF_ONLY));
+
+        // 5. PROPFIND Depth:1 on the stale ghost folder reports empty (no read-only _INFO_ file and no real PDFs)
+        HttpResponse<String> staleOne = send("PROPFIND", "/%40pdf%20Facturen", null, "Depth", "1");
+        assertEquals(207, staleOne.statusCode());
+        assertFalse(staleOne.body().contains(FolderAttributeWritePolicy.FILE_PDF_ONLY));
+        assertFalse(staleOne.body().contains("rekening.pdf"));
+
+        // 6. Even if Windows Explorer cached _INFO_ in RAM and tries PROPPATCH (strip READONLY) + DELETE on it,
+        // both succeed as safe no-ops on the ghost path — while the real /Facturen/_INFO_ stays protected (403)
+        String clearRo = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:">
+                  <D:set><D:prop><Z:Win32FileAttributes>00000020</Z:Win32FileAttributes></D:prop></D:set>
+                </D:propertyupdate>
+                """;
+        assertEquals(207, send("PROPPATCH", "/%40pdf%20Facturen/" + FolderAttributeWritePolicy.FILE_PDF_ONLY, clearRo).statusCode());
+        assertEquals(204, send("DELETE", "/%40pdf%20Facturen/" + FolderAttributeWritePolicy.FILE_PDF_ONLY, null).statusCode());
+        assertEquals(403, send("PROPPATCH", "/Facturen/" + FolderAttributeWritePolicy.FILE_PDF_ONLY, clearRo).statusCode());
+        assertEquals(403, send("DELETE", "/Facturen/" + FolderAttributeWritePolicy.FILE_PDF_ONLY, null).statusCode());
+
+        // 7. DELETE on the ghost folder "/@pdf Facturen" returns 204 No Content as a no-op AND leaves
+        // the real backend folder /Facturen and /Facturen/rekening.pdf completely untouched!
+        assertEquals(204, send("DELETE", "/%40pdf%20Facturen", null).statusCode());
+        assertEquals(207, send("PROPFIND", "/Facturen", null, "Depth", "0").statusCode());
+        assertEquals(200, send("GET", "/Facturen/rekening.pdf", null).statusCode());
+    }
+
     private HttpResponse<String> send(String method, String path, String body, String... headers) throws Exception {
         HttpRequest.BodyPublisher pub = body == null
                 ? HttpRequest.BodyPublishers.noBody()

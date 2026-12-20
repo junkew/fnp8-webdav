@@ -14,8 +14,8 @@ services:
     ports:
       - "9980:9980"   # Collabora Online (CODE) WOPI Client
     environment:
-      - aliasgroup1=http://host.docker.internal:8080,http://localhost:8080
-      - extra_params=--o:ssl.enable=false --o:ssl.termination=false --o:net.frame_ancestors=http://localhost:8080
+      - aliasgroup1=https://host.docker.internal:8443,https://localhost:8443
+      - extra_params=--o:ssl.enable=false --o:ssl.termination=false --o:ssl.verification=false --o:net.frame_ancestors=https://localhost:8443
       - dictionaries=nl_NL en_US
     extra_hosts:
       - "host.docker.internal:host-gateway"

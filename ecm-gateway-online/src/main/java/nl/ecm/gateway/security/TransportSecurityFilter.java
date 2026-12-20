@@ -73,7 +73,7 @@ public class TransportSecurityFilter {
             ctx.response()
                     .setStatusCode(426)
                     .putHeader("Content-Type", "text/plain; charset=utf-8")
-                    .putHeader("Upgrade", "TLS/1.2, HTTP/1.1")
+                    .putHeader("Upgrade", "TLS/1.3, HTTP/1.1")
                     .end("HTTPS is required by gateway.security.require-https");
             return;
         }

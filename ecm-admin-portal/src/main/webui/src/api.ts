@@ -1,0 +1,171 @@
+import type {
+  AclAssignment,
+  CapabilityGroupDef,
+  EffectivePermissions,
+  GatewayInfo,
+  NodeAclResponse,
+  RoleDefinition,
+  SearchResult,
+  TreeNode,
+  UserFavorite,
+  UserSubscription
+} from './types';
+
+class GatewayApiClient {
+  private devUser = '';
+  private bearerToken = '';
+
+  setDevUser(user: string) {
+    this.devUser = user;
+  }
+
+  setBearerToken(token: string) {
+    this.bearerToken = token.trim();
+  }
+
+  private headers(extra?: Record<string, string>): HeadersInit {
+    const h: Record<string, string> = {
+      Accept: 'application/json',
+      ...extra
+    };
+    if (this.bearerToken) {
+      h['Authorization'] = `Bearer ${this.bearerToken}`;
+    } else if (this.devUser) {
+      h['X-Wopi-Dev-User'] = this.devUser;
+    }
+    return h;
+  }
+
+  private async request<T>(url: string, init?: RequestInit): Promise<T> {
+    const res = await fetch(url, {
+      ...init,
+      headers: this.headers(init?.headers as Record<string, string> | undefined)
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data as T;
+  }
+
+  getInfo(): Promise<GatewayInfo> {
+    return this.request('/api/v1/info');
+  }
+
+  getWebDavToken(): Promise<{
+    ok: boolean;
+    userId: string;
+    token: string;
+    webdavUnc: string;
+    netUseCommand: string;
+  }> {
+    return this.request('/api/v1/auth/webdav-token');
+  }
+
+  getCapabilities(): Promise<{ totalCapabilities: number; groups: CapabilityGroupDef[] }> {
+    return this.request('/api/v1/capabilities');
+  }
+
+  getRoles(): Promise<{ stateBackend: string; roles: RoleDefinition[] }> {
+    return this.request('/api/v1/roles');
+  }
+
+  saveRole(role: RoleDefinition): Promise<{ ok: boolean; role: RoleDefinition }> {
+    return this.request(`/api/v1/roles/${encodeURIComponent(role.roleId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(role)
+    });
+  }
+
+  deleteRole(roleId: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/v1/roles/${encodeURIComponent(roleId)}`, { method: 'DELETE' });
+  }
+
+  resetRoles(): Promise<{ ok: boolean; roles: RoleDefinition[] }> {
+    return this.request('/api/v1/roles/reset', { method: 'POST' });
+  }
+
+  getTree(path = '/', maxDepth = 5): Promise<TreeNode> {
+    return this.request(`/api/v1/nodes/tree?path=${encodeURIComponent(path)}&maxDepth=${maxDepth}`);
+  }
+
+  search(q: string, path = '/', type = 'all', limit = 50): Promise<SearchResult> {
+    return this.request(
+      `/api/v1/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(path)}&type=${encodeURIComponent(type)}&limit=${limit}`
+    );
+  }
+
+  createFolder(parentPath: string, name: string): Promise<{ ok: boolean }> {
+    return this.request('/api/v1/nodes/folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentPath, name })
+    });
+  }
+
+  getAcl(path: string): Promise<NodeAclResponse> {
+    return this.request(`/api/v1/acl?path=${encodeURIComponent(path)}`);
+  }
+
+  saveAcl(
+    path: string,
+    inheritFromParent: boolean,
+    localAssignments: AclAssignment[],
+    syncNative = false
+  ): Promise<{ ok: boolean; nativeSync?: unknown }> {
+    return this.request(`/api/v1/acl?path=${encodeURIComponent(path)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, inheritFromParent, localAssignments, syncNative })
+    });
+  }
+
+  simulateAcl(payload: {
+    path: string;
+    userId: string;
+    roles: string[];
+    groups: string[];
+  }): Promise<EffectivePermissions> {
+    return this.request('/api/v1/acl/simulate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  }
+
+  getFavorites(): Promise<{ favorites: UserFavorite[]; stateBackend: string }> {
+    return this.request('/api/v1/favorites');
+  }
+
+  addFavorite(path: string, label?: string): Promise<{ ok: boolean }> {
+    return this.request('/api/v1/favorites', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, label })
+    });
+  }
+
+  removeFavorite(path: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/v1/favorites?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+  }
+
+  getSubscriptions(): Promise<{ subscriptions: UserSubscription[]; stateBackend: string }> {
+    return this.request('/api/v1/subscriptions');
+  }
+
+  addSubscription(path: string, eventTypes?: string[]): Promise<{ ok: boolean }> {
+    return this.request('/api/v1/subscriptions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, eventTypes })
+    });
+  }
+
+  removeSubscription(path: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/v1/subscriptions?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+  }
+}
+
+export const api = new GatewayApiClient();

@@ -30,21 +30,57 @@ public class WopiIdentityResolver {
     static {
         DEV_PERSONAS.put("elwin", new DevPersona(
                 "elwin",
-                "Elwin (Editor)",
+                "Elwin (Bewerker)",
                 Set.of("fnp8-editor", "fnp8-reader"),
                 Set.of("CN=FN_Editors,OU=Groups,O=ISVD", "CN=Zaakbehandelaars,OU=Groups,O=ISVD")
         ));
         DEV_PERSONAS.put("collega", new DevPersona(
                 "collega",
-                "Collega (Editor)",
+                "Collega (Bewerker)",
                 Set.of("fnp8-editor", "fnp8-reader"),
                 Set.of("CN=FN_Editors,OU=Groups,O=ISVD")
         ));
         DEV_PERSONAS.put("lezer", new DevPersona(
                 "lezer",
-                "Lezer (Alleen-lezen)",
+                "Lezer (Inzien)",
                 Set.of("fnp8-reader"),
                 Set.of("CN=FN_Readers,OU=Groups,O=ISVD")
+        ));
+        DEV_PERSONAS.put("zoeker", new DevPersona(
+                "zoeker",
+                "KCC Medewerker (Alleen Zien)",
+                Set.of("fnp8-meta-viewer"),
+                Set.of("CN=GRP_KCC_Frontoffice,OU=Groups,O=ISVD")
+        ));
+        DEV_PERSONAS.put("funcbeheer", new DevPersona(
+                "funcbeheer",
+                "Functioneel Beheerder (Alleen Mappen)",
+                Set.of("fnp8-func-admin"),
+                Set.of("CN=GRP_FunctioneelBeheer,OU=Groups,O=ISVD")
+        ));
+        DEV_PERSONAS.put("regisseur", new DevPersona(
+                "regisseur",
+                "Dossierregisseur",
+                Set.of("fnp8-case-manager", "fnp8-editor", "fnp8-reader"),
+                Set.of("CN=GRP_Dossierregie,OU=Groups,O=ISVD")
+        ));
+        DEV_PERSONAS.put("compliance", new DevPersona(
+                "compliance",
+                "Archief & Compliance Officer",
+                Set.of("fnp8-compliance"),
+                Set.of("CN=GRP_Compliance,OU=Groups,O=ISVD")
+        ));
+        DEV_PERSONAS.put("admin", new DevPersona(
+                "admin",
+                "Platform Administrator (Geen Inhoud)",
+                Set.of("admin", "fnp8-admin"),
+                Set.of("CN=GRP_PlatformAdmins,OU=Groups,O=ISVD")
+        ));
+        DEV_PERSONAS.put("techbeheer", new DevPersona(
+                "techbeheer",
+                "Technisch Beheerder (Geen Inhoud)",
+                Set.of("fnp8-tech-admin"),
+                Set.of("CN=GRP_TechBeheer,OU=Groups,O=ISVD")
         ));
     }
 

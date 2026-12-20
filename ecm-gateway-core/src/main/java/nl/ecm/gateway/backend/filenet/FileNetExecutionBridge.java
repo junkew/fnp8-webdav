@@ -11,6 +11,7 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import javax.security.auth.Subject;
 
+import com.filenet.api.authentication.OpenTokenCredentials;
 import com.filenet.api.core.Connection;
 import com.filenet.api.core.Domain;
 import com.filenet.api.core.Factory;
@@ -74,26 +75,103 @@ public class FileNetExecutionBridge {
 
     public AuthenticatedScope openScope(GatewayPrincipal principal) {
         FileNetEnvironmentConfig cfg = environmentConfig();
-        boolean passthrough = principal != null && principal.isBasicPassthrough();
-        cfg.validateForConnection(!passthrough);
+        boolean useOidcToken = shouldPropagateOidcToken(principal);
+        boolean passthrough = !useOidcToken && principal != null && principal.isBasicPassthrough();
+        cfg.validateForConnection(!passthrough && !useOidcToken);
 
         configureJaasAndSsl(cfg);
 
-        String user = passthrough ? principal.userId() : cfg.username();
-        String pass = passthrough ? principal.delegatedPassword() : cfg.password();
+        String targetUri = (useOidcToken && gatewayConfig != null && gatewayConfig.filenet().oidcUri().isPresent())
+                ? FileNetEnvironmentConfig.normalizeWsiUri(gatewayConfig.filenet().oidcUri().get())
+                : cfg.uri();
 
-        Connection connection = Factory.Connection.getConnection(cfg.uri());
-        Subject subject = UserContext.createSubject(connection, user, pass, cfg.stanza());
+        Connection connection = Factory.Connection.getConnection(targetUri);
+        Subject subject = useOidcToken
+                ? createOidcTokenSubject(principal)
+                : UserContext.createSubject(
+                        connection,
+                        passthrough ? principal.userId() : cfg.username(),
+                        passthrough ? principal.delegatedPassword() : cfg.password(),
+                        cfg.stanza()
+                );
+
         UserContext uc = UserContext.get();
         uc.pushSubject(subject);
         try {
-            Domain domain = Factory.Domain.fetchInstance(connection, null, null);
-            ObjectStore os = Factory.ObjectStore.fetchInstance(domain, cfg.objectStoreName(), null);
+            boolean eager = gatewayConfig != null && gatewayConfig.filenet().eagerFetchObjectStore();
+            Domain domain = eager
+                    ? Factory.Domain.fetchInstance(connection, null, null)
+                    : Factory.Domain.getInstance(connection, null);
+            ObjectStore os = eager
+                    ? Factory.ObjectStore.fetchInstance(domain, cfg.objectStoreName(), null)
+                    : Factory.ObjectStore.getInstance(domain, cfg.objectStoreName());
             return new AuthenticatedScope(os);
         } catch (RuntimeException e) {
             uc.popSubject();
             throw mapFileNetException(e);
         }
+    }
+
+    /**
+     * Lightweight readiness check for Kubernetes/OpenShift {@code /q/health/ready} when the
+     * {@code filenet} backend is active. Uses {@code fetchInstance} to confirm live CPE connectivity.
+     */
+    public boolean probeReadiness() {
+        try {
+            FileNetEnvironmentConfig cfg = environmentConfig();
+            if (cfg.uri() == null || cfg.uri().isBlank() || cfg.objectStoreName() == null || cfg.objectStoreName().isBlank()) {
+                return false;
+            }
+            if (cfg.username() == null || cfg.username().isBlank() || cfg.password() == null || cfg.password().isBlank()) {
+                // OIDC-only deployment without a static service-account credential: config profile is valid
+                return true;
+            }
+            configureJaasAndSsl(cfg);
+            Connection connection = Factory.Connection.getConnection(cfg.uri());
+            Subject subject = UserContext.createSubject(connection, cfg.username(), cfg.password(), cfg.stanza());
+            UserContext uc = UserContext.get();
+            uc.pushSubject(subject);
+            try {
+                Domain domain = Factory.Domain.fetchInstance(connection, null, null);
+                Factory.ObjectStore.fetchInstance(domain, cfg.objectStoreName(), null);
+                return true;
+            } finally {
+                uc.popSubject();
+            }
+        } catch (Exception e) {
+            LOG.warnf("FileNet CPE readiness probe failed: %s", e.getMessage());
+            return false;
+        }
+    }
+
+    public boolean shouldPropagateOidcToken(GatewayPrincipal principal) {
+        boolean enabled = gatewayConfig == null || gatewayConfig.filenet().propagateOidcToken();
+        return enabled
+                && principal != null
+                && principal.isKeycloakOidc()
+                && principal.bearerToken() != null
+                && !principal.bearerToken().isBlank();
+    }
+
+    public Subject createOidcTokenSubject(GatewayPrincipal principal) {
+        String customHeader = (gatewayConfig != null && gatewayConfig.filenet().oidcTokenHeader().isPresent())
+                ? gatewayConfig.filenet().oidcTokenHeader().get().trim()
+                : null;
+        String token = principal.bearerToken().trim();
+        OpenTokenCredentials creds;
+        if (customHeader != null && !customHeader.isEmpty()) {
+            String headerValue = "Authorization".equalsIgnoreCase(customHeader) && !token.regionMatches(true, 0, "Bearer ", 0, 7)
+                    ? "Bearer " + token
+                    : token;
+            creds = new OpenTokenCredentials(principal.userId(), headerValue, null, customHeader);
+        } else {
+            creds = new OpenTokenCredentials(principal.userId(), token, null);
+        }
+        Subject subject = new Subject();
+        subject.getPrivateCredentials().add(creds);
+        LOG.debugf("Created passwordless FileNet CPE OpenTokenCredentials Subject for user='%s' (customHeader=%s)",
+                principal.userId(), customHeader == null ? "default" : customHeader);
+        return subject;
     }
 
     private void configureJaasAndSsl(FileNetEnvironmentConfig cfg) {

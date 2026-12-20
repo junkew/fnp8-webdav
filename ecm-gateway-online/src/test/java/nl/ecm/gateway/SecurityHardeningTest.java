@@ -5,6 +5,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.quarkus.test.common.http.TestHTTPResource;
 import io.quarkus.test.junit.QuarkusTest;
@@ -14,6 +17,7 @@ import nl.ecm.gateway.backend.memory.InMemoryDavRepository;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.service.VirtualThreadExecutor;
 import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
 import nl.ecm.gateway.security.RedirectUrlValidator;
 import nl.ecm.gateway.security.SecurityAlertEmitter;
@@ -47,6 +51,9 @@ class SecurityHardeningTest {
 
     @Inject
     SecurityAlertEmitter alertEmitter;
+
+    @Inject
+    VirtualThreadExecutor virtualThreads;
 
     @Inject
     TransportSecurityFilter transportSecurityFilter;
@@ -204,6 +211,83 @@ class SecurityHardeningTest {
         transportSecurityFilter.setTrustForwardedHeadersOverride(false);
         HttpResponse<String> spoofed = send("OPTIONS", "/", null, "X-Forwarded-Proto", "https");
         assertEquals(426, spoofed.statusCode());
+    }
+
+    @Test
+    void rangeAndRestDownloadsEnforceSandboxHeadersAndGzipCompressionWorks() throws Exception {
+        String xssHtml = "<html><body><script>alert('xss')</script></body></html>";
+        HttpResponse<String> put = send("PUT", "/attack.html", xssHtml, "Content-Type", "text/html");
+        assertEquals(201, put.statusCode());
+
+        // 206 Partial Content on active HTML must STILL enforce attachment + sandbox CSP
+        HttpResponse<String> rangeRes = send("GET", "/attack.html", null, "Range", "bytes=0-19");
+        assertEquals(206, rangeRes.statusCode());
+        assertEquals("sandbox", rangeRes.headers().firstValue("Content-Security-Policy").orElse(""));
+        assertTrue(rangeRes.headers().firstValue("Content-Disposition").orElse("").startsWith("attachment;"));
+
+        // REST /api/v1/nodes/content download of active HTML must ALSO enforce attachment + sandbox CSP
+        HttpResponse<String> restDl = send(
+                "GET", "/api/v1/nodes/content?path=/attack.html", null,
+                "X-Wopi-Dev-User", "elwin"
+        );
+        assertEquals(200, restDl.statusCode());
+        assertEquals("sandbox", restDl.headers().firstValue("Content-Security-Policy").orElse(""));
+        assertTrue(restDl.headers().firstValue("Content-Disposition").orElse("").startsWith("attachment;"));
+
+        // gzip compression on OpenAPI JSON when Accept-Encoding: gzip is advertised
+        HttpResponse<byte[]> gzipRes = client.send(
+                HttpRequest.newBuilder(baseUri.resolve("/api/v1/openapi.json"))
+                        .header("Accept-Encoding", "gzip")
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+        );
+        assertEquals(200, gzipRes.statusCode());
+        assertEquals("gzip", gzipRes.headers().firstValue("Content-Encoding").orElse(""));
+    }
+
+    @Test
+    void kubernetesHealthProbesAndVirtualThreadBulkheadWork() throws Exception {
+        HttpResponse<String> live = send("GET", "/q/health/live", null);
+        assertEquals(200, live.statusCode());
+        assertTrue(live.body().contains("\"UP\""));
+
+        HttpResponse<String> ready = send("GET", "/q/health/ready", null);
+        assertEquals(200, ready.statusCode());
+        assertTrue(ready.body().contains("\"UP\""));
+        assertTrue(ready.body().contains("ecmBackend"));
+        assertTrue(ready.body().contains("lockBackend"));
+
+        // Verify VirtualThreadExecutor bulkhead rejects when saturated and recovers immediately
+        virtualThreads.configureBulkhead(1, 50, 15);
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            CountDownLatch rejectedLatch = new CountDownLatch(1);
+            AtomicBoolean rejected = new AtomicBoolean(false);
+
+            virtualThreads.execute(() -> {
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+
+            virtualThreads.execute(() -> {
+            }, () -> {
+                rejected.set(true);
+                rejectedLatch.countDown();
+            });
+            assertTrue(rejectedLatch.await(2, TimeUnit.SECONDS));
+            assertTrue(rejected.get());
+
+            release.countDown();
+        } finally {
+            virtualThreads.configureBulkhead(128, 5000, 15);
+        }
     }
 
     private HttpResponse<String> send(String method, String path, String body, String... headers) throws Exception {

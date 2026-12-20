@@ -79,20 +79,53 @@ public record GatewayPrincipal(
             if (target == null || target.isBlank()) {
                 continue;
             }
-            String norm = target.trim().toLowerCase(Locale.ROOT);
+            String normTarget = normalizeGroupToken(target);
+            String targetCn = extractCn(target);
             for (String role : roles) {
-                if (role.trim().toLowerCase(Locale.ROOT).equals(norm)) {
+                if (matchesIdentifier(role, normTarget, targetCn)) {
                     return true;
                 }
             }
             for (String group : groups) {
-                String gl = group.trim().toLowerCase(Locale.ROOT);
-                if (gl.equals(norm) || gl.equals("/" + norm) || gl.startsWith("cn=" + norm + ",")) {
+                if (matchesIdentifier(group, normTarget, targetCn)) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private static boolean matchesIdentifier(String actual, String normTarget, String targetCn) {
+        if (actual == null || actual.isBlank()) {
+            return false;
+        }
+        String normActual = normalizeGroupToken(actual);
+        if (normActual.equals(normTarget)) {
+            return true;
+        }
+        String actualCn = extractCn(actual);
+        return actualCn != null && targetCn != null && actualCn.equals(targetCn);
+    }
+
+    private static String normalizeGroupToken(String raw) {
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        while (s.startsWith("/")) {
+            s = s.substring(1);
+        }
+        return s;
+    }
+
+    private static String extractCn(String raw) {
+        String s = normalizeGroupToken(raw);
+        if (s.startsWith("cn=")) {
+            int comma = s.indexOf(',');
+            return comma > 3 ? s.substring(3, comma).trim() : s.substring(3).trim();
+        }
+        if (s.contains("/")) {
+            int lastSlash = s.lastIndexOf('/');
+            return s.substring(lastSlash + 1).trim();
+        }
+        return s;
     }
 
     @Override

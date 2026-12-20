@@ -59,6 +59,9 @@ public class GatewayWireTapFilter {
     @Inject
     GatewayConfig config;
 
+    @Inject
+    GatewayMetrics metrics;
+
     public void handleWebDav(RoutingContext ctx) {
         if (!config.audit().enabled()) {
             ctx.next();
@@ -110,6 +113,7 @@ public class GatewayWireTapFilter {
         String remoteIp = resolveRemoteIp(ctx);
         Map<String, String> reqHeaders = collectSanitizedHeaders(ctx.request().headers());
 
+        metrics.recordRequest("WEBDAV", method, status, durationMs);
         emitLog("WEBDAV", client, method, uri, status, durationMs, resBytes, remoteIp, user, reqHeaders,
                 ctx.get(CTX_ERROR), ctx.get(CTX_REQ_XML), ctx.get(CTX_RES_XML));
     }
@@ -125,6 +129,7 @@ public class GatewayWireTapFilter {
         String user = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME);
         String remoteIp = resolveRemoteIp(ctx);
 
+        metrics.recordRequest("WOPI", label, status, durationMs);
         emitLog("WOPI", "WOPI-Collabora", label, path, status, durationMs, resBytes, remoteIp, user,
                 Map.of(), ctx.get(CTX_ERROR), null, null);
     }
@@ -197,6 +202,8 @@ public class GatewayWireTapFilter {
 
             if (status >= 500) {
                 AUDIT_LOG.error(msg.toString());
+            } else if (status == 404 && isExpectedClientProbe(path)) {
+                AUDIT_LOG.debug(msg.toString());
             } else if (status >= 400) {
                 AUDIT_LOG.warn(msg.toString());
             } else {
@@ -255,6 +262,27 @@ public class GatewayWireTapFilter {
             return s;
         }
         return s.substring(0, maxChars) + "...[truncated " + (s.length() - maxChars) + " chars]";
+    }
+
+    private static boolean isExpectedClientProbe(String path) {
+        if (path == null) {
+            return false;
+        }
+        String lower = path.toLowerCase(Locale.ROOT);
+        int q = lower.indexOf('?');
+        if (q >= 0) {
+            lower = lower.substring(0, q);
+        }
+        int slash = lower.lastIndexOf('/');
+        String name = slash >= 0 ? lower.substring(slash + 1) : lower;
+        return "desktop.ini".equals(name)
+                || "thumbs.db".equals(name)
+                || "folder.jpg".equals(name)
+                || "folder.gif".equals(name)
+                || "favicon.ico".equals(name)
+                || "autorun.inf".equals(name)
+                || ".ds_store".equals(name)
+                || name.startsWith("._");
     }
 
     private static String singleLine(String xml) {

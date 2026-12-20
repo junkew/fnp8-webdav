@@ -49,5 +49,10 @@ config/
 filenet.properties
 local-repo/
 
-# Local filesystem sandbox ("speeltuin") data directory
+# Local filesystem sandbox ("speeltuin") data & app-state directories
 sandbox-data/
+sandbox-state/
+
+# Node / React frontend dependencies
+node_modules/
+dist/

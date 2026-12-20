@@ -2,10 +2,12 @@
 
 Enterprise-klaar, multi-module **ECM Gateway**-platform gebouwd op **Java 21 + Quarkus 4.0.1 + Vert.x Web**, opgezet volgens **Hexagonal Architecture (Ports & Adapters)** met pluggable ECM-backends (**IBM FileNet P8 5.7**, een lokale **Filesystem-speeltuin**, **In-Memory** voor snelle tests, en direct uitbreidbaar voor bijv. **OpenText Content Server / Extended ECM**).
 
-Biedt drie complementaire kanalen op één gedeelde ECM-kern:
-- **WebDAV (RFC 4918 / DeltaV / MS-WDVME)** — direct werken vanuit Windows 11 Verkenner en MS Office.
+Biedt vier complementaire bouwblokken op één gedeelde ECM-kern:
+- **WebDAV (RFC 4918 / DeltaV / MS-WDVME)** — direct werken vanuit Windows 11 Verkenner en MS Office (incl. passwordless `oidc-token` ondersteuning).
+- **REST/JSON + OpenAPI v1 API (`/api/v1/*`)** — protocol-onafhankelijke JSON-afgeleide voor content, versies, mapregels, configureerbare RBAC-rollen, ACL-simulatie, favorieten en abonnementen.
 - **WOPI Host (Collabora Online)** — browser-based co-authoring, visueel mapregels-beheer en Keycloak OIDC / ISVD-koppeling (`/wopi/ui`).
-- **MDTO Bulk Ingest Engine** — losstaande 2-fasen archief-ingest voor mappenbomen met gemengde binaire bestanden (`.docx`, `.pdf`, `.zip`, `.msi`, …) + `.mdto` sidecar-bestanden (JSON & XML).
+- **Standalone Quarkus + React Admin Portal (`ecm-admin-portal`)** — losstaande compacte rollen- en rechten-cockpit over HTTPS op poort `8444` (nul FileNet/core compile-afhankelijkheid, praat puur over `/api/v1/*`), met dual-backend **AppStateStore** (`filesystem` voor snelle lokale dev én gepoolde HikariCP `postgresql` voor multi-pod MicroShift/OpenShift met 20.000+ gebruikers).
+- **MDTO Bulk Ingest Engine (`ecm-gateway-ingest`)** — losstaande 2-fasen archief-ingest voor mappenbomen met gemengde binaire bestanden + `.mdto` sidecar-bestanden (JSON & XML).
 
 ---
 
@@ -16,18 +18,24 @@ fnp8-webdav (ecm-gateway-parent — Maven Multi-Module Reactor)
 ├── ecm-gateway-core/              Gedeelde Hexagonal kern + ECM-adapters (herbruikbaar door Online én Bulk Ingest)
 │   ├── core/config/               GatewayConfig & WopiConfig (fail-safe productie-defaults)
 │   ├── core/domain/               DavPath, DavNode/Document/Collection, DavVersion, FolderWritePolicy, GatewayPrincipal
+│   ├── core/rbac/                 EcmCapability (23 acties / 5 groepen), RoleDefinition, DefaultRoleCatalog (8 SoD-rollen),
+│   │                              AclAssignment, NodeAcl, EffectivePermissionEvaluator
+│   ├── core/state/                AppStateStore port + FileSystemAppStateStore (dev) + PostgresAppStateStore (MicroShift 10k+)
 │   ├── core/port/                 DavRepository, DavVersionRepository, LockManager, NodeVisibilityPolicy,
-│   │                              NodeWritePolicy, NamingConventionRule, MetadataEnricher, DocumentMetadataValidator
+│   │                              NodeWritePolicy, NamingConventionRule, MetadataEnricher, DocumentMetadataValidator, NativeAclSyncPort
 │   ├── core/service/              RepositoryRegistry (CDI), FilteringDavRepository (Decorator), MimeTypeResolver
 │   ├── core/convention/           WindowsNameValidator, BuiltInFolder/FileNamingConventionRule,
 │   │                              ParentFolderMetadataEnricher, ShortLivedPathAliasCache
 │   ├── core/visibility/           OsJunk, HiddenContainer, HiddenPath, FolderAttributeWritePolicy, RootSmartFolderGuide
-│   └── backend/                   memory/, filesystem/ (speeltuin + .ecm-folder.json), filenet/ (IBM FileNet P8 5.7)
-├── ecm-gateway-online/            Quarkus 4 + Vert.x WebDAV & WOPI Host voor interactieve eindgebruikers
+│   └── backend/                   memory/, filesystem/ (speeltuin + .ecm-folder.json), filenet/ (CPE OpenToken + Native ACL)
+├── ecm-gateway-online/            Quarkus 4 + Vert.x WebDAV, REST/JSON v1 & WOPI Host voor interactieve eindgebruikers
 │   ├── security/                  SecurityPostureValidator, TransportSecurityFilter, RateLimitAndAbuseFilter,
-│   │                              SecurityAlertEmitter, RedirectUrlValidator, WebDavAuthFilter, oidc/*
+│   │                              SecurityAlertEmitter, RedirectUrlValidator, WebDavAuthFilter (oidc-token), WebDavRbacEnforcer, oidc/*
 │   ├── observability/             GatewayWireTapFilter & ClientDetector (één Loki/OTel audit-pipeline)
-│   └── protocol/                  http/, webdav/ (RFC 4918 / DeltaV / MS-WDVME), wopi/ (Collabora + Mapregels UI)
+│   └── protocol/                  http/, rest/ (/api/v1/* + OpenAPI 3.0.3), webdav/, wopi/
+├── ecm-admin-portal/              Apart Quarkus 4 + React 18/TypeScript Admin Portal (poort 8081, praat puur via /api/v1/*)
+│   ├── java/nl/ecm/portal/        PortalGatewayProxy (BFF proxy + health, 0 afhankelijkheid op FileNet of core)
+│   └── src/main/webui/            Vite + React/TS Cockpit (Compact / 5 Groepen / Alle 23 acties, Rollen-editor, Simulator, Favorieten)
 └── ecm-gateway-ingest/            High-Volume 2-fasen Bulk Ingest Engine voor MDTO / Sidecar-bomen
     ├── ingest/sidecar/            SidecarParserRegistry: MdtoJsonSidecarParser + MdtoXmlSidecarParser (uitbreidbaar naar E-ARK)
     ├── ingest/ledger/             JsonFileIngestLedger (herstartbare checkpoint-ledger voor idempotentie)
@@ -36,9 +44,10 @@ fnp8-webdav (ecm-gateway-parent — Maven Multi-Module Reactor)
 ```
 
 Zie ook de verdiepende documentatie:
+- [QUICKSTART-TESTFLOWS.md](QUICKSTART-TESTFLOWS.md) — Stap-voor-stap opstart- & installatie-instructies met kant-en-klare PowerShell-testcommando's voor slimme mappen, Windows-icoontjes, schrijfregels, RBAC-rechten (`ACL`) en WebDAV-sessiebeheer.
 - [ecm-gateway-ingest/README.md](ecm-gateway-ingest/README.md) — MDTO sidecar-specificatie, Pre-Flight dry-run, 2-fasen bulk ingest en herstartbaarheid.
 - [SECURITY.md](SECURITY.md) — Threat model, security hardening, rate limiting en Grafana/Loki alert-regels.
-- [TODO.md](TODO.md) — Enterprise roadmap & backlog (o.a. Windows `cfapi` Sync Client, SharePoint SPFx/Intake, OpenText-adapter en 10–30 TB MDTO-opschaling).
+- [TODO.md](TODO.md) — Enterprise roadmap & backlog (o.a. Windows `cfapi` Sync Client, SharePoint SPFx/Intake, OpenText-adapter, 10–30 TB MDTO-opschaling en Kubernetes/OpenShift multi-pod checklist).
 
 ### Toegepaste Patterns & Guardrails
 - **Plugin Registry (`RepositoryRegistry` via CDI `Instance<...>`):** nieuwe ECM-adapters (bijv. **OpenText**), zichtbaarheidsregels, naamconventies en metadata-verrijkers pluggen in zonder wijzigingen aan `core`, WebDAV of WOPI.
@@ -64,7 +73,7 @@ Kopieer [filenet.properties.example](filenet.properties.example) naar `filenet.p
 ```powershell
 .\mvnw.cmd test
 ```
-Draait Checkstyle (`0 violations`) én alle 33 geautomatiseerde tests over `ecm-gateway-core`, `ecm-gateway-online` en `ecm-gateway-ingest`.
+Draait Checkstyle (`0 violations`) én alle 47 geautomatiseerde tests over `ecm-gateway-core`, `ecm-gateway-online`, `ecm-gateway-ingest` en `ecm-admin-portal`.
 
 ### 2. Ondersteunende Docker-stack starten (Grafana/Loki + Collabora Online)
 ```powershell
@@ -73,7 +82,14 @@ docker compose up -d
 - **Grafana / Loki UI:** `http://localhost:3000` (`admin` / `admin` → *Explore* → *Loki*)
 - **Collabora Online (CODE):** `http://localhost:9980`
 
-### 3. Quarkus Online Gateway live starten (`ecm-gateway-online`)
+### 3. Quarkus Online Gateway live starten — HTTPS-only (`ecm-gateway-online`, poort `8443`)
+Ook in `%dev` draait de gateway **strikt over HTTPS** (`quarkus.http.insecure-requests=disabled`, `gateway.security.require-https=true`; plain HTTP op `:8080` wordt geweigerd).
+
+Genereer en vertrouw het lokale dev-certificaat éénmalig in Windows (zodat Chrome, Edge en Windows Verkenner WebClient `https://localhost:8443` en `:8444` zonder waarschuwing vertrouwen):
+```powershell
+.\scripts\setup-dev-https.ps1 -TrustInWindows
+```
+
 > **Let op (PowerShell):** zet in PowerShell **altijd dubbele aanhalingstekens** om `-D`-properties met een punt (`.`), anders splitst PowerShell het argument op de punt en geeft Maven een `Unknown lifecycle phase` fout.
 
 ```powershell
@@ -89,9 +105,31 @@ docker compose up -d
 # Ander FileNet-profiel kiezen
 .\mvnw.cmd -pl ecm-gateway-online -am quarkus:dev "-Dgateway.filenet.env=A1"
 ```
-- **WebDAV endpoint:** `http://localhost:8080/` (Windows Verkenner: `\\localhost@8080\DavWWWRoot\`)
-- **Collabora Online (WOPI) & Mapregels UI:** `http://localhost:8080/wopi/ui`
-- **Quarkus Dev UI:** `http://localhost:8080/q/dev-ui`
+- **WebDAV endpoint (HTTPS):** `https://localhost:8443/` (Windows Verkenner: `\\localhost@SSL@8443\DavWWWRoot\`, of `net use Z: https://localhost:8443`)
+- **REST/JSON + OpenAPI v1:** `https://localhost:8443/api/v1/openapi.json` en `https://localhost:8443/api/v1/info`
+- **Collabora Online (WOPI) & Mapregels UI:** `https://localhost:8443/wopi/ui`
+- **Quarkus Dev UI:** `https://localhost:8443/q/dev-ui`
+
+### 3b. Standalone React + Quarkus Admin Portal starten — HTTPS-only (`ecm-admin-portal`, poort `8444`)
+In een tweede PowerShell-terminal (terwijl `ecm-gateway-online` op `https://localhost:8443` draait):
+```powershell
+.\mvnw.cmd -pl ecm-admin-portal quarkus:dev
+```
+Open vervolgens **`https://localhost:8444/`** voor de compacte Rollen- & Rechten-cockpit (weergaven *Compact* / *5 Groepen* / *Alle 23 acties*, live Rollen-editor met ISVD/AD-groepen & DLP download-quota, *"Test rechten als..."* simulator, instant server-side zoekbalk, en Favorieten/Abonnementen).
+
+**App State Store schakelen (`filesystem` lokaal vs `postgresql` in MicroShift):**
+```powershell
+# Standaard (lokaal op schijf in ./sandbox-state — nul database nodig)
+"-Dgateway.state.backend=filesystem"
+
+# MicroShift PostgreSQL (voor 10.000+ gebruikers; maakt schema automatisch aan)
+"-Dgateway.state.backend=postgresql" "-Dgateway.state.postgres.jdbc-url=jdbc:postgresql://postgres.example.internal:5432/ecmgateway" "-Dgateway.state.postgres.username=..." "-Dgateway.state.postgres.password=..."
+```
+
+**Passwordless OIDC Token Auth (nul wachtwoorden in de gateway):**
+- Zet `"-Dgateway.webdav.auth-mode=oidc-token"` om alleen cryptografisch geverifieerde Keycloak Bearer JWT's of OIDC-sessiecookies toe te staan (incl. scoped JWT in het Windows WebDAV-wachtwoordveld).
+- `FileNetExecutionBridge` propageert geverifieerde OIDC JWT's automatisch via IBM FileNet P8 5.7 `OpenTokenCredentials` naar `cpe-oidc` (`gateway.filenet.propagate-oidc-token=true`, optioneel `gateway.filenet.oidc-uri` en `gateway.filenet.oidc-token-header`).
+- Zet `"-Dgateway.rbac.enforce=true"` om capability-handhaving (o.a. *Zien* vs *Inzien* vs *Bewerken* en Separation of Duties) live op WebDAV en REST/JSON af te dwingen.
 
 ### 4. MDTO Bulk Ingest voorbeeldset draaien (`ecm-gateway-ingest`)
 ```powershell

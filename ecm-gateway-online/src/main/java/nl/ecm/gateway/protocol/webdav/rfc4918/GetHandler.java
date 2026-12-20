@@ -3,17 +3,20 @@ package nl.ecm.gateway.protocol.webdav.rfc4918;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Locale;
-import java.util.Set;
 
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import jakarta.enterprise.context.ApplicationScoped;
-import nl.ecm.gateway.protocol.webdav.DavContext;
-import nl.ecm.gateway.protocol.webdav.WebDavMethodHandler;
+import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavContentStream;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavNode;
+import nl.ecm.gateway.core.domain.FolderWritePolicy;
+import nl.ecm.gateway.observability.GatewayMetrics;
+import nl.ecm.gateway.protocol.http.HttpStreamUtil;
+import nl.ecm.gateway.protocol.webdav.DavContext;
+import nl.ecm.gateway.protocol.webdav.WebDavMethodHandler;
+import nl.ecm.gateway.security.ContentDownloadRateLimiter;
 
 /**
  * RFC 9110 / RFC 4918 {@code GET} with chunked streaming and HTTP {@code Range} ({@code 206 Partial Content}) support.
@@ -21,15 +24,11 @@ import nl.ecm.gateway.core.domain.DavNode;
 @ApplicationScoped
 public class GetHandler implements WebDavMethodHandler {
 
-    private static final int CHUNK_SIZE = 64 * 1024;
-    private static final Set<String> ACTIVE_BROWSER_MIME_TYPES = Set.of(
-            "text/html",
-            "application/xhtml+xml",
-            "image/svg+xml",
-            "text/javascript",
-            "application/javascript",
-            "application/ecmascript"
-    );
+    @Inject
+    ContentDownloadRateLimiter contentDownloadRateLimiter;
+
+    @Inject
+    GatewayMetrics metrics;
 
     @Override
     public HttpMethod method() {
@@ -60,6 +59,11 @@ public class GetHandler implements WebDavMethodHandler {
             return;
         }
 
+        boolean virtualInfo = isVirtualSystemFile(node);
+        if (!virtualInfo) {
+            contentDownloadRateLimiter.enforce(ctx.routingContext(), ctx.principal(), node.path());
+        }
+
         if (matchesIfNoneMatch(ctx.header("If-None-Match"), node.etag())) {
             ctx.response()
                     .setStatusCode(304)
@@ -74,7 +78,7 @@ public class GetHandler implements WebDavMethodHandler {
             String rangeHeader = ctx.header("Range");
 
             if (rangeHeader != null && rangeHeader.startsWith("bytes=") && total > 0) {
-                streamByteRange(ctx, content, rangeHeader, total);
+                streamByteRange(ctx, node, content, rangeHeader, total);
                 return;
             }
 
@@ -84,7 +88,10 @@ public class GetHandler implements WebDavMethodHandler {
                     .putHeader("ETag", content.etag())
                     .putHeader("Last-Modified", DavContext.formatHttpDate(content.lastModifiedAt()))
                     .putHeader("Accept-Ranges", "bytes");
-            applyDownloadSandboxHeaders(res, content.contentType(), node.displayName());
+            if (virtualInfo) {
+                res.putHeader("Cache-Control", "private, max-age=60");
+            }
+            HttpStreamUtil.applyActiveContentSandboxHeaders(res, content.contentType(), node.displayName());
 
             if (total >= 0) {
                 res.putHeader("Content-Length", String.valueOf(total));
@@ -92,12 +99,13 @@ public class GetHandler implements WebDavMethodHandler {
                 res.setChunked(true);
             }
 
-            streamBytes(content.stream(), res, Long.MAX_VALUE);
+            long written = HttpStreamUtil.streamWithBackpressure(content.stream(), res, Long.MAX_VALUE);
+            metrics.recordDownloadBytes("WEBDAV", written);
             res.end();
         }
     }
 
-    private void streamByteRange(DavContext ctx, DavContentStream content, String rangeHeader, long total) throws Exception {
+    private void streamByteRange(DavContext ctx, DavNode node, DavContentStream content, String rangeHeader, long total) throws Exception {
         String spec = rangeHeader.substring("bytes=".length()).trim();
         int comma = spec.indexOf(',');
         if (comma > 0) {
@@ -152,24 +160,11 @@ public class GetHandler implements WebDavMethodHandler {
                 .putHeader("Accept-Ranges", "bytes")
                 .putHeader("Content-Range", "bytes " + start + "-" + end + "/" + total)
                 .putHeader("Content-Length", String.valueOf(length));
+        HttpStreamUtil.applyActiveContentSandboxHeaders(res, content.contentType(), node.displayName());
 
-        streamBytes(in, res, length);
+        long written = HttpStreamUtil.streamWithBackpressure(in, res, length);
+        metrics.recordDownloadBytes("WEBDAV", written);
         res.end();
-    }
-
-    private static void streamBytes(InputStream in, io.vertx.core.http.HttpServerResponse res, long maxBytes) throws Exception {
-        byte[] buf = new byte[CHUNK_SIZE];
-        long remaining = maxBytes;
-        while (remaining > 0) {
-            int toRead = (int) Math.min(buf.length, remaining);
-            int read = in.read(buf, 0, toRead);
-            if (read == -1) {
-                break;
-            }
-            byte[] slice = (read == buf.length) ? buf.clone() : java.util.Arrays.copyOf(buf, read);
-            res.write(Buffer.buffer(slice));
-            remaining -= read;
-        }
     }
 
     private static String renderHtmlDirectory(DavNode dir, List<DavNode> children) {
@@ -195,35 +190,6 @@ public class GetHandler implements WebDavMethodHandler {
         return sb.toString();
     }
 
-    private static void applyDownloadSandboxHeaders(
-            io.vertx.core.http.HttpServerResponse res,
-            String contentType,
-            String fileName
-    ) {
-        if (!isActiveBrowserContent(contentType, fileName)) {
-            return;
-        }
-        String safeName = fileName == null ? "download" : fileName.replaceAll("[^A-Za-z0-9._\\- ]", "_");
-        res.putHeader("Content-Disposition", "attachment; filename=\"" + safeName + "\"");
-        res.putHeader("Content-Security-Policy", "sandbox");
-    }
-
-    private static boolean isActiveBrowserContent(String contentType, String fileName) {
-        if (contentType != null) {
-            String baseMime = contentType.split(";")[0].trim().toLowerCase(Locale.ROOT);
-            if (ACTIVE_BROWSER_MIME_TYPES.contains(baseMime)) {
-                return true;
-            }
-        }
-        if (fileName != null) {
-            String lower = fileName.toLowerCase(Locale.ROOT);
-            return lower.endsWith(".html") || lower.endsWith(".htm")
-                    || lower.endsWith(".xhtml") || lower.endsWith(".svg")
-                    || lower.endsWith(".js") || lower.endsWith(".mjs");
-        }
-        return false;
-    }
-
     private static String escapeHtml(String text) {
         if (text == null || text.isEmpty()) {
             return "";
@@ -233,6 +199,11 @@ public class GetHandler implements WebDavMethodHandler {
                 .replace(">", "&gt;")
                 .replace("\"", "&quot;")
                 .replace("'", "&#39;");
+    }
+
+    private static boolean isVirtualSystemFile(DavNode node) {
+        return node.customProperties() != null
+                && "true".equalsIgnoreCase(node.customProperties().get(FolderWritePolicy.PROP_INTERNAL_VIRTUAL_INFO));
     }
 
     static boolean matchesIfNoneMatch(String ifNoneMatchHeader, String currentEtag) {

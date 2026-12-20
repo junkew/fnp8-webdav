@@ -1,0 +1,421 @@
+package nl.ecm.gateway.core.state;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.rbac.DefaultRoleCatalog;
+import nl.ecm.gateway.core.rbac.NodeAcl;
+import nl.ecm.gateway.core.rbac.RoleDefinition;
+
+/**
+ * Scalable JDBC PostgreSQL implementation of {@link AppStateStore} targeting MicroShift/OpenShift
+ * PostgreSQL instances (designed for 10,000+ users without polluting IBM FileNet P8 ObjectStore).
+ *
+ * <p>Uses exclusively parameterized {@link PreparedStatement} queries and automatically initializes
+ * indexed tables ({@code ecm_roles}, {@code ecm_node_acls}, {@code ecm_user_favorites},
+ * {@code ecm_user_subscriptions}) when {@code gateway.state.postgres.auto-create-schema=true}.
+ */
+@ApplicationScoped
+public class PostgresAppStateStore implements AppStateStore {
+
+    public static final String DDL_SCHEMA = """
+            CREATE TABLE IF NOT EXISTS ecm_roles (
+                role_id VARCHAR(128) PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                sort_order INT NOT NULL DEFAULT 100,
+                updated_at TIMESTAMP NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ecm_node_acls (
+                node_path VARCHAR(1024) PRIMARY KEY,
+                inherit_from_parent BOOLEAN NOT NULL DEFAULT TRUE,
+                payload_json TEXT NOT NULL,
+                updated_at TIMESTAMP NOT NULL,
+                updated_by VARCHAR(255) NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ecm_user_favorites (
+                user_id VARCHAR(255) NOT NULL,
+                node_path VARCHAR(1024) NOT NULL,
+                node_id VARCHAR(255) NOT NULL,
+                label VARCHAR(512) NOT NULL,
+                is_collection BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (user_id, node_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ecm_fav_user ON ecm_user_favorites (user_id);
+            CREATE TABLE IF NOT EXISTS ecm_user_subscriptions (
+                user_id VARCHAR(255) NOT NULL,
+                node_path VARCHAR(1024) NOT NULL,
+                node_id VARCHAR(255) NOT NULL,
+                event_types_json TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (user_id, node_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ecm_sub_user ON ecm_user_subscriptions (user_id);
+            """;
+
+    @Inject
+    PostgresDataSourceProvider dataSourceProvider;
+
+    public void setConnectionOverride(String jdbcUrl, String username, String password) {
+        dataSourceProvider.setConnectionOverride(jdbcUrl, username, password);
+    }
+
+    @Override
+    public String backendName() {
+        return "postgresql";
+    }
+
+    @Override
+    public Set<String> aliases() {
+        return Set.of("postgres", "pg", "jdbc");
+    }
+
+    @Override
+    public List<RoleDefinition> listRoles() {
+        ensureSchema();
+        List<RoleDefinition> result = new ArrayList<>();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT payload_json FROM ecm_roles ORDER BY sort_order ASC, role_id ASC");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                result.add(RoleDefinition.fromJson(new JsonObject(rs.getString(1))));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed listing roles from PostgreSQL", e);
+        }
+        if (result.isEmpty()) {
+            resetDefaultRoles();
+            return DefaultRoleCatalog.defaults();
+        }
+        return List.copyOf(result);
+    }
+
+    @Override
+    public Optional<RoleDefinition> findRole(String roleId) {
+        if (roleId == null || roleId.isBlank()) {
+            return Optional.empty();
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement("SELECT payload_json FROM ecm_roles WHERE role_id = ?")) {
+            ps.setString(1, roleId.trim());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(RoleDefinition.fromJson(new JsonObject(rs.getString(1))));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed reading role " + roleId + " from PostgreSQL", e);
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public RoleDefinition saveRole(RoleDefinition role) {
+        ensureSchema();
+        try (Connection conn = openConnection()) {
+            upsertRole(conn, role, 100);
+            return role;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed saving role " + role.roleId() + " to PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public boolean deleteRole(String roleId) {
+        if (roleId == null || roleId.isBlank()) {
+            return false;
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_roles WHERE role_id = ?")) {
+            ps.setString(1, roleId.trim());
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed deleting role " + roleId + " from PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public void resetDefaultRoles() {
+        ensureSchema();
+        try (Connection conn = openConnection()) {
+            try (Statement st = conn.createStatement()) {
+                st.executeUpdate("DELETE FROM ecm_roles");
+            }
+            int idx = 1;
+            for (RoleDefinition def : DefaultRoleCatalog.defaults()) {
+                upsertRole(conn, def, idx++);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed resetting default roles in PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public Optional<NodeAcl> findNodeAcl(DavPath path) {
+        if (path == null) {
+            return Optional.empty();
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement("SELECT payload_json FROM ecm_node_acls WHERE node_path = ?")) {
+            ps.setString(1, path.value());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(NodeAcl.fromJson(new JsonObject(rs.getString(1))));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed reading ACL for " + path + " from PostgreSQL", e);
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public List<NodeAcl> listNodeAcls() {
+        ensureSchema();
+        List<NodeAcl> result = new ArrayList<>();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement("SELECT payload_json FROM ecm_node_acls ORDER BY node_path ASC");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                result.add(NodeAcl.fromJson(new JsonObject(rs.getString(1))));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed listing node ACLs from PostgreSQL", e);
+        }
+        return List.copyOf(result);
+    }
+
+    @Override
+    public NodeAcl saveNodeAcl(NodeAcl acl) {
+        ensureSchema();
+        String sql = """
+                INSERT INTO ecm_node_acls (node_path, inherit_from_parent, payload_json, updated_at, updated_by)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (node_path) DO UPDATE
+                SET inherit_from_parent = EXCLUDED.inherit_from_parent,
+                    payload_json = EXCLUDED.payload_json,
+                    updated_at = EXCLUDED.updated_at,
+                    updated_by = EXCLUDED.updated_by
+                """;
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, acl.path().value());
+            ps.setBoolean(2, acl.inheritFromParent());
+            ps.setString(3, acl.toJson().encode());
+            ps.setTimestamp(4, Timestamp.from(acl.updatedAt()));
+            ps.setString(5, acl.updatedBy());
+            ps.executeUpdate();
+            return acl;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed saving ACL for " + acl.path() + " to PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public void deleteNodeAcl(DavPath path) {
+        if (path == null) {
+            return;
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_node_acls WHERE node_path = ?")) {
+            ps.setString(1, path.value());
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed deleting ACL for " + path + " from PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public List<UserFavorite> listFavorites(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return List.of();
+        }
+        ensureSchema();
+        List<UserFavorite> list = new ArrayList<>();
+        String sql = "SELECT user_id, node_id, node_path, label, is_collection, created_at "
+                + "FROM ecm_user_favorites WHERE user_id = ? ORDER BY created_at DESC";
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, userId.trim());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    list.add(new UserFavorite(
+                            rs.getString(1),
+                            rs.getString(2),
+                            rs.getString(3),
+                            rs.getString(4),
+                            rs.getBoolean(5),
+                            rs.getTimestamp(6).toInstant()
+                    ));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed listing favorites from PostgreSQL", e);
+        }
+        return List.copyOf(list);
+    }
+
+    @Override
+    public UserFavorite saveFavorite(UserFavorite favorite) {
+        ensureSchema();
+        String sql = """
+                INSERT INTO ecm_user_favorites (user_id, node_path, node_id, label, is_collection, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (user_id, node_path) DO UPDATE
+                SET node_id = EXCLUDED.node_id,
+                    label = EXCLUDED.label,
+                    is_collection = EXCLUDED.is_collection
+                """;
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, favorite.userId());
+            ps.setString(2, favorite.nodePath());
+            ps.setString(3, favorite.nodeId());
+            ps.setString(4, favorite.label());
+            ps.setBoolean(5, favorite.collection());
+            ps.setTimestamp(6, Timestamp.from(favorite.createdAt()));
+            ps.executeUpdate();
+            return favorite;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed saving favorite to PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public boolean removeFavorite(String userId, String nodePath) {
+        if (userId == null || userId.isBlank() || nodePath == null || nodePath.isBlank()) {
+            return false;
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "DELETE FROM ecm_user_favorites WHERE user_id = ? AND node_path = ?")) {
+            ps.setString(1, userId.trim());
+            ps.setString(2, DavPath.of(nodePath).value());
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed deleting favorite from PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public List<UserSubscription> listSubscriptions(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return List.of();
+        }
+        ensureSchema();
+        List<UserSubscription> list = new ArrayList<>();
+        String sql = "SELECT user_id, node_id, node_path, event_types_json, created_at "
+                + "FROM ecm_user_subscriptions WHERE user_id = ? ORDER BY created_at DESC";
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, userId.trim());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    JsonArray arr = new JsonArray(rs.getString(4));
+                    List<String> events = new ArrayList<>();
+                    for (int i = 0; i < arr.size(); i++) {
+                        events.add(arr.getString(i));
+                    }
+                    list.add(new UserSubscription(
+                            rs.getString(1),
+                            rs.getString(2),
+                            rs.getString(3),
+                            events,
+                            rs.getTimestamp(5).toInstant()
+                    ));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed listing subscriptions from PostgreSQL", e);
+        }
+        return List.copyOf(list);
+    }
+
+    @Override
+    public UserSubscription saveSubscription(UserSubscription subscription) {
+        ensureSchema();
+        String sql = """
+                INSERT INTO ecm_user_subscriptions (user_id, node_path, node_id, event_types_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (user_id, node_path) DO UPDATE
+                SET node_id = EXCLUDED.node_id,
+                    event_types_json = EXCLUDED.event_types_json
+                """;
+        JsonArray arr = new JsonArray();
+        subscription.eventTypes().forEach(arr::add);
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, subscription.userId());
+            ps.setString(2, subscription.nodePath());
+            ps.setString(3, subscription.nodeId());
+            ps.setString(4, arr.encode());
+            ps.setTimestamp(5, Timestamp.from(subscription.createdAt()));
+            ps.executeUpdate();
+            return subscription;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed saving subscription to PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public boolean removeSubscription(String userId, String nodePath) {
+        if (userId == null || userId.isBlank() || nodePath == null || nodePath.isBlank()) {
+            return false;
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "DELETE FROM ecm_user_subscriptions WHERE user_id = ? AND node_path = ?")) {
+            ps.setString(1, userId.trim());
+            ps.setString(2, DavPath.of(nodePath).value());
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed deleting subscription from PostgreSQL", e);
+        }
+    }
+
+    private void upsertRole(Connection conn, RoleDefinition role, int sortOrder) throws SQLException {
+        String sql = """
+                INSERT INTO ecm_roles (role_id, payload_json, sort_order, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (role_id) DO UPDATE
+                SET payload_json = EXCLUDED.payload_json,
+                    updated_at = EXCLUDED.updated_at
+                """;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, role.roleId());
+            ps.setString(2, role.toJson().encode());
+            ps.setInt(3, sortOrder);
+            ps.setTimestamp(4, Timestamp.from(Instant.now()));
+            ps.executeUpdate();
+        }
+    }
+
+    private void ensureSchema() {
+        // Handled idempotently via versioned migrations in PostgresDataSourceProvider.getConnection()
+    }
+
+    private Connection openConnection() throws SQLException {
+        return dataSourceProvider.getConnection();
+    }
+}

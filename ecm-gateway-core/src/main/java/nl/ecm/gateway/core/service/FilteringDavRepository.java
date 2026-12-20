@@ -127,7 +127,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                     if (policy.isVirtualInfoFile(path)) {
                         Optional<DavDocument> virtualDoc = policy.synthesizeVirtualInfoFile(principal, folder);
                         if (virtualDoc.isPresent() && virtualDoc.get().path().name().equalsIgnoreCase(path.name())) {
-                            return Optional.of(virtualDoc.get());
+                            return Optional.of(withAliasPath(virtualDoc.get(), path));
                         }
                     }
                 }
@@ -141,18 +141,29 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (direct.isPresent()) {
             return direct;
         }
-        Optional<DavPath> aliased = resolveAlias(path);
-        if (aliased.isPresent()) {
-            return delegate.find(principal, aliased.get())
+        Optional<DavPath> activeAlias = resolveAlias(path);
+        if (activeAlias.isPresent() && isPathVisible(principal, activeAlias.get())) {
+            return delegate.find(principal, activeAlias.get())
                     .filter(node -> isNodeVisible(principal, node))
                     .map(node -> withAliasPath(node, path));
+        }
+        Optional<DavPath> conventionFallback = resolveConventionPath(path, true);
+        if (conventionFallback.isPresent() && isPathVisible(principal, conventionFallback.get())) {
+            return delegate.find(principal, conventionFallback.get())
+                    .filter(node -> isNodeVisible(principal, node))
+                    .map(node -> asDeletableGhostNode(node, path));
         }
         return Optional.empty();
     }
 
     @Override
     public List<DavNode> listChildren(GatewayPrincipal principal, DavPath collectionPath) {
-        DavPath effectivePath = resolveAlias(collectionPath).orElse(collectionPath);
+        Optional<DavPath> activeAlias = resolveAlias(collectionPath);
+        Optional<DavPath> conventionFallback = activeAlias.isPresent()
+                ? Optional.empty()
+                : resolveConventionPath(collectionPath, false);
+
+        DavPath effectivePath = activeAlias.or(() -> conventionFallback).orElse(collectionPath);
         if (!isPathVisible(principal, effectivePath)) {
             throw DavException.notFound("Collection not found: " + collectionPath);
         }
@@ -160,6 +171,15 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                 .filter(node -> isNodeVisible(principal, node));
         if (parentNode.isEmpty()) {
             throw DavException.notFound("Collection not found: " + collectionPath);
+        }
+
+        // Stale ghost '@...' folder in Windows Explorer cache (outside the short active rename window):
+        // report empty so Explorer can cleanly DELETE the ghost entry without stumbling over read-only
+        // _INFO_*.txt files or attempting to delete real documents inside the canonical folder.
+        if (conventionFallback.isPresent() && delegate.find(principal, collectionPath).isEmpty()) {
+            LOG.debugf("Serving empty listing for stale ghost convention folder '%s' (canonical '%s' preserved)",
+                    collectionPath.value(), effectivePath.value());
+            return List.of();
         }
 
         List<DavNode> visible = new ArrayList<>();
@@ -185,6 +205,13 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                 }
             }
         }
+        if (!effectivePath.equals(collectionPath)) {
+            List<DavNode> rebased = new ArrayList<>(visible.size());
+            for (DavNode child : visible) {
+                rebased.add(withAliasPath(child, collectionPath.resolve(child.path().name())));
+            }
+            return List.copyOf(rebased);
+        }
         return List.copyOf(visible);
     }
 
@@ -195,7 +222,8 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             if (parent.isPresent() && parent.get() instanceof DavCollection folder) {
                 for (NodeWritePolicy policy : writePolicies) {
                     if (policy.isVirtualInfoFile(documentPath)) {
-                        Optional<DavContentStream> stream = policy.openVirtualInfoFile(principal, folder, documentPath);
+                        DavPath canonicalVirtualPath = folder.path().resolve(documentPath.name());
+                        Optional<DavContentStream> stream = policy.openVirtualInfoFile(principal, folder, canonicalVirtualPath);
                         if (stream.isPresent()) {
                             return stream.get();
                         }
@@ -203,10 +231,10 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                 }
             }
         }
-        if (!isPathVisible(principal, documentPath)) {
+        DavPath effectivePath = resolveEffectivePath(documentPath, true).orElse(documentPath);
+        if (!isPathVisible(principal, effectivePath)) {
             throw DavException.notFound("Document not found: " + documentPath);
         }
-        DavPath effectivePath = resolveAlias(documentPath).orElse(documentPath);
         return delegate.openContent(principal, effectivePath);
     }
 
@@ -239,18 +267,22 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             WindowsNameValidator.validateSegment(documentPath.name(), false);
         }
 
+        DavPath effectiveParent = documentPath.isRoot()
+                ? DavPath.ROOT
+                : resolveEffectivePath(documentPath.parent(), false).orElse(documentPath.parent());
+
         Optional<NamingConventionRule.ConventionMatch> fileMatch = documentPath.isRoot()
                 ? Optional.empty()
-                : matchFileConvention(documentPath.parent(), documentPath.name());
-        DavPath targetPath = fileMatch
-                .map(m -> documentPath.parent().resolve(m.cleanName()))
-                .orElse(documentPath);
+                : matchFileConvention(effectiveParent, documentPath.name());
+        DavPath targetPath = documentPath.isRoot()
+                ? DavPath.ROOT
+                : effectiveParent.resolve(fileMatch.map(NamingConventionRule.ConventionMatch::cleanName).orElse(documentPath.name()));
 
         if (fileMatch.isPresent()) {
             WindowsNameValidator.validateSegment(targetPath.name(), false);
-            if (!isPathVisible(principal, targetPath) || isVirtualInfoFile(targetPath)) {
-                throw DavException.forbidden("Access denied to target path: " + targetPath);
-            }
+        }
+        if (!isPathVisible(principal, targetPath) || isVirtualInfoFile(targetPath)) {
+            throw DavException.forbidden("Access denied to target path: " + targetPath);
         }
 
         boolean creatingNew = delegate.find(principal, targetPath).isEmpty();
@@ -267,6 +299,9 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                     .filter(DavDocument.class::isInstance)
                     .map(DavDocument.class::cast)
                     .orElse(saved);
+        }
+        if (!documentPath.equals(targetPath)) {
+            registerAlias(documentPath, targetPath);
         }
         if (creatingNew) {
             applyInheritedMetadata(principal, targetPath, false, Map.of());
@@ -286,13 +321,17 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (!collectionPath.isRoot()) {
             WindowsNameValidator.validateSegment(collectionPath.name(), true);
         }
+        DavPath effectiveParent = collectionPath.isRoot()
+                ? DavPath.ROOT
+                : resolveEffectivePath(collectionPath.parent(), false).orElse(collectionPath.parent());
+
         Optional<NamingConventionRule.ConventionMatch> match = collectionPath.isRoot()
                 ? Optional.empty()
-                : matchFolderConvention(collectionPath.parent(), collectionPath.name());
+                : matchFolderConvention(effectiveParent, collectionPath.name());
 
-        DavPath targetPath = match
-                .map(m -> collectionPath.parent().resolve(m.cleanName()))
-                .orElse(collectionPath);
+        DavPath targetPath = collectionPath.isRoot()
+                ? DavPath.ROOT
+                : effectiveParent.resolve(match.map(NamingConventionRule.ConventionMatch::cleanName).orElse(collectionPath.name()));
 
         if (match.isPresent()) {
             WindowsNameValidator.validateSegment(targetPath.name(), true);
@@ -309,6 +348,9 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             LOG.infof("Applied folder convention on MKCOL: '%s' -> '%s' (%s)",
                     collectionPath.value(), targetPath.value(), match.get().summary());
         } else {
+            if (!collectionPath.equals(targetPath)) {
+                registerAlias(collectionPath, targetPath);
+            }
             applyInheritedMetadata(principal, targetPath, true, Map.of());
         }
         return delegate.find(principal, targetPath)
@@ -322,29 +364,59 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (isSilentJunkPath(path)) {
             return;
         }
+        // Ghost '@...' / smart-convention path left over in Windows Explorer's stale WebClient cache:
+        // acknowledge DELETE with 204 No Content WITHOUT touching the real canonical folder/files on
+        // the backend so Explorer cleanly removes the ghost item without risking real data loss.
+        Optional<DavPath> conventionTarget = resolveConventionPath(path, true);
+        if (conventionTarget.isPresent() && delegate.find(principal, path).isEmpty()) {
+            removeAlias(path);
+            LOG.infof("No-op DELETE on ghost convention path '%s' (backend '%s' untouched so Windows Explorer clears its stale cache)",
+                    path.value(), conventionTarget.get().value());
+            return;
+        }
         if (isVirtualInfoFile(path)) {
             throw DavException.forbidden(
                     "'" + path.name() + "' is een automatisch gegenereerd alleen-lezen uitlegbestand en kan niet worden verwijderd.",
                     "folder-write-restricted"
             );
         }
-        DavPath effectivePath = resolveAlias(path).orElse(path);
-        if (!isPathVisible(principal, effectivePath)) {
+        if (!isPathVisible(principal, path)) {
             throw DavException.notFound("Resource not found: " + path);
         }
-        delegate.delete(principal, effectivePath);
+        if (delegate.find(principal, path).isPresent()) {
+            delegate.delete(principal, path);
+            invalidateCanonicalAlias(path);
+            return;
+        }
+        Optional<DavPath> activeAlias = resolveAlias(path);
+        if (activeAlias.isPresent()) {
+            DavPath target = activeAlias.get();
+            if (!isPathVisible(principal, target)) {
+                throw DavException.notFound("Resource not found: " + path);
+            }
+            delegate.delete(principal, target);
+            invalidateCanonicalAlias(target);
+            return;
+        }
+        delegate.delete(principal, path);
     }
 
     @Override
     public void copy(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
-        DavPath effectiveSource = resolveAlias(source).orElse(source);
+        DavPath effectiveSource = resolveEffectivePath(source, true).orElse(source);
         if (!isPathVisible(principal, effectiveSource)) {
             throw DavException.notFound("Source not found: " + source);
         }
-        if (!isPathVisible(principal, destination)) {
+        DavPath effectiveDestParent = destination.isRoot()
+                ? DavPath.ROOT
+                : resolveEffectivePath(destination.parent(), false).orElse(destination.parent());
+        DavPath effectiveDestination = destination.isRoot()
+                ? DavPath.ROOT
+                : effectiveDestParent.resolve(destination.name());
+        if (!isPathVisible(principal, effectiveDestination)) {
             throw DavException.forbidden("Destination path is hidden: " + destination);
         }
-        if (isVirtualInfoFile(destination)) {
+        if (isVirtualInfoFile(effectiveDestination)) {
             throw DavException.forbidden(
                     "Kan niet overschrijven: '" + destination.name() + "' is een alleen-lezen mapregels-bestand.",
                     "folder-write-restricted"
@@ -354,32 +426,41 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         boolean isCollection = false;
         if (srcNode.isPresent()) {
             isCollection = srcNode.get().isCollection();
-            if (!destination.isRoot()) {
-                WindowsNameValidator.validateSegment(destination.name(), isCollection);
+            if (!effectiveDestination.isRoot()) {
+                WindowsNameValidator.validateSegment(effectiveDestination.name(), isCollection);
             }
             if (isCollection) {
-                enforceCreateFolder(principal, destination);
+                enforceCreateFolder(principal, effectiveDestination);
             } else {
                 String contentType = srcNode.get() instanceof DavDocument doc ? doc.contentType() : null;
-                enforceCreateFile(principal, destination, contentType);
+                enforceCreateFile(principal, effectiveDestination, contentType);
             }
         }
-        delegate.copy(principal, effectiveSource, destination, overwrite);
+        delegate.copy(principal, effectiveSource, effectiveDestination, overwrite);
+        if (!destination.equals(effectiveDestination)) {
+            registerAlias(destination, effectiveDestination);
+        }
         if (srcNode.isPresent()) {
-            applyInheritedMetadata(principal, destination, isCollection, Map.of());
+            applyInheritedMetadata(principal, effectiveDestination, isCollection, Map.of());
         }
     }
 
     @Override
     public void move(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
-        DavPath effectiveSource = resolveAlias(source).orElse(source);
+        DavPath effectiveSource = resolveEffectivePath(source, true).orElse(source);
         if (!isPathVisible(principal, effectiveSource)) {
             throw DavException.notFound("Source not found: " + source);
         }
-        if (!isPathVisible(principal, destination)) {
+        DavPath effectiveDestParent = destination.isRoot()
+                ? DavPath.ROOT
+                : resolveEffectivePath(destination.parent(), false).orElse(destination.parent());
+        DavPath normalizedDest = destination.isRoot()
+                ? DavPath.ROOT
+                : effectiveDestParent.resolve(destination.name());
+        if (!isPathVisible(principal, normalizedDest)) {
             throw DavException.forbidden("Destination path is hidden: " + destination);
         }
-        if (isVirtualInfoFile(effectiveSource) || isVirtualInfoFile(destination)) {
+        if (isVirtualInfoFile(effectiveSource) || isVirtualInfoFile(normalizedDest)) {
             throw DavException.forbidden(
                     "Het alleen-lezen mapregels-bestand kan niet worden verplaatst of hernoemd.",
                     "folder-write-restricted"
@@ -387,21 +468,21 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         }
 
         Optional<DavNode> srcNode = delegate.find(principal, effectiveSource);
-        DavPath targetDest = destination;
+        DavPath targetDest = normalizedDest;
         Optional<NamingConventionRule.ConventionMatch> folderMatch = Optional.empty();
         Optional<NamingConventionRule.ConventionMatch> fileMatch = Optional.empty();
 
         if (srcNode.isPresent()) {
             boolean isCollection = srcNode.get().isCollection();
-            if (!destination.isRoot()) {
-                WindowsNameValidator.validateSegment(destination.name(), isCollection);
+            if (!normalizedDest.isRoot()) {
+                WindowsNameValidator.validateSegment(normalizedDest.name(), isCollection);
             }
             if (isCollection) {
-                folderMatch = destination.isRoot()
+                folderMatch = normalizedDest.isRoot()
                         ? Optional.empty()
-                        : matchFolderConvention(destination.parent(), destination.name());
+                        : matchFolderConvention(effectiveDestParent, normalizedDest.name());
                 if (folderMatch.isPresent()) {
-                    targetDest = destination.parent().resolve(folderMatch.get().cleanName());
+                    targetDest = effectiveDestParent.resolve(folderMatch.get().cleanName());
                     WindowsNameValidator.validateSegment(targetDest.name(), true);
                     if (!isPathVisible(principal, targetDest)) {
                         throw DavException.forbidden("Destination path is hidden: " + targetDest);
@@ -411,11 +492,11 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                     enforceCreateFolder(principal, targetDest);
                 }
             } else {
-                fileMatch = destination.isRoot()
+                fileMatch = normalizedDest.isRoot()
                         ? Optional.empty()
-                        : matchFileConvention(destination.parent(), destination.name());
+                        : matchFileConvention(effectiveDestParent, normalizedDest.name());
                 if (fileMatch.isPresent()) {
-                    targetDest = destination.parent().resolve(fileMatch.get().cleanName());
+                    targetDest = effectiveDestParent.resolve(fileMatch.get().cleanName());
                     WindowsNameValidator.validateSegment(targetDest.name(), false);
                     if (!isPathVisible(principal, targetDest) || isVirtualInfoFile(targetDest)) {
                         throw DavException.forbidden("Destination path is hidden: " + targetDest);
@@ -427,6 +508,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         }
 
         delegate.move(principal, effectiveSource, targetDest, overwrite);
+        invalidateCanonicalAlias(effectiveSource);
 
         if (folderMatch.isPresent()) {
             applyConventionToFolder(principal, targetDest, folderMatch.get());
@@ -439,8 +521,13 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             registerAlias(destination, targetDest);
             LOG.infof("Applied file convention on MOVE: '%s' -> '%s' (alias '%s' active) (%s)",
                     effectiveSource.value(), targetDest.value(), destination.value(), fileMatch.get().summary());
-        } else if (srcNode.isPresent() && !effectiveSource.parent().equals(targetDest.parent())) {
-            applyInheritedMetadata(principal, targetDest, srcNode.get().isCollection(), Map.of());
+        } else {
+            if (!destination.equals(targetDest)) {
+                registerAlias(destination, targetDest);
+            }
+            if (srcNode.isPresent() && !effectiveSource.parent().equals(targetDest.parent())) {
+                applyInheritedMetadata(principal, targetDest, srcNode.get().isCollection(), Map.of());
+            }
         }
     }
 
@@ -451,12 +538,22 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             List<DavPropertyUpdate> updates
     ) {
         if (isVirtualInfoFile(path)) {
+            // If Windows Explorer cached a virtual _INFO_ file inside a ghost '@...' folder and tries
+            // to clear its READONLY Win32 attribute during DELETE, succeed as a no-op so cleanup works.
+            if (resolveConventionPath(path.parent(), false).isPresent()
+                    && delegate.find(principal, path.parent()).isEmpty()) {
+                Map<DavPropertyName, Integer> ok = new LinkedHashMap<>();
+                for (DavPropertyUpdate u : updates) {
+                    ok.put(u.name(), 200);
+                }
+                return ok;
+            }
             throw DavException.forbidden(
                     "Eigenschappen van het alleen-lezen mapregels-bestand kunnen niet worden gewijzigd.",
                     "folder-write-restricted"
             );
         }
-        DavPath effectivePath = resolveAlias(path).orElse(path);
+        DavPath effectivePath = resolveEffectivePath(path, true).orElse(path);
         if (!isPathVisible(principal, effectivePath)) {
             throw DavException.notFound("Resource not found: " + path);
         }
@@ -653,13 +750,50 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
     }
 
     private Optional<DavNode> findVisibleCollection(GatewayPrincipal principal, DavPath folderPath) {
-        DavPath effective = resolveAlias(folderPath).orElse(folderPath);
+        DavPath effective = resolveEffectivePath(folderPath, false).orElse(folderPath);
         if (!isPathVisible(principal, effective)) {
             return Optional.empty();
         }
         return delegate.find(principal, effective)
                 .filter(DavNode::isCollection)
                 .filter(node -> isNodeVisible(principal, node));
+    }
+
+    private Optional<DavPath> resolveEffectivePath(DavPath requestedPath, boolean allowFileLeafMatch) {
+        Optional<DavPath> aliased = resolveAlias(requestedPath);
+        if (aliased.isPresent()) {
+            return aliased;
+        }
+        return resolveConventionPath(requestedPath, allowFileLeafMatch);
+    }
+
+    private Optional<DavPath> resolveConventionPath(DavPath requestedPath, boolean allowFileLeafMatch) {
+        if (requestedPath == null || requestedPath.isRoot() || namingRules.isEmpty()) {
+            return Optional.empty();
+        }
+        String[] segments = requestedPath.value().substring(1).split("/");
+        DavPath cursor = DavPath.ROOT;
+        boolean changed = false;
+        for (int i = 0; i < segments.length; i++) {
+            String segment = segments[i];
+            boolean isLast = (i == segments.length - 1);
+            Optional<NamingConventionRule.ConventionMatch> folderMatch = matchFolderConvention(cursor, segment);
+            if (folderMatch.isPresent()) {
+                cursor = cursor.resolve(folderMatch.get().cleanName());
+                changed = true;
+            } else if (isLast && allowFileLeafMatch) {
+                Optional<NamingConventionRule.ConventionMatch> fileMatch = matchFileConvention(cursor, segment);
+                if (fileMatch.isPresent()) {
+                    cursor = cursor.resolve(fileMatch.get().cleanName());
+                    changed = true;
+                } else {
+                    cursor = cursor.resolve(segment);
+                }
+            } else {
+                cursor = cursor.resolve(segment);
+            }
+        }
+        return changed ? Optional.of(cursor) : Optional.empty();
     }
 
     private Optional<DavPath> resolveAlias(DavPath requestedPath) {
@@ -670,6 +804,36 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (aliasCache != null) {
             aliasCache.register(aliasPath, canonicalPath);
         }
+    }
+
+    private void removeAlias(DavPath aliasPath) {
+        if (aliasCache != null) {
+            aliasCache.removeAlias(aliasPath);
+        }
+    }
+
+    private void invalidateCanonicalAlias(DavPath canonicalPath) {
+        if (aliasCache != null) {
+            aliasCache.invalidateCanonical(canonicalPath);
+        }
+    }
+
+    private static DavNode asDeletableGhostNode(DavNode node, DavPath ghostPath) {
+        if (node instanceof DavCollection col) {
+            // Strip folder policy/type properties so Win32FileAttributes becomes 00000010 (non-READONLY).
+            // Otherwise Windows Explorer refuses to send DELETE on a stale ghost '@...' folder and
+            // prompts for Administrator permissions because it cannot clear the 0x01 READONLY bit.
+            return new DavCollection(
+                    ghostPath,
+                    col.id(),
+                    ghostPath.isRoot() ? "/" : ghostPath.name(),
+                    col.createdAt(),
+                    col.lastModifiedAt(),
+                    col.etag(),
+                    Map.of()
+            );
+        }
+        return withAliasPath(node, ghostPath);
     }
 
     private static DavNode withAliasPath(DavNode node, DavPath aliasPath) {

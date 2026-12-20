@@ -206,6 +206,11 @@ public class KeycloakOidcClient {
         Set<String> groups = new LinkedHashSet<>();
         addStrings(accessClaims.getJsonArray("groups"), groups);
         addStrings(idClaims.getJsonArray("groups"), groups);
+        // Support IBM ISVD / LDAP Group Mapper claims (memberOf / isvd_groups)
+        addStrings(accessClaims.getJsonArray("memberOf"), groups);
+        addStrings(idClaims.getJsonArray("memberOf"), groups);
+        addStrings(accessClaims.getJsonArray("isvd_groups"), groups);
+        addStrings(idClaims.getJsonArray("isvd_groups"), groups);
 
         return GatewayPrincipal.oidc(userId, displayName, roles, groups, rawBearerToken);
     }

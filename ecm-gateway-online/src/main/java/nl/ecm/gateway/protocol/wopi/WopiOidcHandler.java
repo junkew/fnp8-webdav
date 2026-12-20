@@ -71,7 +71,7 @@ public class WopiOidcHandler {
                 OidcSessionStore.OidcSession session = oidcClient.completeCallback(code, state);
                 ctx.put(WebDavAuthFilter.CTX_PRINCIPAL_NAME, session.principal().userId());
                 Cookie cookie = Cookie.cookie(KeycloakOidcClient.SESSION_COOKIE, session.sessionId())
-                        .setPath("/wopi")
+                        .setPath("/")
                         .setHttpOnly(true)
                         .setSameSite(CookieSameSite.LAX)
                         .setSecure(secure);
@@ -96,7 +96,7 @@ public class WopiOidcHandler {
             try {
                 String logoutUrl = oidcClient.logout(sid);
                 Cookie clear = Cookie.cookie(KeycloakOidcClient.SESSION_COOKIE, "")
-                        .setPath("/wopi")
+                        .setPath("/")
                         .setMaxAge(0)
                         .setHttpOnly(true)
                         .setSameSite(CookieSameSite.LAX)

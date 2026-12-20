@@ -1,0 +1,424 @@
+package nl.ecm.gateway.core.state;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.rbac.DefaultRoleCatalog;
+import nl.ecm.gateway.core.rbac.NodeAcl;
+import nl.ecm.gateway.core.rbac.RoleDefinition;
+
+/**
+ * Local filesystem JSON implementation of {@link AppStateStore} for instant zero-database local
+ * development and automated testing.
+ *
+ * <p>Persists {@code roles.json}, {@code acls.json}, {@code favorites/<hash>.json}, and
+ * {@code subscriptions/<hash>.json} atomically under {@code gateway.state.filesystem-dir}.
+ */
+@ApplicationScoped
+public class FileSystemAppStateStore implements AppStateStore {
+
+    @Inject
+    GatewayConfig config;
+
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private volatile Path rootDirOverride;
+
+    public void setRootDirOverride(Path override) {
+        this.rootDirOverride = override;
+    }
+
+    @Override
+    public String backendName() {
+        return "filesystem";
+    }
+
+    @Override
+    public Set<String> aliases() {
+        return Set.of("fs", "local", "file");
+    }
+
+    @Override
+    public List<RoleDefinition> listRoles() {
+        lock.readLock().lock();
+        try {
+            Map<String, RoleDefinition> roles = readRolesInternal();
+            return List.copyOf(roles.values());
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public Optional<RoleDefinition> findRole(String roleId) {
+        if (roleId == null || roleId.isBlank()) {
+            return Optional.empty();
+        }
+        lock.readLock().lock();
+        try {
+            return Optional.ofNullable(readRolesInternal().get(roleId.trim()));
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public RoleDefinition saveRole(RoleDefinition role) {
+        lock.writeLock().lock();
+        try {
+            Map<String, RoleDefinition> roles = readRolesInternal();
+            roles.put(role.roleId(), role);
+            writeRolesInternal(roles);
+            return role;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public boolean deleteRole(String roleId) {
+        if (roleId == null || roleId.isBlank()) {
+            return false;
+        }
+        lock.writeLock().lock();
+        try {
+            Map<String, RoleDefinition> roles = readRolesInternal();
+            RoleDefinition removed = roles.remove(roleId.trim());
+            if (removed != null) {
+                writeRolesInternal(roles);
+                return true;
+            }
+            return false;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public void resetDefaultRoles() {
+        lock.writeLock().lock();
+        try {
+            Map<String, RoleDefinition> defaults = new LinkedHashMap<>();
+            for (RoleDefinition role : DefaultRoleCatalog.defaults()) {
+                defaults.put(role.roleId(), role);
+            }
+            writeRolesInternal(defaults);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public Optional<NodeAcl> findNodeAcl(DavPath path) {
+        if (path == null) {
+            return Optional.empty();
+        }
+        lock.readLock().lock();
+        try {
+            return Optional.ofNullable(readAclsInternal().get(path.value()));
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public List<NodeAcl> listNodeAcls() {
+        lock.readLock().lock();
+        try {
+            List<NodeAcl> list = new ArrayList<>(readAclsInternal().values());
+            list.sort(Comparator.comparing(a -> a.path().value()));
+            return List.copyOf(list);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public NodeAcl saveNodeAcl(NodeAcl acl) {
+        lock.writeLock().lock();
+        try {
+            Map<String, NodeAcl> acls = readAclsInternal();
+            acls.put(acl.path().value(), acl);
+            writeAclsInternal(acls);
+            return acl;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public void deleteNodeAcl(DavPath path) {
+        if (path == null) {
+            return;
+        }
+        lock.writeLock().lock();
+        try {
+            Map<String, NodeAcl> acls = readAclsInternal();
+            if (acls.remove(path.value()) != null) {
+                writeAclsInternal(acls);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public List<UserFavorite> listFavorites(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return List.of();
+        }
+        lock.readLock().lock();
+        try {
+            return List.copyOf(readFavoritesInternal(userId).values());
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public UserFavorite saveFavorite(UserFavorite favorite) {
+        lock.writeLock().lock();
+        try {
+            Map<String, UserFavorite> favs = readFavoritesInternal(favorite.userId());
+            favs.put(favorite.nodePath(), favorite);
+            writeFavoritesInternal(favorite.userId(), favs);
+            return favorite;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public boolean removeFavorite(String userId, String nodePath) {
+        if (userId == null || userId.isBlank() || nodePath == null || nodePath.isBlank()) {
+            return false;
+        }
+        lock.writeLock().lock();
+        try {
+            Map<String, UserFavorite> favs = readFavoritesInternal(userId);
+            if (favs.remove(DavPath.of(nodePath).value()) != null || favs.remove(nodePath.trim()) != null) {
+                writeFavoritesInternal(userId, favs);
+                return true;
+            }
+            return false;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public List<UserSubscription> listSubscriptions(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return List.of();
+        }
+        lock.readLock().lock();
+        try {
+            return List.copyOf(readSubscriptionsInternal(userId).values());
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public UserSubscription saveSubscription(UserSubscription subscription) {
+        lock.writeLock().lock();
+        try {
+            Map<String, UserSubscription> subs = readSubscriptionsInternal(subscription.userId());
+            subs.put(subscription.nodePath(), subscription);
+            writeSubscriptionsInternal(subscription.userId(), subs);
+            return subscription;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public boolean removeSubscription(String userId, String nodePath) {
+        if (userId == null || userId.isBlank() || nodePath == null || nodePath.isBlank()) {
+            return false;
+        }
+        lock.writeLock().lock();
+        try {
+            Map<String, UserSubscription> subs = readSubscriptionsInternal(userId);
+            if (subs.remove(DavPath.of(nodePath).value()) != null || subs.remove(nodePath.trim()) != null) {
+                writeSubscriptionsInternal(userId, subs);
+                return true;
+            }
+            return false;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private Path rootDir() {
+        if (rootDirOverride != null) {
+            return rootDirOverride;
+        }
+        String configured = config != null && config.state() != null && config.state().filesystemDir() != null
+                ? config.state().filesystemDir()
+                : "./sandbox-state";
+        return Path.of(configured).toAbsolutePath().normalize();
+    }
+
+    private Map<String, RoleDefinition> readRolesInternal() {
+        Path file = rootDir().resolve("roles.json");
+        Map<String, RoleDefinition> map = new LinkedHashMap<>();
+        if (!Files.isRegularFile(file)) {
+            for (RoleDefinition def : DefaultRoleCatalog.defaults()) {
+                map.put(def.roleId(), def);
+            }
+            return map;
+        }
+        JsonArray arr = readJsonArray(file);
+        for (int i = 0; i < arr.size(); i++) {
+            JsonObject obj = arr.getJsonObject(i);
+            if (obj != null) {
+                RoleDefinition role = RoleDefinition.fromJson(obj);
+                map.put(role.roleId(), role);
+            }
+        }
+        return map;
+    }
+
+    private void writeRolesInternal(Map<String, RoleDefinition> roles) {
+        JsonArray arr = new JsonArray();
+        for (RoleDefinition r : roles.values()) {
+            arr.add(r.toJson());
+        }
+        writeAtomic(rootDir().resolve("roles.json"), arr.encodePrettily());
+    }
+
+    private Map<String, NodeAcl> readAclsInternal() {
+        Path file = rootDir().resolve("acls.json");
+        Map<String, NodeAcl> map = new LinkedHashMap<>();
+        if (!Files.isRegularFile(file)) {
+            return map;
+        }
+        JsonArray arr = readJsonArray(file);
+        for (int i = 0; i < arr.size(); i++) {
+            JsonObject obj = arr.getJsonObject(i);
+            if (obj != null) {
+                NodeAcl acl = NodeAcl.fromJson(obj);
+                map.put(acl.path().value(), acl);
+            }
+        }
+        return map;
+    }
+
+    private void writeAclsInternal(Map<String, NodeAcl> acls) {
+        JsonArray arr = new JsonArray();
+        for (NodeAcl a : acls.values()) {
+            arr.add(a.toJson());
+        }
+        writeAtomic(rootDir().resolve("acls.json"), arr.encodePrettily());
+    }
+
+    private Map<String, UserFavorite> readFavoritesInternal(String userId) {
+        Path file = userFile("favorites", userId);
+        Map<String, UserFavorite> map = new LinkedHashMap<>();
+        if (!Files.isRegularFile(file)) {
+            return map;
+        }
+        JsonArray arr = readJsonArray(file);
+        for (int i = 0; i < arr.size(); i++) {
+            JsonObject obj = arr.getJsonObject(i);
+            if (obj != null) {
+                UserFavorite fav = UserFavorite.fromJson(obj);
+                map.put(fav.nodePath(), fav);
+            }
+        }
+        return map;
+    }
+
+    private void writeFavoritesInternal(String userId, Map<String, UserFavorite> favs) {
+        JsonArray arr = new JsonArray();
+        for (UserFavorite f : favs.values()) {
+            arr.add(f.toJson());
+        }
+        writeAtomic(userFile("favorites", userId), arr.encodePrettily());
+    }
+
+    private Map<String, UserSubscription> readSubscriptionsInternal(String userId) {
+        Path file = userFile("subscriptions", userId);
+        Map<String, UserSubscription> map = new LinkedHashMap<>();
+        if (!Files.isRegularFile(file)) {
+            return map;
+        }
+        JsonArray arr = readJsonArray(file);
+        for (int i = 0; i < arr.size(); i++) {
+            JsonObject obj = arr.getJsonObject(i);
+            if (obj != null) {
+                UserSubscription sub = UserSubscription.fromJson(obj);
+                map.put(sub.nodePath(), sub);
+            }
+        }
+        return map;
+    }
+
+    private void writeSubscriptionsInternal(String userId, Map<String, UserSubscription> subs) {
+        JsonArray arr = new JsonArray();
+        for (UserSubscription s : subs.values()) {
+            arr.add(s.toJson());
+        }
+        writeAtomic(userFile("subscriptions", userId), arr.encodePrettily());
+    }
+
+    private Path userFile(String category, String userId) {
+        return rootDir().resolve(category).resolve(hashKey(userId.trim().toLowerCase(Locale.ROOT)) + ".json");
+    }
+
+    private static JsonArray readJsonArray(Path file) {
+        try {
+            String content = Files.readString(file, StandardCharsets.UTF_8).trim();
+            return content.isEmpty() ? new JsonArray() : new JsonArray(content);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed reading app state file " + file, e);
+        }
+    }
+
+    private static void writeAtomic(Path target, String content) {
+        try {
+            Files.createDirectories(target.getParent());
+            Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+            Files.writeString(tmp, content, StandardCharsets.UTF_8);
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            try {
+                Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+                Files.writeString(tmp, content, StandardCharsets.UTF_8);
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException fallbackEx) {
+                throw new IllegalStateException("Failed writing app state file " + target, fallbackEx);
+            }
+        }
+    }
+
+    private static String hashKey(String raw) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest).substring(0, 24);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
