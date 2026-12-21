@@ -13,6 +13,7 @@ import type {
   ViewDensity
 } from '../types';
 import { AsyncDirectoryPicker, type PickerItem } from './AsyncDirectoryPicker';
+import { FileNetMaskBadge } from './FileNetMaskBadge';
 
 interface Props {
   info: GatewayInfo | null;
@@ -85,9 +86,12 @@ export function FolderAclTab({
 }: Props) {
   const [density, setDensity] = useState<ViewDensity>('groups');
   const [targetFilter, setTargetFilter] = useState<TargetFilter>('all');
+  const [showGatewayPolicies, setShowGatewayPolicies] = useState(false);
+  const [nativeSourceFilter, setNativeSourceFilter] = useState<'ALL' | 'DIRECT' | 'INHERITED' | 'DEFAULT'>('ALL');
   const [inspectedRoleId, setInspectedRoleId] = useState<string>('editor');
   const [newGranteeType, setNewGranteeType] = useState<'GROUP' | 'USER'>('GROUP');
   const [newRoleId, setNewRoleId] = useState('editor');
+  const [newDepth, setNewDepth] = useState<string>('');
   const [newDenyCap, setNewDenyCap] = useState('');
   const [newFolderName, setNewFolderName] = useState('');
   const [treeFilterText, setTreeFilterText] = useState('');
@@ -152,12 +156,14 @@ export function FolderAclTab({
 
   function addAssignmentToDraft() {
     if (!newGrantee.trim()) return;
+    const parsedDepth = newDepth === '' ? null : parseInt(newDepth, 10);
     const entry: AclAssignment = {
       grantee: newGrantee.trim(),
       granteeType: newGranteeType,
       roleId: newRoleId,
       extraAllow: [],
-      explicitDeny: newDenyCap ? [newDenyCap] : []
+      explicitDeny: newDenyCap ? [newDenyCap] : [],
+      inheritableDepth: parsedDepth
     };
     onLocalDraftChange([...localDraft, entry]);
     setNewDenyCap('');
@@ -394,12 +400,18 @@ export function FolderAclTab({
               <button className="btn sm" onClick={onDiscardDraft}>
                 ↩️ Annuleren
               </button>
-              <button className="btn primary sm" onClick={() => onPersistAcl(false)}>
-                💾 Opslaan
-              </button>
-              {acl?.nativeSyncSupported && (
-                <button className="btn sm" onClick={() => onPersistAcl(true)}>
-                  🔄 Opslaan + FileNet Sync
+              {acl?.nativeSyncSupported ? (
+                <>
+                  <button className="btn primary sm" onClick={() => onPersistAcl(true)}>
+                    💾 Opslaan naar FileNet CPE
+                  </button>
+                  <button className="btn sm" onClick={() => onPersistAcl(false)}>
+                    Alleen Gateway-concept
+                  </button>
+                </>
+              ) : (
+                <button className="btn primary sm" onClick={() => onPersistAcl(false)}>
+                  💾 Opslaan
                 </button>
               )}
             </div>
@@ -436,12 +448,26 @@ export function FolderAclTab({
                   {inheritDraft ? '✂️ Overerving doorbreken' : '🔗 Overerving herstellen'}
                 </button>
               )}
-              <button className="btn primary sm" onClick={() => onPersistAcl(false)}>
-                💾 Opslaan
-              </button>
-              {acl?.nativeSyncSupported && (
-                <button className="btn sm" onClick={() => onPersistAcl(true)}>
-                  🔄 Opslaan + FileNet CPE Sync
+              {acl?.nativeSyncSupported ? (
+                <>
+                  <button
+                    className="btn primary sm"
+                    onClick={() => onPersistAcl(true)}
+                    title="Sla op én schrijf direct naar FileNet CPE (bron van waarheid)"
+                  >
+                    💾 Opslaan naar FileNet CPE
+                  </button>
+                  <button
+                    className="btn sm"
+                    onClick={() => onPersistAcl(false)}
+                    title="Alleen opslaan in lokale Gateway-state zonder FileNet CPE te wijzigen"
+                  >
+                    Alleen concept
+                  </button>
+                </>
+              ) : (
+                <button className="btn primary sm" onClick={() => onPersistAcl(false)}>
+                  💾 Opslaan
                 </button>
               )}
             </div>
@@ -495,6 +521,16 @@ export function FolderAclTab({
               ))}
             </select>
             <select
+              value={newDepth}
+              onChange={(e) => setNewDepth(e.target.value)}
+              title="FileNet InheritableDepth: hoe ver deze toewijzing doorwerkt onder deze map"
+            >
+              <option value="">Toepassing: Auto (rol)</option>
+              <option value="-1">Hele boom (-1)</option>
+              <option value="0">Alleen deze map (0)</option>
+              <option value="1">Map + directe inhoud (1)</option>
+            </select>
+            <select
               value={newDenyCap}
               onChange={(e) => setNewDenyCap(e.target.value)}
               title="Optionele expliciete blokkade (Deny wint altijd)"
@@ -515,9 +551,10 @@ export function FolderAclTab({
               <tr>
                 <th>Groep / Gebruiker</th>
                 <th>Rol (symbool &amp; kleur)</th>
-                <th>Uitzonderingen</th>
+                <th>FileNet Bitmask (hover voor details)</th>
+                <th>Diepte / Uitzonderingen</th>
                 <th>Bron</th>
-                <th style={{ width: 70 }}>Actie</th>
+                <th style={{ width: 64 }}>Actie</th>
               </tr>
             </thead>
             <tbody>
@@ -538,6 +575,14 @@ export function FolderAclTab({
                       </span>
                     </td>
                     <td>
+                      <FileNetMaskBadge
+                        mask={role?.decodedDocumentMask || role?.decodedFolderMask}
+                        depthLabel={a.inheritableDepthLabel || formatDepthShort(a.inheritableDepth)}
+                        compact
+                      />
+                    </td>
+                    <td>
+                      <span className="picker-badge">{formatDepthShort(a.inheritableDepth)}</span>{' '}
                       {a.explicitDeny.map((d) => (
                         <span key={d} className="deny-pill">
                           ⛔ {d}
@@ -566,6 +611,14 @@ export function FolderAclTab({
                       </span>
                     </td>
                     <td>
+                      <FileNetMaskBadge
+                        mask={role?.decodedDocumentMask || role?.decodedFolderMask}
+                        depthLabel={a.inheritableDepthLabel || formatDepthShort(a.inheritableDepth)}
+                        compact
+                      />
+                    </td>
+                    <td>
+                      <span className="picker-badge">{formatDepthShort(a.inheritableDepth)}</span>{' '}
                       {a.explicitDeny.map((d) => (
                         <span key={d} className="deny-pill">
                           ⛔ {d}
@@ -583,15 +636,141 @@ export function FolderAclTab({
               })}
               {inheritedAssignments.length === 0 && localDraft.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="muted">
-                    Nog geen roltoewijzingen op deze map. Zoek hierboven een groep of gebruiker in de
-                    async-picker.
+                  <td colSpan={6} className="muted">
+                    Nog geen Gateway-roltoewijzingen op deze map. Bekijk hieronder de live FileNet
+                    CPE rechten of ken hierboven een groep toe.
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
+
+        {/* Live FileNet CPE ACL (Source of Truth) + Drift Detection */}
+        {acl?.nativeAcl && (
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <div className="inline-form">
+                  <h3 className="card-title">
+                    🏛️ Live FileNet CPE Rechten (Bron van waarheid · {acl.nativeAcl.objectType})
+                  </h3>
+                  {acl.drift && (
+                    <span
+                      className={`drift-badge ${
+                        acl.drift.status === 'IN_SYNC'
+                          ? 'ok'
+                          : acl.drift.status === 'NATIVE_ONLY'
+                          ? 'info'
+                          : 'warn'
+                      }`}
+                    >
+                      {formatDriftLabel(acl.drift.status)}
+                    </span>
+                  )}
+                </div>
+                <div className="muted">
+                  Rechtstreeks gelezen uit FileNet ObjectStore (incl. ACCE-rechten). Hover over een
+                  bitmask voor de leesbare rechten-breakdown.
+                </div>
+              </div>
+              <div className="segmented light">
+                <button
+                  className={nativeSourceFilter === 'ALL' ? 'active' : ''}
+                  onClick={() => setNativeSourceFilter('ALL')}
+                >
+                  Alle ({acl.nativeAcl.permissions.length})
+                </button>
+                <button
+                  className={nativeSourceFilter === 'DIRECT' ? 'active' : ''}
+                  onClick={() => setNativeSourceFilter('DIRECT')}
+                >
+                  ● Direct ({acl.drift?.directNativeCount ?? 0})
+                </button>
+                <button
+                  className={nativeSourceFilter === 'INHERITED' ? 'active' : ''}
+                  onClick={() => setNativeSourceFilter('INHERITED')}
+                >
+                  ↓ Geërfd ({acl.drift?.inheritedNativeCount ?? 0})
+                </button>
+                <button
+                  className={nativeSourceFilter === 'DEFAULT' ? 'active' : ''}
+                  onClick={() => setNativeSourceFilter('DEFAULT')}
+                >
+                  ⚙️ Standaard ({acl.drift?.defaultNativeCount ?? 0})
+                </button>
+              </div>
+            </div>
+
+            {acl.drift &&
+              (acl.drift.missingInNative.length > 0 || acl.drift.extraInNative.length > 0) && (
+                <div className="hint-banner" style={{ marginBottom: 8 }}>
+                  {acl.drift.missingInNative.length > 0 && (
+                    <div>
+                      ⚠️ <strong>Nog niet in FileNet CPE (wel in Gateway):</strong>{' '}
+                      {acl.drift.missingInNative.join(', ')} — klik op{' '}
+                      <strong>💾 Opslaan naar FileNet CPE</strong> om te synchroniseren.
+                    </div>
+                  )}
+                  {acl.drift.extraInNative.length > 0 && (
+                    <div>
+                      🏛️ <strong>Direct in FileNet CPE / ACCE gezet:</strong>{' '}
+                      {acl.drift.extraInNative.join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
+
+            <table className="compact-table">
+              <thead>
+                <tr>
+                  <th>FileNet Principal (Grantee)</th>
+                  <th>Type</th>
+                  <th>FileNet AccessMask (hover voor alle bits)</th>
+                  <th>Toepassing (Depth)</th>
+                  <th>Herkomst</th>
+                </tr>
+              </thead>
+              <tbody>
+                {acl.nativeAcl.permissions
+                  .filter((p) => {
+                    if (nativeSourceFilter === 'ALL') return true;
+                    if (nativeSourceFilter === 'DEFAULT') {
+                      return p.sourceCategory !== 'DIRECT' && p.sourceCategory !== 'INHERITED';
+                    }
+                    return p.sourceCategory === nativeSourceFilter;
+                  })
+                  .map((p, idx) => {
+                    const isDeny = p.accessType.toUpperCase().includes('DENY');
+                    return (
+                      <tr key={`nat-${idx}`}>
+                        <td>
+                          <strong>{p.granteeName}</strong>
+                        </td>
+                        <td>
+                          {isDeny ? (
+                            <span className="deny-pill">⛔ DENY</span>
+                          ) : (
+                            <span className="status-pill active">✅ ALLOW</span>
+                          )}
+                        </td>
+                        <td>
+                          <FileNetMaskBadge
+                            mask={p.decodedMask}
+                            depthLabel={p.depthLabel}
+                            sourceLabel={p.sourceLabel}
+                            accessType={p.accessType}
+                          />
+                        </td>
+                        <td className="muted">{p.depthLabel}</td>
+                        <td className="muted">{p.sourceLabel}</td>
+                      </tr>
+                    );
+                  })}
+              </tbody>
+            </table>
+          </div>
+        )}
 
         {/* Compact Side-by-Side Matrix of Groups on THIS Folder */}
         {previewAssignments.length > 0 && (
@@ -671,7 +850,7 @@ export function FolderAclTab({
           </div>
         )}
 
-        {/* Role Action Inspector */}
+        {/* Role Action Inspector (Cleanly separated: FileNet Native 12 vs Gateway Policies) */}
         {inspectedRole && (
           <div className="card">
             <div className="card-header">
@@ -697,24 +876,33 @@ export function FolderAclTab({
               </div>
 
               <div className="inline-form">
+                <label className="inline-form" style={{ fontSize: 11, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={showGatewayPolicies}
+                    onChange={(e) => setShowGatewayPolicies(e.target.checked)}
+                  />
+                  <span>⚡ Toon ook Gateway-policies</span>
+                </label>
+
                 <div className="segmented light" title="Kies detailniveau van de rechtenmatrix">
                   <button
                     className={density === 'compact' ? 'active' : ''}
                     onClick={() => setDensity('compact')}
                   >
-                    Compact
+                    8 Rollen
                   </button>
                   <button
                     className={density === 'groups' ? 'active' : ''}
                     onClick={() => setDensity('groups')}
                   >
-                    5 Groepen
+                    FileNet Rechten
                   </button>
                   <button
                     className={density === 'expert' ? 'active' : ''}
                     onClick={() => setDensity('expert')}
                   >
-                    Alle 23 acties
+                    Tabel + Bits
                   </button>
                 </div>
 
@@ -743,6 +931,31 @@ export function FolderAclTab({
               </div>
             </div>
 
+            {/* Live decoded FileNet Folder & Document bitmasks for inspectedRole */}
+            <div
+              className="inline-form"
+              style={{
+                background: 'var(--surface-muted)',
+                padding: '7px 10px',
+                borderRadius: 8,
+                marginBottom: 10
+              }}
+            >
+              <span className="muted" style={{ fontWeight: 600 }}>
+                🏛️ Effectieve FileNet CPE Bitmasks (hover voor alle rechten):
+              </span>
+              <FileNetMaskBadge mask={inspectedRole.decodedFolderMask} prefixLabel="📁 Folder" />
+              <FileNetMaskBadge mask={inspectedRole.decodedDocumentMask} prefixLabel="📄 Document" />
+              <span className="muted" style={{ marginLeft: 'auto', fontSize: 11 }}>
+                ⚡ Gateway DLP:{' '}
+                <strong>
+                  {inspectedRole.contentDownloadRateLimitPerMin > 0
+                    ? `${inspectedRole.contentDownloadRateLimitPerMin} docs/min`
+                    : '⛔ 0/min'}
+                </strong>
+              </span>
+            </div>
+
             {density === 'compact' && (
               <div className="role-cards-grid">
                 {roles.map((r) => (
@@ -756,17 +969,16 @@ export function FolderAclTab({
                       <span className="role-pill" style={{ background: r.color }}>
                         {r.symbol} {r.label}
                       </span>
-                      <span className="muted">{Object.keys(r.capabilities).length} acties</span>
+                      <span className="muted">
+                        ⬇️ {r.contentDownloadRateLimitPerMin > 0 ? `${r.contentDownloadRateLimitPerMin}/m` : '0/m'}
+                      </span>
                     </div>
-                    <div className="muted" style={{ marginBottom: 6 }}>
+                    <div className="muted" style={{ marginBottom: 8 }}>
                       {r.description}
                     </div>
-                    <div style={{ fontSize: 11, fontWeight: 600 }}>
-                      📁 Folders: {r.hasFolderAccess ? '✅' : '❌'} &nbsp;|&nbsp; 📄 Inhoud:{' '}
-                      {r.hasDocumentContentAccess ? '✅' : '❌'} &nbsp;|&nbsp; ⬇️{' '}
-                      {r.contentDownloadRateLimitPerMin > 0
-                        ? `${r.contentDownloadRateLimitPerMin}/min`
-                        : '0/min'}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <FileNetMaskBadge mask={r.decodedFolderMask} prefixLabel="📁" compact />
+                      <FileNetMaskBadge mask={r.decodedDocumentMask} prefixLabel="📄" compact />
                     </div>
                   </div>
                 ))}
@@ -774,60 +986,83 @@ export function FolderAclTab({
             )}
 
             {density === 'groups' && (
-              <div className="group-grid">
-                {capabilityGroups.map((g) => {
-                  const activeCaps = g.capabilities.filter(
-                    (c) =>
-                      inspectedRole.capabilities[c.id] &&
-                      inspectedRole.capabilities[c.id] !== 'NONE'
-                  );
-                  return (
-                    <div key={g.id} className="group-card">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                        <strong>
-                          {g.icon} {g.label}
-                        </strong>
-                        <span className="muted">
-                          {activeCaps.length}/{g.capabilities.length}
-                        </span>
+              <>
+                <div className="group-grid">
+                  {capabilityGroups.map((g) => {
+                    const visibleCaps = g.capabilities.filter(
+                      (c) => showGatewayPolicies || c.fileNetNative !== false
+                    );
+                    if (visibleCaps.length === 0) return null;
+                    const activeCaps = visibleCaps.filter(
+                      (c) =>
+                        inspectedRole.capabilities[c.id] &&
+                        inspectedRole.capabilities[c.id] !== 'NONE'
+                    );
+                    return (
+                      <div key={g.id} className="group-card">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                          <strong>
+                            {g.icon} {g.label}
+                          </strong>
+                          <span className="muted">
+                            {activeCaps.length}/{visibleCaps.length}
+                          </span>
+                        </div>
+                        {visibleCaps.map((c) => {
+                          const scope = inspectedRole.capabilities[c.id] || 'NONE';
+                          return (
+                            <div
+                              key={c.id}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 6,
+                                fontSize: 12,
+                                padding: '3px 0'
+                              }}
+                              title={c.fileNetRightsSummary || c.description}
+                            >
+                              <span style={{ opacity: scope === 'NONE' ? 0.45 : 1 }}>
+                                {c.label}{' '}
+                                {c.fileNetNative === false && (
+                                  <span className="layer-badge gateway">⚡ Gateway</span>
+                                )}
+                              </span>
+                              <span>{formatScopeBadge(scope)}</span>
+                            </div>
+                          );
+                        })}
                       </div>
-                      {g.capabilities.map((c) => {
-                        const scope = inspectedRole.capabilities[c.id] || 'NONE';
-                        return (
-                          <div
-                            key={c.id}
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              fontSize: 12,
-                              padding: '2px 0'
-                            }}
-                          >
-                            <span style={{ opacity: scope === 'NONE' ? 0.45 : 1 }}>{c.label}</span>
-                            <span>{formatScopeBadge(scope)}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+                {!showGatewayPolicies && (
+                  <div className="muted" style={{ marginTop: 8, fontSize: 11 }}>
+                    🏛️ Toont de <strong>12 directe FileNet CPE rechten</strong> (1-op-1 op
+                    AccessRight-bitmasks). Vink <em>⚡ Toon ook Gateway-policies</em> aan om
+                    aanvullende Gateway-beperkingen (download-DLP, delen, zwartlakken, App State)
+                    te zien.
+                  </div>
+                )}
+              </>
             )}
 
             {density === 'expert' && (
               <table className="compact-table">
                 <thead>
                   <tr>
-                    <th>Groep</th>
+                    <th>Laag</th>
                     <th>Actie</th>
                     <th>📁 Folder</th>
                     <th>📄 Document</th>
-                    <th>FileNet Mask</th>
+                    <th>FileNet AccessRight(s) (hover)</th>
                   </tr>
                 </thead>
                 <tbody>
                   {capabilityGroups.flatMap((g) =>
                     g.capabilities
+                      .filter((c) => showGatewayPolicies || c.fileNetNative !== false)
                       .filter((c) =>
                         targetFilter === 'folder'
                           ? c.appliesToFolder
@@ -843,8 +1078,12 @@ export function FolderAclTab({
                           c.appliesToDocument && (scope === 'DOCUMENT_ONLY' || scope === 'BOTH');
                         return (
                           <tr key={c.id}>
-                            <td className="muted">
-                              {g.icon} {g.label}
+                            <td>
+                              {c.fileNetNative !== false ? (
+                                <span className="layer-badge filenet">🏛️ FileNet</span>
+                              ) : (
+                                <span className="layer-badge gateway">⚡ Gateway</span>
+                              )}
                             </td>
                             <td>
                               <strong>{c.label}</strong>
@@ -852,8 +1091,12 @@ export function FolderAclTab({
                             </td>
                             <td>{!c.appliesToFolder ? '—' : fAllowed ? '✅' : '❌'}</td>
                             <td>{!c.appliesToDocument ? '—' : dAllowed ? '✅' : '❌'}</td>
-                            <td className="muted">
-                              <code>0x{c.fileNetAccessMask.toString(16)}</code>
+                            <td>
+                              {c.fileNetAccessMask > 0 && c.decodedMask ? (
+                                <FileNetMaskBadge mask={c.decodedMask} compact />
+                              ) : (
+                                <span className="muted">{c.fileNetRightsSummary || '0x0'}</span>
+                              )}
                             </td>
                           </tr>
                         );
@@ -879,5 +1122,27 @@ function formatScopeBadge(scope: CapabilityScope): string {
       return '📄✅';
     default:
       return '—';
+  }
+}
+
+function formatDepthShort(depth?: number | null): string {
+  if (depth === 0) return 'Alleen map (0)';
+  if (depth === 1) return 'Directe inhoud (1)';
+  if (depth === -1) return 'Hele boom (-1)';
+  return 'Auto (rol)';
+}
+
+function formatDriftLabel(status: string): string {
+  switch (status) {
+    case 'IN_SYNC':
+      return '🟢 In sync met FileNet CPE';
+    case 'NATIVE_ONLY':
+      return '🏛️ Direct in FileNet (ACCE)';
+    case 'GATEWAY_ONLY':
+      return '🟡 Alleen in Gateway (nog niet gesynct)';
+    case 'DRIFT_DETECTED':
+      return '🟡 Afwijking t.o.v. FileNet CPE';
+    default:
+      return status;
   }
 }

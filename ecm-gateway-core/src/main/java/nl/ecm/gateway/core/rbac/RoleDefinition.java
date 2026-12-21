@@ -117,6 +117,8 @@ public record RoleDefinition(
         }
         JsonArray groupsArr = new JsonArray();
         boundGroups.forEach(groupsArr::add);
+        int folderMask = toFileNetAccessMask(true);
+        int documentMask = toFileNetAccessMask(false);
         return new JsonObject()
                 .put("roleId", roleId)
                 .put("label", label)
@@ -129,8 +131,10 @@ public record RoleDefinition(
                 .put("contentDownloadRateLimitPerMin", contentDownloadRateLimitPerMin)
                 .put("hasFolderAccess", hasAnyFolderAccess())
                 .put("hasDocumentContentAccess", hasDocumentContentAccess())
-                .put("fileNetFolderMask", toFileNetAccessMask(true))
-                .put("fileNetDocumentMask", toFileNetAccessMask(false))
+                .put("fileNetFolderMask", folderMask)
+                .put("fileNetDocumentMask", documentMask)
+                .put("decodedFolderMask", FileNetAccessMaskDecoder.decode(folderMask, true))
+                .put("decodedDocumentMask", FileNetAccessMaskDecoder.decode(documentMask, false))
                 .put("capabilities", capsObj);
     }
 

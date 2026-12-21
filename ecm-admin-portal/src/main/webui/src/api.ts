@@ -200,8 +200,10 @@ class GatewayApiClient {
     });
   }
 
-  getAcl(path: string): Promise<NodeAclResponse> {
-    return this.request(`/api/v1/acl?path=${encodeURIComponent(path)}`);
+  getAcl(path: string, includeNative = true): Promise<NodeAclResponse> {
+    return this.request(
+      `/api/v1/acl?path=${encodeURIComponent(path)}${includeNative ? '&includeNative=true' : ''}`
+    );
   }
 
   saveAcl(

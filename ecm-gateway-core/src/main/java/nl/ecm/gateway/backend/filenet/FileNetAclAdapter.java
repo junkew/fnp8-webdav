@@ -38,6 +38,7 @@ import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.port.NativeAclSyncPort;
 import nl.ecm.gateway.core.rbac.AclAssignment;
 import nl.ecm.gateway.core.rbac.EcmCapability;
+import nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
 import org.jboss.logging.Logger;
@@ -67,12 +68,13 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
     public JsonObject inspectNativeAcl(GatewayPrincipal principal, DavPath path) {
         return bridge.execute(principal, os -> {
             IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
+            boolean isFolder = obj instanceof Folder;
             AccessPermissionList perms = extractPermissions(obj);
             return new JsonObject()
                     .put("backend", backendName())
                     .put("path", path.value())
-                    .put("objectType", obj instanceof Folder ? "Folder" : "Document")
-                    .put("permissions", serializePermissions(perms));
+                    .put("objectType", isFolder ? "Folder" : "Document")
+                    .put("permissions", serializePermissions(perms, isFolder));
         });
     }
 
@@ -111,7 +113,23 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             int syncedDeny = 0;
             for (AclAssignment assignment : nodeAcl.localAssignments()) {
                 RoleDefinition role = rolesById.get(assignment.roleId());
-                int allowMask = role == null ? 0 : role.toFileNetAccessMask(isFolder);
+                // Explicit depth overrides default (content roles -> -1 subtree, folder-only -> 0 this object)
+                int depth;
+                if (!isFolder) {
+                    depth = 0;
+                } else if (assignment.inheritableDepth() != null) {
+                    depth = assignment.inheritableDepth();
+                } else {
+                    depth = (role != null && role.hasDocumentContentAccess()) ? -1 : 0;
+                }
+                int allowMask = 0;
+                if (role != null) {
+                    // When a folder ACL inherits to children (depth != 0), include document bits
+                    // (e.g. VIEW_CONTENT, MINOR_VERSION) so documents in the folder actually inherit them.
+                    allowMask = (isFolder && depth != 0)
+                            ? (role.toFileNetAccessMask(true) | role.toFileNetAccessMask(false))
+                            : role.toFileNetAccessMask(isFolder);
+                }
                 for (EcmCapability extra : assignment.extraAllow()) {
                     allowMask |= extra.fileNetAccessMask();
                 }
@@ -120,8 +138,6 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                     allowPerm.set_GranteeName(assignment.grantee());
                     allowPerm.set_AccessType(AccessType.ALLOW);
                     allowPerm.set_AccessMask(allowMask);
-                    // Functional admin on folders gets depth=0 so document content stays unreadable
-                    int depth = isFolder && role != null && role.hasDocumentContentAccess() ? -1 : 0;
                     allowPerm.set_InheritableDepth(depth);
                     updated.add(allowPerm);
                     syncedAllow++;
@@ -347,7 +363,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
         return null;
     }
 
-    private static JsonArray serializePermissions(AccessPermissionList list) {
+    private static JsonArray serializePermissions(AccessPermissionList list, boolean isFolder) {
         JsonArray arr = new JsonArray();
         if (list == null) {
             return arr;
@@ -356,13 +372,20 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
         while (it.hasNext()) {
             Object item = it.next();
             if (item instanceof AccessPermission perm) {
+                int rawMask = perm.get_AccessMask() != null ? perm.get_AccessMask() : 0;
+                int depth = perm.get_InheritableDepth() != null ? perm.get_InheritableDepth() : 0;
+                String rawSource = String.valueOf(perm.get_PermissionSource());
                 arr.add(new JsonObject()
                         .put("granteeName", perm.get_GranteeName())
                         .put("granteeType", String.valueOf(perm.get_GranteeType()))
                         .put("accessType", String.valueOf(perm.get_AccessType()))
-                        .put("accessMask", perm.get_AccessMask())
-                        .put("permissionSource", String.valueOf(perm.get_PermissionSource()))
-                        .put("inheritableDepth", perm.get_InheritableDepth()));
+                        .put("accessMask", rawMask)
+                        .put("decodedMask", FileNetAccessMaskDecoder.decode(rawMask, isFolder))
+                        .put("permissionSource", rawSource)
+                        .put("sourceCategory", FileNetAccessMaskDecoder.normalizeSourceCategory(rawSource))
+                        .put("sourceLabel", FileNetAccessMaskDecoder.describeSource(rawSource))
+                        .put("inheritableDepth", depth)
+                        .put("depthLabel", FileNetAccessMaskDecoder.describeDepth(depth)));
             }
         }
         return arr;

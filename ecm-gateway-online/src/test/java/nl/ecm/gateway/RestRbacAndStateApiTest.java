@@ -496,6 +496,46 @@ class RestRbacAndStateApiTest {
         assertTrue(sqlStr.contains("d.This INSUBFOLDER '/Dossiers'"));
     }
 
+    @Test
+    void fileNetMaskDecoderAndLayerMetadataExposeAccurateAccessLevelsAndDepth() throws Exception {
+        // 1. Capabilities API exposes 12 FileNet-native vs 11 Gateway-policy capabilities
+        HttpResponse<String> capRes = send("GET", "/api/v1/capabilities", null, "elwin");
+        assertEquals(200, capRes.statusCode());
+        JsonObject caps = new JsonObject(capRes.body());
+        assertEquals(12, caps.getInteger("fileNetNativeCount"));
+        assertEquals(11, caps.getInteger("gatewayPolicyCount"));
+
+        // 2. Roles API includes decoded FileNet folder & document masks
+        HttpResponse<String> rolesRes = send("GET", "/api/v1/roles", null, "elwin");
+        assertEquals(200, rolesRes.statusCode());
+        JsonArray rolesArr = new JsonObject(rolesRes.body()).getJsonArray("roles");
+        JsonObject editorRole = rolesArr.stream()
+                .map(JsonObject.class::cast)
+                .filter(r -> "editor".equals(r.getString("roleId")))
+                .findFirst()
+                .orElseThrow();
+        JsonObject decodedDoc = editorRole.getJsonObject("decodedDocumentMask");
+        assertEquals("MAJOR_VERSION_DOCUMENT", decodedDoc.getString("matchedLevelCode"));
+        assertEquals("full", decodedDoc.getJsonObject("summaryBars").getString("content"));
+        assertTrue(decodedDoc.getJsonArray("grantedRights").size() >= 8);
+
+        // 3. Direct FileNetAccessMaskDecoder verification on official FileNet preset masks
+        JsonObject folderFull = nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.decode(
+                nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.FULL_CONTROL_FOLDER_MASK, true
+        );
+        assertEquals("FULL_CONTROL_FOLDER", folderFull.getString("matchedLevelCode"));
+        assertEquals("full", folderFull.getJsonObject("summaryBars").getString("admin"));
+
+        JsonObject docReadOnly = nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.decode(
+                nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.VIEW_CONTENT_MASK, false
+        );
+        assertEquals("VIEW_CONTENT", docReadOnly.getString("matchedLevelCode"));
+        assertEquals("none", docReadOnly.getJsonObject("summaryBars").getString("edit"));
+        assertEquals("Alleen dit object (0)", nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.describeDepth(0));
+        assertEquals("Dit object + hele onderliggende boom (-1)",
+                nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.describeDepth(-1));
+    }
+
     private JsonObject simulate(String path, String userId, String group) throws Exception {
         JsonObject req = new JsonObject()
                 .put("path", path)

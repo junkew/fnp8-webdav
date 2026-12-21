@@ -5,6 +5,7 @@ import type {
   RoleDefinition
 } from '../types';
 import { AsyncDirectoryPicker } from './AsyncDirectoryPicker';
+import { FileNetMaskBadge } from './FileNetMaskBadge';
 
 interface Props {
   roles: RoleDefinition[];
@@ -32,6 +33,7 @@ export function RolesCatalogTab({
   onCreateBlankRole
 }: Props) {
   const [groupToAdd, setGroupToAdd] = useState('');
+  const [showGatewayPolicies, setShowGatewayPolicies] = useState(false);
 
   function updateCapability(capId: string, scope: CapabilityScope) {
     if (!editingRole) return;
@@ -105,6 +107,10 @@ export function RolesCatalogTab({
                   ? `${r.contentDownloadRateLimitPerMin} docs/min`
                   : '⛔ 0 (geen downloads)'}
               </div>
+              <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <FileNetMaskBadge mask={r.decodedFolderMask} prefixLabel="📁" compact />
+                <FileNetMaskBadge mask={r.decodedDocumentMask} prefixLabel="📄" compact />
+              </div>
               {r.boundGroups && r.boundGroups.length > 0 && (
                 <div style={{ marginTop: 5, display: 'flex', flexWrap: 'wrap', gap: 3 }}>
                   {r.boundGroups.map((g) => (
@@ -121,9 +127,15 @@ export function RolesCatalogTab({
         {editingRole && (
           <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14 }}>
             <div className="card-header">
-              <h3 className="card-title">
-                Bewerk rol: <code>{editingRole.roleId}</code>
-              </h3>
+              <div>
+                <h3 className="card-title">
+                  Bewerk rol: <code>{editingRole.roleId}</code>
+                </h3>
+                <div className="inline-form" style={{ marginTop: 6 }}>
+                  <FileNetMaskBadge mask={editingRole.decodedFolderMask} prefixLabel="📁 Folder" />
+                  <FileNetMaskBadge mask={editingRole.decodedDocumentMask} prefixLabel="📄 Document" />
+                </div>
+              </div>
               <button className="btn primary" onClick={onSaveRole}>
                 💾 Rol opslaan
               </button>
@@ -266,48 +278,87 @@ export function RolesCatalogTab({
               </div>
             </div>
 
+            <div className="card-header" style={{ marginBottom: 8 }}>
+              <div>
+                <strong>
+                  {showGatewayPolicies
+                    ? 'Alle 23 acties (12 FileNet CPE + 11 Gateway-policies)'
+                    : '🏛️ 12 directe FileNet CPE rechten (bron van waarheid)'}
+                </strong>
+                <div className="muted">
+                  Hover over een FileNet-bitmask om te zien welke CPE-rechten exact actief worden.
+                </div>
+              </div>
+              <label className="inline-form" style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={showGatewayPolicies}
+                  onChange={(e) => setShowGatewayPolicies(e.target.checked)}
+                />
+                <span>⚡ Toon ook aanvullende Gateway-policies</span>
+              </label>
+            </div>
+
             <table className="compact-table">
               <thead>
                 <tr>
-                  <th>Groep</th>
-                  <th>Actie (stabiele capability)</th>
+                  <th>Laag</th>
+                  <th>Actie</th>
+                  <th>FileNet AccessRight(s)</th>
                   <th>Toekenning voor deze rol</th>
                 </tr>
               </thead>
               <tbody>
                 {capabilityGroups.flatMap((g) =>
-                  g.capabilities.map((c) => {
-                    const current = editingRole.capabilities[c.id] || 'NONE';
-                    return (
-                      <tr key={c.id}>
-                        <td className="muted">
-                          {g.icon} {g.label}
-                        </td>
-                        <td>
-                          <strong>{c.label}</strong> <code className="muted">{c.id}</code>
-                        </td>
-                        <td>
-                          <select
-                            value={current}
-                            onChange={(e) =>
-                              updateCapability(c.id, e.target.value as CapabilityScope)
-                            }
-                          >
-                            <option value="NONE">❌ Niet toegestaan</option>
-                            {c.appliesToFolder && (
-                              <option value="FOLDER_ONLY">📁 Alleen Folder</option>
+                  g.capabilities
+                    .filter((c) => showGatewayPolicies || c.fileNetNative !== false)
+                    .map((c) => {
+                      const current = editingRole.capabilities[c.id] || 'NONE';
+                      return (
+                        <tr key={c.id}>
+                          <td>
+                            {c.fileNetNative !== false ? (
+                              <span className="layer-badge filenet">🏛️ FileNet</span>
+                            ) : (
+                              <span className="layer-badge gateway">⚡ Gateway</span>
                             )}
-                            {c.appliesToDocument && (
-                              <option value="DOCUMENT_ONLY">📄 Alleen Document</option>
+                          </td>
+                          <td>
+                            <strong>{c.label}</strong>{' '}
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              ({g.icon} {g.label})
+                            </span>
+                            <div className="muted">{c.description}</div>
+                          </td>
+                          <td>
+                            {c.fileNetAccessMask > 0 && c.decodedMask ? (
+                              <FileNetMaskBadge mask={c.decodedMask} compact />
+                            ) : (
+                              <span className="muted">{c.fileNetRightsSummary || '0x0'}</span>
                             )}
-                            {c.appliesToFolder && c.appliesToDocument && (
-                              <option value="BOTH">✅ Folder &amp; Document</option>
-                            )}
-                          </select>
-                        </td>
-                      </tr>
-                    );
-                  })
+                          </td>
+                          <td>
+                            <select
+                              value={current}
+                              onChange={(e) =>
+                                updateCapability(c.id, e.target.value as CapabilityScope)
+                              }
+                            >
+                              <option value="NONE">❌ Niet toegestaan</option>
+                              {c.appliesToFolder && (
+                                <option value="FOLDER_ONLY">📁 Alleen Folder</option>
+                              )}
+                              {c.appliesToDocument && (
+                                <option value="DOCUMENT_ONLY">📄 Alleen Document</option>
+                              )}
+                              {c.appliesToFolder && c.appliesToDocument && (
+                                <option value="BOTH">✅ Folder &amp; Document</option>
+                              )}
+                            </select>
+                          </td>
+                        </tr>
+                      );
+                    })
                 )}
               </tbody>
             </table>

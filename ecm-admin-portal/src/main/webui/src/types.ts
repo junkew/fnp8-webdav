@@ -2,13 +2,46 @@ export type CapabilityScope = 'NONE' | 'FOLDER_ONLY' | 'DOCUMENT_ONLY' | 'BOTH';
 export type ViewDensity = 'compact' | 'groups' | 'expert';
 export type TargetFilter = 'all' | 'folder' | 'document';
 
+export interface DecodedFileNetBit {
+  bit: number;
+  hex: string;
+  code: string;
+  label: string;
+  description: string;
+  category: string;
+}
+
+export interface DecodedFileNetMask {
+  rawMask: number;
+  hex: string;
+  hexFull: string;
+  forFolder: boolean;
+  matchedLevelLabel: string;
+  matchedLevelCode: string;
+  grantedCount: number;
+  summaryBars: {
+    view: 'full' | 'partial' | 'none' | 'na';
+    content: 'full' | 'partial' | 'none' | 'na';
+    edit: 'full' | 'partial' | 'none' | 'na';
+    structure: 'full' | 'partial' | 'none' | 'na';
+    admin: 'full' | 'partial' | 'none' | 'na';
+  };
+  grantedRights: DecodedFileNetBit[];
+  missingKeyRights: DecodedFileNetBit[];
+}
+
 export interface CapabilityDef {
   id: string;
   label: string;
   description: string;
+  layer?: 'FILENET_NATIVE' | 'GATEWAY_POLICY';
+  layerLabel?: string;
+  fileNetNative?: boolean;
+  fileNetRightsSummary?: string;
   appliesToFolder: boolean;
   appliesToDocument: boolean;
   fileNetAccessMask: number;
+  decodedMask?: DecodedFileNetMask;
 }
 
 export interface CapabilityGroupDef {
@@ -32,6 +65,8 @@ export interface RoleDefinition {
   hasDocumentContentAccess?: boolean;
   fileNetFolderMask?: number;
   fileNetDocumentMask?: number;
+  decodedFolderMask?: DecodedFileNetMask;
+  decodedDocumentMask?: DecodedFileNetMask;
   capabilities: Record<string, CapabilityScope>;
 }
 
@@ -71,6 +106,37 @@ export interface AclAssignment {
   inherited?: boolean;
   inheritedFrom?: string;
   expiresAt?: string;
+  inheritableDepth?: number | null;
+  inheritableDepthLabel?: string;
+}
+
+export interface NativePermissionEntry {
+  granteeName: string;
+  granteeType: string;
+  accessType: string;
+  accessMask: number;
+  decodedMask?: DecodedFileNetMask;
+  permissionSource: string;
+  sourceCategory: 'DIRECT' | 'INHERITED' | 'DEFAULT' | 'TEMPLATE' | 'MARKING' | string;
+  sourceLabel: string;
+  inheritableDepth: number;
+  depthLabel: string;
+}
+
+export interface NativeAclSnapshot {
+  backend: string;
+  path: string;
+  objectType: string;
+  permissions: NativePermissionEntry[];
+}
+
+export interface NativeAclDrift {
+  status: 'IN_SYNC' | 'DRIFT_DETECTED' | 'NATIVE_ONLY' | 'GATEWAY_ONLY' | string;
+  directNativeCount: number;
+  inheritedNativeCount: number;
+  defaultNativeCount: number;
+  missingInNative: string[];
+  extraInNative: string[];
 }
 
 export interface NodeAclResponse {
@@ -82,6 +148,9 @@ export interface NodeAclResponse {
   updatedAt: string;
   updatedBy: string;
   nativeSyncSupported: boolean;
+  nativeAcl?: NativeAclSnapshot;
+  nativeAclError?: string;
+  drift?: NativeAclDrift;
 }
 
 export interface EffectivePermissions {

@@ -28,6 +28,7 @@ import nl.ecm.gateway.core.rbac.AclAssignment;
 import nl.ecm.gateway.core.rbac.EcmCapability;
 import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
+import nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
 import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
@@ -67,17 +68,30 @@ public class RestRbacAdminApiHandler {
 
     public void listCapabilities(RoutingContext ctx, GatewayPrincipal principal) {
         JsonArray groups = new JsonArray();
+        int fileNetNativeCount = 0;
+        int gatewayPolicyCount = 0;
         for (EcmCapability.CapabilityGroup group : EcmCapability.CapabilityGroup.values()) {
             JsonArray caps = new JsonArray();
             for (EcmCapability cap : EcmCapability.values()) {
                 if (cap.group() == group) {
+                    if (cap.isFileNetNative()) {
+                        fileNetNativeCount++;
+                    } else {
+                        gatewayPolicyCount++;
+                    }
                     caps.add(new JsonObject()
                             .put("id", cap.name())
                             .put("label", cap.label())
                             .put("description", cap.description())
+                            .put("layer", cap.layer().name())
+                            .put("layerLabel", cap.layer().label())
+                            .put("fileNetNative", cap.isFileNetNative())
+                            .put("fileNetRightsSummary", cap.fileNetRightsSummary())
                             .put("appliesToFolder", cap.appliesToFolder())
                             .put("appliesToDocument", cap.appliesToDocument())
-                            .put("fileNetAccessMask", cap.fileNetAccessMask()));
+                            .put("fileNetAccessMask", cap.fileNetAccessMask())
+                            .put("decodedMask", FileNetAccessMaskDecoder.decode(
+                                    cap.fileNetAccessMask(), cap.appliesToFolder() && !cap.appliesToDocument())));
                 }
             }
             groups.add(new JsonObject()
@@ -88,6 +102,8 @@ public class RestRbacAdminApiHandler {
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("totalCapabilities", EcmCapability.values().length)
+                .put("fileNetNativeCount", fileNetNativeCount)
+                .put("gatewayPolicyCount", gatewayPolicyCount)
                 .put("groups", groups));
     }
 
@@ -550,12 +566,82 @@ public class RestRbacAdminApiHandler {
         resp.put("nativeSyncSupported", nativePort.isPresent());
         if (nativePort.isPresent() && "true".equalsIgnoreCase(ctx.request().getParam("includeNative"))) {
             try {
-                resp.put("nativeAcl", nativePort.get().inspectNativeAcl(principal, path));
+                JsonObject nativeAcl = nativePort.get().inspectNativeAcl(principal, path);
+                resp.put("nativeAcl", nativeAcl);
+                resp.put("drift", computeNativeDrift(local, nativeAcl));
             } catch (Exception e) {
                 resp.put("nativeAclError", e.getMessage());
             }
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, resp);
+    }
+
+    private static JsonObject computeNativeDrift(NodeAcl local, JsonObject nativeAcl) {
+        JsonArray perms = nativeAcl.getJsonArray("permissions", new JsonArray());
+        Set<String> directNativeGrantees = new LinkedHashSet<>();
+        int directCount = 0;
+        int inheritedCount = 0;
+        int defaultCount = 0;
+        for (int i = 0; i < perms.size(); i++) {
+            JsonObject p = perms.getJsonObject(i);
+            if (p == null) {
+                continue;
+            }
+            String cat = p.getString("sourceCategory", "DIRECT");
+            if ("DIRECT".equals(cat)) {
+                directCount++;
+                String g = p.getString("granteeName", "");
+                if (!g.isBlank() && !g.startsWith("#")) {
+                    directNativeGrantees.add(extractShortGroupName(g).toLowerCase(Locale.ROOT));
+                }
+            } else if ("INHERITED".equals(cat)) {
+                inheritedCount++;
+            } else {
+                defaultCount++;
+            }
+        }
+
+        Set<String> gatewayGrantees = new LinkedHashSet<>();
+        Map<String, String> gatewayDisplay = new LinkedHashMap<>();
+        for (AclAssignment a : local.localAssignments()) {
+            String key = extractShortGroupName(a.grantee()).toLowerCase(Locale.ROOT);
+            gatewayGrantees.add(key);
+            gatewayDisplay.put(key, a.grantee());
+        }
+
+        JsonArray missingInNative = new JsonArray();
+        for (String key : gatewayGrantees) {
+            if (!directNativeGrantees.contains(key)) {
+                missingInNative.add(gatewayDisplay.getOrDefault(key, key));
+            }
+        }
+        JsonArray extraInNative = new JsonArray();
+        for (String key : directNativeGrantees) {
+            if (!gatewayGrantees.contains(key)) {
+                extraInNative.add(key);
+            }
+        }
+
+        String status;
+        if (gatewayGrantees.isEmpty() && directNativeGrantees.isEmpty()) {
+            status = "IN_SYNC";
+        } else if (missingInNative.isEmpty() && extraInNative.isEmpty()) {
+            status = "IN_SYNC";
+        } else if (gatewayGrantees.isEmpty() && !extraInNative.isEmpty()) {
+            status = "NATIVE_ONLY";
+        } else if (!missingInNative.isEmpty() && directNativeGrantees.isEmpty()) {
+            status = "GATEWAY_ONLY";
+        } else {
+            status = "DRIFT_DETECTED";
+        }
+
+        return new JsonObject()
+                .put("status", status)
+                .put("directNativeCount", directCount)
+                .put("inheritedNativeCount", inheritedCount)
+                .put("defaultNativeCount", defaultCount)
+                .put("missingInNative", missingInNative)
+                .put("extraInNative", extraInNative);
     }
 
     public void saveNodeAcl(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {

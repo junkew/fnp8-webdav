@@ -20,8 +20,21 @@ public record AclAssignment(
         Set<EcmCapability> extraAllow,
         Set<EcmCapability> explicitDeny,
         Instant expiresAt,
-        String inheritedFrom
+        String inheritedFrom,
+        Integer inheritableDepth
 ) {
+
+    public AclAssignment(
+            String grantee,
+            GranteeType granteeType,
+            String roleId,
+            Set<EcmCapability> extraAllow,
+            Set<EcmCapability> explicitDeny,
+            Instant expiresAt,
+            String inheritedFrom
+    ) {
+        this(grantee, granteeType, roleId, extraAllow, explicitDeny, expiresAt, inheritedFrom, null);
+    }
 
     public enum GranteeType {
         GROUP,
@@ -48,6 +61,9 @@ public record AclAssignment(
         extraAllow = copyCapabilities(extraAllow);
         explicitDeny = copyCapabilities(explicitDeny);
         inheritedFrom = (inheritedFrom == null || inheritedFrom.isBlank()) ? null : inheritedFrom.trim();
+        if (inheritableDepth != null && inheritableDepth != 0 && inheritableDepth != 1 && inheritableDepth != -1) {
+            inheritableDepth = -1;
+        }
     }
 
     public boolean isInherited() {
@@ -59,7 +75,9 @@ public record AclAssignment(
     }
 
     public AclAssignment asInheritedFrom(String sourcePath) {
-        return new AclAssignment(grantee, granteeType, roleId, extraAllow, explicitDeny, expiresAt, sourcePath);
+        return new AclAssignment(
+                grantee, granteeType, roleId, extraAllow, explicitDeny, expiresAt, sourcePath, inheritableDepth
+        );
     }
 
     public JsonObject toJson() {
@@ -80,6 +98,10 @@ public record AclAssignment(
         if (expiresAt != null) {
             obj.put("expiresAt", expiresAt.toString());
         }
+        if (inheritableDepth != null) {
+            obj.put("inheritableDepth", inheritableDepth);
+            obj.put("inheritableDepthLabel", FileNetAccessMaskDecoder.describeDepth(inheritableDepth));
+        }
         return obj;
     }
 
@@ -88,6 +110,9 @@ public record AclAssignment(
         Set<EcmCapability> deny = parseCapArray(json.getJsonArray("explicitDeny"));
         String expRaw = json.getString("expiresAt");
         Instant exp = (expRaw == null || expRaw.isBlank()) ? null : Instant.parse(expRaw.trim());
+        Integer depth = json.containsKey("inheritableDepth") && json.getValue("inheritableDepth") != null
+                ? json.getInteger("inheritableDepth")
+                : null;
         return new AclAssignment(
                 json.getString("grantee"),
                 GranteeType.parse(json.getString("granteeType")),
@@ -95,7 +120,8 @@ public record AclAssignment(
                 allow,
                 deny,
                 exp,
-                json.getString("inheritedFrom")
+                json.getString("inheritedFrom"),
+                depth
         );
     }
 
