@@ -93,4 +93,16 @@ public interface AppStateStore {
     default List<AclAuditEntry> listAclAudit(String pathPrefix, String actor, int limit) {
         return List.of();
     }
+
+    // --- Multi-Pod Shared Ephemeral Staging for Office Lock / Safe-Save Temp Files ---
+    default void saveStagedTempFile(StagedTempFile file) {
+    }
+
+    default Optional<StagedTempFile> findStagedTempFile(DavPath path) {
+        return Optional.empty();
+    }
+
+    default boolean deleteStagedTempFile(DavPath path) {
+        return false;
+    }
 }

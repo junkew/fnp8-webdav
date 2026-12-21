@@ -596,6 +596,99 @@ public class PostgresAppStateStore implements AppStateStore {
         return List.copyOf(result);
     }
 
+    @Override
+    public void saveStagedTempFile(StagedTempFile file) {
+        if (file == null) {
+            return;
+        }
+        ensureSchema();
+        String sql = """
+                INSERT INTO ecm_temp_staging
+                    (node_path, owner_user, content_type, content_bytes, backup_of_path, etag, created_at, updated_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (node_path) DO UPDATE
+                SET owner_user = EXCLUDED.owner_user,
+                    content_type = EXCLUDED.content_type,
+                    content_bytes = EXCLUDED.content_bytes,
+                    backup_of_path = EXCLUDED.backup_of_path,
+                    etag = EXCLUDED.etag,
+                    updated_at = EXCLUDED.updated_at,
+                    expires_at = EXCLUDED.expires_at
+                """;
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, file.path());
+            ps.setString(2, file.ownerUser());
+            ps.setString(3, file.contentType());
+            ps.setBytes(4, file.content());
+            ps.setString(5, file.backupOfPath());
+            ps.setString(6, file.etag());
+            ps.setTimestamp(7, Timestamp.from(file.createdAt()));
+            ps.setTimestamp(8, Timestamp.from(file.updatedAt()));
+            ps.setTimestamp(9, Timestamp.from(file.expiresAt()));
+            ps.executeUpdate();
+            // Opportunistic cleanup of expired temp staging entries
+            try (PreparedStatement purge = conn.prepareStatement("DELETE FROM ecm_temp_staging WHERE expires_at < ?")) {
+                purge.setTimestamp(1, Timestamp.from(Instant.now()));
+                purge.executeUpdate();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed saving staged temp file " + file.path() + " to PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public Optional<StagedTempFile> findStagedTempFile(DavPath path) {
+        if (path == null) {
+            return Optional.empty();
+        }
+        ensureSchema();
+        String sql = """
+                SELECT node_path, owner_user, content_type, content_bytes, backup_of_path, etag,
+                       created_at, updated_at, expires_at
+                FROM ecm_temp_staging
+                WHERE node_path = ? AND expires_at >= ?
+                """;
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, path.value());
+            ps.setTimestamp(2, Timestamp.from(Instant.now()));
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(new StagedTempFile(
+                            rs.getString(1),
+                            rs.getString(2),
+                            rs.getString(3),
+                            rs.getBytes(4),
+                            rs.getString(5),
+                            rs.getString(6),
+                            rs.getTimestamp(7).toInstant(),
+                            rs.getTimestamp(8).toInstant(),
+                            rs.getTimestamp(9).toInstant()
+                    ));
+                }
+            }
+            return Optional.empty();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed reading staged temp file " + path + " from PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public boolean deleteStagedTempFile(DavPath path) {
+        if (path == null) {
+            return false;
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_temp_staging WHERE node_path = ?")) {
+            ps.setString(1, path.value());
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed deleting staged temp file " + path + " from PostgreSQL", e);
+        }
+    }
+
     private void upsertRole(Connection conn, RoleDefinition role, int sortOrder) throws SQLException {
         String sql = """
                 INSERT INTO ecm_roles (role_id, payload_json, sort_order, updated_at)

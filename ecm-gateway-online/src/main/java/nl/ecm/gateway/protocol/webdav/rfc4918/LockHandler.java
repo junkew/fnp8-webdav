@@ -12,6 +12,7 @@ import nl.ecm.gateway.core.port.DavLock;
 import nl.ecm.gateway.core.port.LockManager;
 import nl.ecm.gateway.protocol.webdav.xml.LockRequest;
 import nl.ecm.gateway.protocol.webdav.xml.LockResponseWriter;
+import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavNode;
@@ -73,7 +74,8 @@ public class LockHandler implements WebDavMethodHandler {
         );
 
         // Under LOCK_BASED versioning, locking a FileNet document checks it out (creates Reservation)
-        if (ctx.repository().versioningPolicy() == VersioningPolicy.LOCK_BASED
+        if (!OfficeTempFileClassifier.isOfficeTempOrLockFile(ctx.path())
+                && ctx.repository().versioningPolicy() == VersioningPolicy.LOCK_BASED
                 && existing.isPresent()
                 && existing.get() instanceof DavDocument doc
                 && !doc.checkedOut()) {

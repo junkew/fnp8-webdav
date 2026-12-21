@@ -1,5 +1,7 @@
 package nl.ecm.gateway.core.service;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -10,6 +12,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.convention.ShortLivedPathAliasCache;
 import nl.ecm.gateway.core.convention.WindowsNameValidator;
 import nl.ecm.gateway.core.domain.DavCollection;
@@ -30,6 +33,7 @@ import nl.ecm.gateway.core.port.NamingConventionRule;
 import nl.ecm.gateway.core.port.NodeVisibilityPolicy;
 import nl.ecm.gateway.core.port.NodeWritePolicy;
 import nl.ecm.gateway.core.state.AppStateStore;
+import nl.ecm.gateway.core.state.StagedTempFile;
 import org.jboss.logging.Logger;
 
 /**
@@ -56,7 +60,9 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
     private final List<MetadataEnricher> metadataEnrichers;
     private final ShortLivedPathAliasCache aliasCache;
     private final AppStateStore metadataOverlayStore;
+    private final AppStateStore tempStagingStore;
     private final ConcurrentHashMap<String, CachedFolder> folderCache;
+    private final ConcurrentHashMap<String, StagedTempFile> fallbackTempStaging;
 
     public FilteringDavRepository(DavRepository delegate, List<NodeVisibilityPolicy> visibilityPolicies) {
         this(delegate, visibilityPolicies, List.of(), List.of(), List.of(), null, null);
@@ -103,6 +109,22 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             AppStateStore metadataOverlayStore,
             ConcurrentHashMap<String, CachedFolder> sharedFolderCache
     ) {
+        this(delegate, visibilityPolicies, writePolicies, namingRules, metadataEnrichers,
+                aliasCache, metadataOverlayStore, metadataOverlayStore, sharedFolderCache, new ConcurrentHashMap<>());
+    }
+
+    public FilteringDavRepository(
+            DavRepository delegate,
+            List<NodeVisibilityPolicy> visibilityPolicies,
+            List<NodeWritePolicy> writePolicies,
+            List<NamingConventionRule> namingRules,
+            List<MetadataEnricher> metadataEnrichers,
+            ShortLivedPathAliasCache aliasCache,
+            AppStateStore metadataOverlayStore,
+            AppStateStore tempStagingStore,
+            ConcurrentHashMap<String, CachedFolder> sharedFolderCache,
+            ConcurrentHashMap<String, StagedTempFile> sharedFallbackTempStaging
+    ) {
         this.delegate = delegate;
         this.visibilityPolicies = List.copyOf(visibilityPolicies);
         this.writePolicies = List.copyOf(writePolicies);
@@ -110,7 +132,10 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         this.metadataEnrichers = List.copyOf(metadataEnrichers);
         this.aliasCache = aliasCache;
         this.metadataOverlayStore = metadataOverlayStore;
+        this.tempStagingStore = tempStagingStore;
         this.folderCache = sharedFolderCache;
+        this.fallbackTempStaging = sharedFallbackTempStaging != null
+                ? sharedFallbackTempStaging : new ConcurrentHashMap<>();
     }
 
     public DavRepository unwrap() {
@@ -159,6 +184,12 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
     @Override
     public Optional<DavNode> find(GatewayPrincipal principal, DavPath path) {
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
+            Optional<StagedTempFile> staged = findStagedTemp(path);
+            if (staged.isPresent()) {
+                return Optional.of(staged.get().toDavDocument());
+            }
+        }
         if (isVirtualInfoFile(path)) {
             Optional<DavNode> parent = findVisibleCollection(principal, path.parent());
             if (parent.isPresent() && parent.get() instanceof DavCollection folder) {
@@ -261,6 +292,19 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
     @Override
     public DavContentStream openContent(GatewayPrincipal principal, DavPath documentPath) {
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(documentPath)) {
+            Optional<StagedTempFile> staged = findStagedTemp(documentPath);
+            if (staged.isPresent()) {
+                StagedTempFile f = staged.get();
+                return new DavContentStream(
+                        new ByteArrayInputStream(f.content()),
+                        f.contentType(),
+                        f.contentLength(),
+                        f.etag(),
+                        f.updatedAt()
+                );
+            }
+        }
         if (isVirtualInfoFile(documentPath)) {
             Optional<DavNode> parent = findVisibleCollection(principal, documentPath.parent());
             if (parent.isPresent() && parent.get() instanceof DavCollection folder) {
@@ -312,6 +356,36 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                     0L, now, now, "\"ignored\"", "0.0", false, Map.of()
             );
             return new PutOutcome(ignored, !knownExisting);
+        }
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(documentPath)
+                && contentLength <= StagedTempFile.MAX_STAGED_BYTES) {
+            Optional<StagedTempFile> existing = findStagedTemp(documentPath);
+            byte[] bytes;
+            try {
+                bytes = content != null ? content.readAllBytes() : new byte[0];
+            } catch (IOException e) {
+                throw DavException.internalError("Failed reading Office temp file stream", e);
+            }
+            Instant now = Instant.now();
+            StagedTempFile staged = new StagedTempFile(
+                    documentPath.value(),
+                    principal != null ? principal.userId() : "",
+                    contentType != null && !contentType.isBlank()
+                            ? contentType
+                            : MimeTypeResolver.resolve(documentPath.name(), null),
+                    bytes,
+                    null,
+                    null,
+                    existing.map(StagedTempFile::createdAt).orElse(now),
+                    now,
+                    now.plusSeconds(StagedTempFile.DEFAULT_TTL_SECONDS)
+            );
+            saveStagedTemp(staged);
+            boolean created = !knownExisting && existing.isEmpty();
+            LOG.debugf("Staged Office %s file '%s' (%d bytes, created=%s, backend untouched)",
+                    OfficeTempFileClassifier.isOfficeLockFile(documentPath) ? "lock" : "safe-save temp",
+                    documentPath.value(), bytes.length, created);
+            return new PutOutcome(staged.toDavDocument(), created);
         }
         if (!isPathVisible(principal, documentPath)) {
             throw DavException.forbidden("Access denied to hidden path: " + documentPath);
@@ -441,6 +515,14 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (isSilentJunkPath(path)) {
             return;
         }
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
+            boolean removed = deleteStagedTemp(path);
+            if (removed || OfficeTempFileClassifier.isOfficeLockFile(path)) {
+                LOG.debugf("Cleaned up staged Office temp/lock file '%s' (removed=%s, backend untouched)",
+                        path.value(), removed);
+                return;
+            }
+        }
         // Ghost '@...' / smart-convention path left over in Windows Explorer's stale WebClient cache:
         // acknowledge DELETE with 204 No Content WITHOUT touching the real canonical folder/files on
         // the backend so Explorer cleanly removes the ghost item without risking real data loss.
@@ -530,6 +612,111 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
     @Override
     public void move(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
+        // --- MS Office / LibreOffice Safe-Save Atomic-Replace Interception ---
+        // 1. Virtual backup step: MOVE /real.docx -> /6764208E.tmp
+        //    Preserve /real.docx untouched in FileNet so VersionSeries, GUID & metadata survive!
+        if (!OfficeTempFileClassifier.isOfficeTempOrLockFile(source)
+                && OfficeTempFileClassifier.isOfficeSafeSaveTempFile(destination)) {
+            DavPath effectiveSrc = resolveEffectivePath(source, true).orElse(source);
+            if (delegate.find(principal, effectiveSrc).isPresent()) {
+                Instant now = Instant.now();
+                saveStagedTemp(new StagedTempFile(
+                        destination.value(),
+                        principal != null ? principal.userId() : "",
+                        "application/octet-stream",
+                        new byte[0],
+                        effectiveSrc.value(),
+                        null,
+                        now,
+                        now,
+                        now.plusSeconds(StagedTempFile.DEFAULT_TTL_SECONDS)
+                ));
+                LOG.infof("Safe-Save backup intercepted: '%s' -> virtual backup '%s' (ECM document preserved untouched)",
+                        effectiveSrc.value(), destination.value());
+                return;
+            }
+        }
+
+        // 2. Staged temp source: MOVE /5C9D8481.tmp -> /real.docx (or rollback / temp-to-temp)
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(source)) {
+            Optional<StagedTempFile> stagedOpt = findStagedTemp(source);
+            if (stagedOpt.isPresent()) {
+                StagedTempFile staged = stagedOpt.get();
+                DavPath effectiveDestParent = destination.isRoot()
+                        ? DavPath.ROOT
+                        : resolveEffectivePath(destination.parent(), false).orElse(destination.parent());
+                DavPath normalizedDest = destination.isRoot()
+                        ? DavPath.ROOT
+                        : effectiveDestParent.resolve(destination.name());
+
+                // 2a. Rollback of a virtual backup: MOVE /6764208E.tmp -> /real.docx
+                if (staged.isVirtualBackup()) {
+                    deleteStagedTemp(source);
+                    LOG.infof("Safe-Save rollback intercepted: discarded virtual backup '%s' (original '%s' intact)",
+                            source.value(), normalizedDest.value());
+                    return;
+                }
+
+                // 2b. Temp-to-temp rename: keep inside staging store
+                if (OfficeTempFileClassifier.isOfficeTempOrLockFile(normalizedDest)) {
+                    Instant now = Instant.now();
+                    saveStagedTemp(new StagedTempFile(
+                            normalizedDest.value(),
+                            staged.ownerUser(),
+                            staged.contentType(),
+                            staged.content(),
+                            null,
+                            null,
+                            staged.createdAt(),
+                            now,
+                            now.plusSeconds(StagedTempFile.DEFAULT_TTL_SECONDS)
+                    ));
+                    deleteStagedTemp(source);
+                    return;
+                }
+
+                // 2c. Atomic Safe-Save commit: MOVE /5C9D8481.tmp -> /real.docx
+                //     Write as a true new version on the existing ECM document (preserves VersionSeries & metadata!)
+                if (!isPathVisible(principal, normalizedDest) || isVirtualInfoFile(normalizedDest)) {
+                    throw DavException.forbidden("Destination path is hidden or read-only: " + destination);
+                }
+                if (!normalizedDest.isRoot()) {
+                    WindowsNameValidator.validateSegment(normalizedDest.name(), false);
+                }
+                Optional<NamingConventionRule.ConventionMatch> fileMatch = normalizedDest.isRoot()
+                        ? Optional.empty()
+                        : matchFileConvention(effectiveDestParent, normalizedDest.name());
+                DavPath targetDest = fileMatch.isPresent()
+                        ? effectiveDestParent.resolve(fileMatch.get().cleanName())
+                        : normalizedDest;
+                boolean creatingNew = delegate.find(principal, targetDest).isEmpty();
+                String mime = MimeTypeResolver.resolve(targetDest.name(), null);
+                if (creatingNew) {
+                    enforceCreateFile(principal, targetDest, mime);
+                }
+                delegate.putDocument(
+                        principal,
+                        targetDest,
+                        new ByteArrayInputStream(staged.content()),
+                        staged.contentLength(),
+                        mime,
+                        null
+                );
+                deleteStagedTemp(source);
+                invalidateFolderCache(targetDest);
+                if (fileMatch.isPresent()) {
+                    applyConventionToFile(principal, targetDest, fileMatch.get(), creatingNew);
+                    registerAlias(destination, targetDest);
+                } else if (creatingNew) {
+                    applyInheritedMetadata(principal, targetDest, false, Map.of());
+                }
+                LOG.infof("Safe-Save committed: '%s' -> '%s' (%d bytes, %s — ECM VersionSeries preserved)",
+                        source.value(), targetDest.value(), staged.contentLength(),
+                        creatingNew ? "created new document" : "checked in new version");
+                return;
+            }
+        }
+
         DavPath effectiveSource = resolveEffectivePath(source, true).orElse(source);
         if (!isPathVisible(principal, effectiveSource)) {
             throw DavException.notFound("Source not found: " + source);
@@ -622,6 +809,13 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             DavPath path,
             List<DavPropertyUpdate> updates
     ) {
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path) && findStagedTemp(path).isPresent()) {
+            Map<DavPropertyName, Integer> ok = new LinkedHashMap<>();
+            for (DavPropertyUpdate u : updates) {
+                ok.put(u.name(), 200);
+            }
+            return ok;
+        }
         if (isVirtualInfoFile(path)) {
             // If Windows Explorer cached a virtual _INFO_ file inside a ghost '@...' folder and tries
             // to clear its READONLY Win32 attribute during DELETE, succeed as a no-op so cleanup works.
@@ -1127,5 +1321,45 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             }
         }
         return false;
+    }
+
+    private Optional<StagedTempFile> findStagedTemp(DavPath path) {
+        if (path == null) {
+            return Optional.empty();
+        }
+        if (tempStagingStore != null) {
+            return tempStagingStore.findStagedTempFile(path);
+        }
+        StagedTempFile entry = fallbackTempStaging.get(path.value());
+        if (entry == null || entry.isExpired(Instant.now())) {
+            fallbackTempStaging.remove(path.value());
+            return Optional.empty();
+        }
+        return Optional.of(entry);
+    }
+
+    private void saveStagedTemp(StagedTempFile file) {
+        if (file == null) {
+            return;
+        }
+        if (tempStagingStore != null) {
+            tempStagingStore.saveStagedTempFile(file);
+            return;
+        }
+        if (fallbackTempStaging.size() > 256) {
+            Instant now = Instant.now();
+            fallbackTempStaging.entrySet().removeIf(e -> e.getValue().isExpired(now));
+        }
+        fallbackTempStaging.put(file.path(), file);
+    }
+
+    private boolean deleteStagedTemp(DavPath path) {
+        if (path == null) {
+            return false;
+        }
+        if (tempStagingStore != null) {
+            return tempStagingStore.deleteStagedTempFile(path);
+        }
+        return fallbackTempStaging.remove(path.value()) != null;
     }
 }

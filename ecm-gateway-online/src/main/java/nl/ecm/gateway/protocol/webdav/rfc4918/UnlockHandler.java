@@ -5,6 +5,7 @@ import java.util.Optional;
 import io.vertx.core.http.HttpMethod;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavNode;
@@ -47,17 +48,19 @@ public class UnlockHandler implements WebDavMethodHandler {
         VersioningPolicy policy = ctx.repository().versioningPolicy();
         boolean promoteMajor = ctx.config().versioning().checkinAsMajorVersion();
 
-        if (policy == VersioningPolicy.LOCK_BASED) {
-            Optional<DavNode> node = ctx.repository().find(ctx.principal(), ctx.path());
-            if (node.isPresent() && node.get() instanceof DavDocument doc && doc.checkedOut()) {
-                if (unlocked.get().modified()) {
-                    ctx.versionRepository().ifPresent(vr -> vr.checkin(ctx.principal(), ctx.path(), promoteMajor));
-                } else {
-                    ctx.versionRepository().ifPresent(vr -> vr.uncheckout(ctx.principal(), ctx.path()));
+        if (!OfficeTempFileClassifier.isOfficeTempOrLockFile(ctx.path())) {
+            if (policy == VersioningPolicy.LOCK_BASED) {
+                Optional<DavNode> node = ctx.repository().find(ctx.principal(), ctx.path());
+                if (node.isPresent() && node.get() instanceof DavDocument doc && doc.checkedOut()) {
+                    if (unlocked.get().modified()) {
+                        ctx.versionRepository().ifPresent(vr -> vr.checkin(ctx.principal(), ctx.path(), promoteMajor));
+                    } else {
+                        ctx.versionRepository().ifPresent(vr -> vr.uncheckout(ctx.principal(), ctx.path()));
+                    }
                 }
+            } else if (policy == VersioningPolicy.MINOR_ON_PUT && unlocked.get().modified() && promoteMajor) {
+                ctx.versionRepository().ifPresent(vr -> vr.promoteVersion(ctx.principal(), ctx.path()));
             }
-        } else if (policy == VersioningPolicy.MINOR_ON_PUT && unlocked.get().modified() && promoteMajor) {
-            ctx.versionRepository().ifPresent(vr -> vr.promoteVersion(ctx.principal(), ctx.path()));
         }
 
         ctx.sendStatus(204);

@@ -8,6 +8,7 @@ import java.util.regex.Pattern;
 import io.vertx.core.http.HttpMethod;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.VersioningPolicy;
 import nl.ecm.gateway.core.port.DavLock;
@@ -91,9 +92,9 @@ public class PutHandler implements WebDavMethodHandler {
         }
 
         DavDocument saved = outcome.document();
-        if (effectiveLength == 0 && outcome.created()) {
-            // Skip redundant OpenSearch indexing for Windows MiniRedir's 0-byte placeholder PUT;
-            // the actual content PUT immediately following will index the document cleanly once.
+        if ((effectiveLength == 0 && outcome.created())
+                || OfficeTempFileClassifier.isOfficeTempOrLockFile(ctx.path())) {
+            // Skip redundant OpenSearch indexing for 0-byte placeholders and staged Office temp/lock files
             ctx.routingContext().put(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
         }
 

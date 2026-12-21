@@ -154,6 +154,22 @@ public class PostgresDataSourceProvider {
                     "CREATE INDEX IF NOT EXISTS idx_ecm_acl_audit_created ON ecm_acl_audit_log (created_at DESC)",
                     "CREATE INDEX IF NOT EXISTS idx_ecm_acl_audit_path ON ecm_acl_audit_log (node_path)",
                     "CREATE INDEX IF NOT EXISTS idx_ecm_acl_audit_actor ON ecm_acl_audit_log (actor)"
+            )),
+            new Migration(7, "Multi-pod shared ephemeral staging for Office lock and Safe-Save temp files", List.of(
+                    """
+                    CREATE TABLE IF NOT EXISTS ecm_temp_staging (
+                        node_path VARCHAR(1024) PRIMARY KEY,
+                        owner_user VARCHAR(256) NOT NULL,
+                        content_type VARCHAR(256) NOT NULL,
+                        content_bytes BYTEA NOT NULL,
+                        backup_of_path VARCHAR(1024),
+                        etag VARCHAR(128) NOT NULL,
+                        created_at TIMESTAMP NOT NULL,
+                        updated_at TIMESTAMP NOT NULL,
+                        expires_at TIMESTAMP NOT NULL
+                    )
+                    """,
+                    "CREATE INDEX IF NOT EXISTS idx_ecm_temp_staging_expires ON ecm_temp_staging (expires_at)"
             ))
     );
 

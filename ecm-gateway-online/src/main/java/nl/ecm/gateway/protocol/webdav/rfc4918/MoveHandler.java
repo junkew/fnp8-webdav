@@ -5,6 +5,7 @@ import java.util.Set;
 import io.vertx.core.http.HttpMethod;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.port.LockManager;
 import nl.ecm.gateway.protocol.webdav.DavContext;
@@ -43,7 +44,12 @@ public class MoveHandler implements WebDavMethodHandler {
         boolean existed = ctx.repository().find(ctx.principal(), dest).isPresent();
         ctx.repository().move(ctx.principal(), ctx.path(), dest, overwrite);
         tokens.forEach(t -> lockManager.unlock(ctx.path(), t));
-        ctx.routingContext().put(WebDavRouterRegistrar.CTX_DESTINATION_PATH, dest);
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(dest)) {
+            // Virtual Safe-Save backup MOVE (e.g. doc.docx -> 6764208E.tmp): keep OpenSearch entry intact
+            ctx.routingContext().put(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
+        } else {
+            ctx.routingContext().put(WebDavRouterRegistrar.CTX_DESTINATION_PATH, dest);
+        }
         ctx.sendStatus(existed ? 204 : 201);
     }
 }

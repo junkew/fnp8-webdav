@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
@@ -434,6 +435,93 @@ public class FileSystemAppStateStore implements AppStateStore {
             }
         }
         return list;
+    }
+
+    @Override
+    public void saveStagedTempFile(StagedTempFile file) {
+        if (file == null) {
+            return;
+        }
+        lock.writeLock().lock();
+        try {
+            Path dir = rootDir().resolve("temp-staging");
+            Files.createDirectories(dir);
+            String key = hashKey(file.path());
+            Path metaFile = dir.resolve(key + ".json");
+            Path dataFile = dir.resolve(key + ".bin");
+            Files.write(dataFile, file.content());
+            JsonObject meta = new JsonObject()
+                    .put("path", file.path())
+                    .put("ownerUser", file.ownerUser())
+                    .put("contentType", file.contentType())
+                    .put("backupOfPath", file.backupOfPath())
+                    .put("etag", file.etag())
+                    .put("createdAt", file.createdAt().toString())
+                    .put("updatedAt", file.updatedAt().toString())
+                    .put("expiresAt", file.expiresAt().toString());
+            writeAtomic(metaFile, meta.encode());
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed writing staged temp file " + file.path(), e);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public Optional<StagedTempFile> findStagedTempFile(DavPath path) {
+        if (path == null) {
+            return Optional.empty();
+        }
+        lock.readLock().lock();
+        try {
+            Path dir = rootDir().resolve("temp-staging");
+            String key = hashKey(path.value());
+            Path metaFile = dir.resolve(key + ".json");
+            Path dataFile = dir.resolve(key + ".bin");
+            if (!Files.isRegularFile(metaFile)) {
+                return Optional.empty();
+            }
+            JsonObject meta = new JsonObject(Files.readString(metaFile, StandardCharsets.UTF_8));
+            Instant expiresAt = Instant.parse(meta.getString("expiresAt"));
+            if (expiresAt.isBefore(Instant.now())) {
+                return Optional.empty();
+            }
+            byte[] bytes = Files.isRegularFile(dataFile) ? Files.readAllBytes(dataFile) : new byte[0];
+            return Optional.of(new StagedTempFile(
+                    meta.getString("path", path.value()),
+                    meta.getString("ownerUser", ""),
+                    meta.getString("contentType", "application/octet-stream"),
+                    bytes,
+                    meta.getString("backupOfPath"),
+                    meta.getString("etag", ""),
+                    Instant.parse(meta.getString("createdAt")),
+                    Instant.parse(meta.getString("updatedAt")),
+                    expiresAt
+            ));
+        } catch (Exception e) {
+            return Optional.empty();
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public boolean deleteStagedTempFile(DavPath path) {
+        if (path == null) {
+            return false;
+        }
+        lock.writeLock().lock();
+        try {
+            Path dir = rootDir().resolve("temp-staging");
+            String key = hashKey(path.value());
+            boolean deletedMeta = Files.deleteIfExists(dir.resolve(key + ".json"));
+            boolean deletedData = Files.deleteIfExists(dir.resolve(key + ".bin"));
+            return deletedMeta || deletedData;
+        } catch (IOException e) {
+            return false;
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 
     private Map<String, DepartmentScope> readScopesInternal() {

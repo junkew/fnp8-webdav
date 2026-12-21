@@ -22,6 +22,7 @@ import nl.ecm.gateway.core.port.NodeVisibilityPolicy;
 import nl.ecm.gateway.core.port.NodeWritePolicy;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
+import nl.ecm.gateway.core.state.StagedTempFile;
 import org.jboss.logging.Logger;
 
 /**
@@ -72,6 +73,7 @@ public class RepositoryRegistry {
     private final List<MetadataEnricher> metadataEnrichers = new ArrayList<>();
     private final Map<String, DocumentMetadataValidator> validatorsByBackend = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, FilteringDavRepository.CachedFolder> sharedFolderCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, StagedTempFile> sharedMemoryTempStaging = new ConcurrentHashMap<>();
 
     @PostConstruct
     void init() {
@@ -117,6 +119,10 @@ public class RepositoryRegistry {
                 && !"filesystem".equalsIgnoreCase(raw.backendName()))
                 ? stateStoreRegistry.active()
                 : null;
+        AppStateStore tempStagingStore = (stateStoreRegistry != null
+                && !"memory".equalsIgnoreCase(raw.backendName()))
+                ? stateStoreRegistry.active()
+                : null;
         ConcurrentHashMap<String, FilteringDavRepository.CachedFolder> folderCache =
                 !"memory".equalsIgnoreCase(raw.backendName()) ? sharedFolderCache : null;
         return new FilteringDavRepository(
@@ -127,7 +133,9 @@ public class RepositoryRegistry {
                 metadataEnrichers,
                 aliasCache,
                 overlayStore,
-                folderCache
+                tempStagingStore,
+                folderCache,
+                sharedMemoryTempStaging
         );
     }
 

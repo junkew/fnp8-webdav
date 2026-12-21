@@ -11,6 +11,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
@@ -196,17 +197,24 @@ public class WebDavRouterRegistrar {
                     } else if ("MOVE".equals(m)) {
                         DavPath dest = ctx.get(CTX_DESTINATION_PATH);
                         if (dest != null) {
-                            openSearchIndexer.moveNodeAsync(principal, path, dest);
-                        } else {
+                            if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
+                                // Safe-Save commit (temp -> real doc): index the updated real document cleanly
+                                openSearchIndexer.indexNodeAsync(principal, dest);
+                            } else {
+                                openSearchIndexer.moveNodeAsync(principal, path, dest);
+                            }
+                        } else if (!OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
                             openSearchIndexer.deleteNodeAsync(path);
                         }
                     } else if ("COPY".equals(m)) {
                         DavPath dest = ctx.get(CTX_DESTINATION_PATH);
-                        if (dest != null) {
+                        if (dest != null && !OfficeTempFileClassifier.isOfficeTempOrLockFile(dest)) {
                             openSearchIndexer.indexTreeAsync(principal, dest);
                         }
                     } else if ("PUT".equals(m) || "MKCOL".equals(m) || "PROPPATCH".equals(m)) {
-                        openSearchIndexer.indexNodeAsync(principal, path);
+                        if (!OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
+                            openSearchIndexer.indexNodeAsync(principal, path);
+                        }
                     }
                 }
             } catch (DavException e) {

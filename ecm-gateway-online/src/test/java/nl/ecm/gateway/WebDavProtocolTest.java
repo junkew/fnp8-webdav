@@ -337,6 +337,66 @@ class WebDavProtocolTest {
         assertEquals(pureFileContent, send("GET", "/dragged.pdf", null).body());
     }
 
+    @Test
+    void msOfficeSafeSavePreservesDocumentVersionSeriesAndBlocksLockFilePollution() throws Exception {
+        // 1. Existing real document in ECM (version 1.0, original ECM ID)
+        assertEquals(201, send("PUT", "/contract.docx", "ORIGINAL-V1-CONTENT").statusCode());
+        String originalId = repository.find(null, nl.ecm.gateway.core.domain.DavPath.of("/contract.docx"))
+                .orElseThrow().id();
+
+        // 2. MS Word opens document -> creates ~$contract.docx lock file (must NEVER touch ECM backend!)
+        assertEquals(201, send("PUT", "/~$contract.docx", "jdoe-lock-owner").statusCode());
+        assertEquals(200, send("HEAD", "/~$contract.docx", null).statusCode());
+        assertEquals("jdoe-lock-owner", send("GET", "/~$contract.docx", null).body());
+        assertTrue(repository.find(null, nl.ecm.gateway.core.domain.DavPath.of("/~$contract.docx")).isEmpty());
+
+        // 3. MS Word Ctrl+S Safe-Save atomic replace sequence (exact Windows MiniRedir trace):
+        //    a) PUT /5C9D8481.tmp (0-byte + actual updated bytes) -> staged, never in ECM
+        assertEquals(201, send("PUT", "/5C9D8481.tmp", "").statusCode());
+        assertEquals(204, send("PUT", "/5C9D8481.tmp", "UPDATED-V2-WORD-CONTENT").statusCode());
+        assertTrue(repository.find(null, nl.ecm.gateway.core.domain.DavPath.of("/5C9D8481.tmp")).isEmpty());
+
+        //    b) MOVE /contract.docx -> /6764208E.tmp (virtual backup -> original untouched in ECM!)
+        assertEquals(201, send("MOVE", "/contract.docx", null,
+                "Destination", baseUri.resolve("/6764208E.tmp").toString()).statusCode());
+        assertTrue(repository.find(null, nl.ecm.gateway.core.domain.DavPath.of("/contract.docx")).isPresent());
+        assertTrue(repository.find(null, nl.ecm.gateway.core.domain.DavPath.of("/6764208E.tmp")).isEmpty());
+
+        //    c) MOVE /5C9D8481.tmp -> /contract.docx (commits as true new ECM version, preserving original ID!)
+        int commitStatus = send("MOVE", "/5C9D8481.tmp", null,
+                "Destination", baseUri.resolve("/contract.docx").toString(),
+                "Overwrite", "F").statusCode();
+        assertTrue(commitStatus == 201 || commitStatus == 204);
+
+        //    d) PROPFIND + DELETE /6764208E.tmp (backup cleanup -> original /contract.docx stays intact!)
+        assertEquals(207, send("PROPFIND", "/6764208E.tmp", null, "Depth", "0").statusCode());
+        assertEquals(204, send("DELETE", "/6764208E.tmp", null).statusCode());
+
+        //    e) Close Word -> DELETE /~$contract.docx
+        assertEquals(204, send("DELETE", "/~$contract.docx", null).statusCode());
+
+        // 4. Verify ECM truth: SAME original document ID, UPDATED content, VersionSeries 1.0 -> 2.0, zero temp junk!
+        var updatedNode = repository.find(null, nl.ecm.gateway.core.domain.DavPath.of("/contract.docx")).orElseThrow();
+        assertEquals(originalId, updatedNode.id());
+        assertEquals("UPDATED-V2-WORD-CONTENT", send("GET", "/contract.docx", null).body());
+
+        HttpResponse<String> versions = send("REPORT", "/contract.docx", "<D:version-tree xmlns:D=\"DAV:\"/>");
+        assertEquals(207, versions.statusCode());
+        assertTrue(versions.body().contains("<D:version-name>1.0</D:version-name>"));
+        assertTrue(versions.body().contains("<D:version-name>2.0</D:version-name>"));
+
+        // 5. Excel 8-hex temp file (7B4E2100) + LibreOffice lock file (.~lock.budget.xlsx#) also intercepted cleanly
+        assertEquals(201, send("PUT", "/budget.xlsx", "EXCEL-V1").statusCode());
+        assertEquals(201, send("PUT", "/.~lock.budget.xlsx%23", "lo-lock").statusCode());
+        assertEquals(201, send("PUT", "/7B4E2100", "EXCEL-V2").statusCode());
+        assertTrue(repository.find(null, nl.ecm.gateway.core.domain.DavPath.of("/7B4E2100")).isEmpty());
+        int excelCommit = send("MOVE", "/7B4E2100", null,
+                "Destination", baseUri.resolve("/budget.xlsx").toString()).statusCode();
+        assertTrue(excelCommit == 201 || excelCommit == 204);
+        assertEquals("EXCEL-V2", send("GET", "/budget.xlsx", null).body());
+        assertEquals(204, send("DELETE", "/.~lock.budget.xlsx%23", null).statusCode());
+    }
+
     private HttpResponse<String> send(String method, String path, String body, String... headers) throws Exception {
         HttpRequest.BodyPublisher pub = body == null
                 ? HttpRequest.BodyPublishers.noBody()
