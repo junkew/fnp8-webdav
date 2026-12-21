@@ -4,6 +4,7 @@ import type { DepartmentScope } from '../types';
 interface Props {
   scopes: DepartmentScope[];
   selectedPath: string;
+  canManageScopes?: boolean;
   onSave: (scope: DepartmentScope) => Promise<void>;
   onDelete: (scopeId: string) => Promise<void>;
   onActivate: (scopeId: string) => void;
@@ -13,6 +14,7 @@ interface Props {
 export function ScopesModal({
   scopes,
   selectedPath,
+  canManageScopes = true,
   onSave,
   onDelete,
   onActivate,
@@ -24,6 +26,7 @@ export function ScopesModal({
   const [prefixesText, setPrefixesText] = useState('FN_, ECM_');
   const [adminsText, setAdminsText] = useState('p8admins');
   const [description, setDescription] = useState('');
+  const [groupsOnly, setGroupsOnly] = useState(false);
   const [busy, setBusy] = useState(false);
 
   function loadForEdit(s: DepartmentScope) {
@@ -33,6 +36,7 @@ export function ScopesModal({
     setPrefixesText(s.groupPrefixes.join(', '));
     setAdminsText(s.delegatedAdminGroups.join(', '));
     setDescription(s.description);
+    setGroupsOnly(Boolean(s.groupsOnly));
   }
 
   function resetForm() {
@@ -42,6 +46,7 @@ export function ScopesModal({
     setPrefixesText('');
     setAdminsText('');
     setDescription('');
+    setGroupsOnly(false);
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -67,7 +72,8 @@ export function ScopesModal({
           .split(',')
           .map((x) => x.trim())
           .filter(Boolean),
-        description: description.trim()
+        description: description.trim(),
+        groupsOnly
       });
       resetForm();
     } finally {
@@ -105,7 +111,12 @@ export function ScopesModal({
             {scopes.map((s) => (
               <tr key={s.scopeId}>
                 <td>
-                  <strong>{s.label}</strong>
+                  <strong>{s.label}</strong>{' '}
+                  {s.groupsOnly && (
+                    <span className="source-chip" title="Alleen AD-groepen toegestaan voor afdelingsbeheerders">
+                      👥 Alleen groepen
+                    </span>
+                  )}
                   <div className="muted">
                     <code>{s.scopeId}</code>
                     {s.description ? ` · ${s.description}` : ''}
@@ -137,12 +148,16 @@ export function ScopesModal({
                     >
                       Activeren
                     </button>
-                    <button className="btn sm" onClick={() => loadForEdit(s)}>
-                      ✏️
-                    </button>
-                    <button className="btn danger sm" onClick={() => onDelete(s.scopeId)}>
-                      ✕
-                    </button>
+                    {canManageScopes && (
+                      <>
+                        <button className="btn sm" onClick={() => loadForEdit(s)}>
+                          ✏️
+                        </button>
+                        <button className="btn danger sm" onClick={() => onDelete(s.scopeId)}>
+                          ✕
+                        </button>
+                      </>
+                    )}
                   </div>
                 </td>
               </tr>
@@ -158,6 +173,7 @@ export function ScopesModal({
           </tbody>
         </table>
 
+        {canManageScopes && (
         <form onSubmit={handleSubmit} className="group-card">
           <div className="card-header" style={{ marginBottom: 8 }}>
             <strong>{scopeId ? `Scope bewerken: ${scopeId}` : '+ Nieuwe afdelings-scope'}</strong>
@@ -239,10 +255,22 @@ export function ScopesModal({
               />
             </label>
           </div>
+          <label className="inline-form" style={{ marginBottom: 10, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={groupsOnly}
+              onChange={(e) => setGroupsOnly(e.target.checked)}
+            />
+            <span>
+              👥 <strong>Alleen AD/ISVD-groepen toestaan</strong> voor afdelingsbeheerders binnen
+              deze scope (blokkeer losse gebruikers)
+            </span>
+          </label>
           <button type="submit" className="btn primary" disabled={busy}>
             {busy ? 'Opslaan...' : '💾 Afdelings-scope opslaan'}
           </button>
         </form>
+        )}
       </div>
     </div>
   );

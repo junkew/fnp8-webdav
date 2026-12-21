@@ -1,7 +1,10 @@
 package nl.ecm.gateway.core.rbac;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 import com.filenet.api.constants.AccessRight;
 import io.vertx.core.json.JsonArray;
@@ -266,5 +269,192 @@ public final class FileNetAccessMaskDecoder {
 
     private static boolean hasAny(int mask, int bits) {
         return (mask & bits) != 0;
+    }
+
+    /**
+     * Returns all known FileNet P8 {@link AccessRight} bit definitions for interactive bitmask
+     * editors in the Admin Portal.
+     */
+    public static JsonArray allBitsJson() {
+        JsonArray arr = new JsonArray();
+        for (BitDef def : ALL_BITS) {
+            arr.add(def.toJson()
+                    .put("appliesToFolder", def.appliesToFolder())
+                    .put("appliesToDocument", def.appliesToDocument())
+                    .put("keyRight", def.keyRight()));
+        }
+        return arr;
+    }
+
+    /**
+     * Identifies FileNet built-in / central system principals (e.g. {@code #CREATOR-OWNER},
+     * {@code #AUTHENTICATED-USERS}, {@code #REALM-USERS}, {@code p8admins}) that delegated
+     * department administrators must not mutate.
+     */
+    public static boolean isSystemPrincipal(String granteeName) {
+        if (granteeName == null || granteeName.isBlank()) {
+            return false;
+        }
+        String norm = granteeName.trim().toLowerCase(Locale.ROOT);
+        if (norm.startsWith("#")) {
+            return true;
+        }
+        return norm.equals("p8admins") || norm.equals("p8admin") || norm.equals("ecm-admins")
+                || norm.startsWith("p8admins@") || norm.startsWith("p8admin@")
+                || norm.startsWith("cn=p8admins,") || norm.startsWith("cn=p8admin,");
+    }
+
+    /**
+     * Matches a live FileNet CPE {@code AccessMask} against configured role presets (bitmask
+     * templates). Checks combined folder+document mask (when {@code depth != 0}), folder-only mask,
+     * and document-only mask.
+     */
+    public static JsonObject matchRolePreset(int rawMask, boolean forFolder, int depth, List<RoleDefinition> roleCatalog) {
+        if (rawMask == 0 || roleCatalog == null || roleCatalog.isEmpty()) {
+            return null;
+        }
+        for (RoleDefinition role : roleCatalog) {
+            int folderMask = role.toFileNetAccessMask(true);
+            int docMask = role.toFileNetAccessMask(false);
+            int combinedMask = folderMask | docMask;
+            if ((forFolder && depth != 0 && rawMask == combinedMask && combinedMask != 0)
+                    || (forFolder && rawMask == folderMask && folderMask != 0)
+                    || (!forFolder && rawMask == docMask && docMask != 0)
+                    || (rawMask == combinedMask && combinedMask != 0)) {
+                return new JsonObject()
+                        .put("roleId", role.roleId())
+                        .put("label", role.label())
+                        .put("color", role.color())
+                        .put("symbol", role.symbol());
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Evaluates a user's real effective FileNet P8 bitmask against a live {@code AccessPermission}
+     * array following exact CPE precedence rules: union of matching {@code ALLOW} masks minus union
+     * of matching {@code DENY} masks ({@code DENY} always wins).
+     */
+    public static JsonObject evaluateEffectiveMask(
+            JsonArray permissions,
+            boolean forFolder,
+            String userId,
+            Set<String> userGroups,
+            String owner,
+            String creator
+    ) {
+        String normUser = normalizePrincipal(userId);
+        Set<String> normGroups = new LinkedHashSet<>();
+        if (userGroups != null) {
+            for (String g : userGroups) {
+                String ng = normalizePrincipal(g);
+                if (!ng.isEmpty()) {
+                    normGroups.add(ng);
+                }
+            }
+        }
+        boolean isOwnerOrCreator = !normUser.isEmpty()
+                && (matchesPrincipal(normUser, owner) || matchesPrincipal(normUser, creator));
+
+        int allowMask = 0;
+        int denyMask = 0;
+        JsonArray contributions = new JsonArray();
+
+        if (permissions != null) {
+            for (int i = 0; i < permissions.size(); i++) {
+                JsonObject perm = permissions.getJsonObject(i);
+                if (perm == null) {
+                    continue;
+                }
+                String grantee = perm.getString("granteeName", "");
+                String matchedReason = matchGranteeReason(grantee, normUser, normGroups, isOwnerOrCreator);
+                if (matchedReason == null) {
+                    continue;
+                }
+                int mask = perm.getInteger("accessMask", 0);
+                String accessType = perm.getString("accessType", "ALLOW");
+                boolean isDeny = accessType.toUpperCase(Locale.ROOT).contains("DENY");
+                if (isDeny) {
+                    denyMask |= mask;
+                } else {
+                    allowMask |= mask;
+                }
+                contributions.add(new JsonObject()
+                        .put("granteeName", grantee)
+                        .put("accessType", isDeny ? "DENY" : "ALLOW")
+                        .put("accessMask", mask)
+                        .put("decodedMask", decode(mask, forFolder))
+                        .put("sourceCategory", perm.getString("sourceCategory", "DIRECT"))
+                        .put("sourceLabel", perm.getString("sourceLabel", ""))
+                        .put("inheritableDepth", perm.getInteger("inheritableDepth", 0))
+                        .put("depthLabel", perm.getString("depthLabel", ""))
+                        .put("matchedBecause", matchedReason));
+            }
+        }
+
+        int effectiveMask = allowMask & ~denyMask;
+        return new JsonObject()
+                .put("allowMask", allowMask)
+                .put("denyMask", denyMask)
+                .put("effectiveMask", effectiveMask)
+                .put("decodedEffectiveMask", decode(effectiveMask, forFolder))
+                .put("decodedDenyMask", denyMask != 0 ? decode(denyMask, forFolder) : null)
+                .put("hasWriteAcl", (effectiveMask & AccessRight.WRITE_ACL_AS_INT) == AccessRight.WRITE_ACL_AS_INT)
+                .put("contributions", contributions);
+    }
+
+    private static String matchGranteeReason(
+            String grantee,
+            String normUser,
+            Set<String> normGroups,
+            boolean isOwnerOrCreator
+    ) {
+        if (grantee == null || grantee.isBlank()) {
+            return null;
+        }
+        String raw = grantee.trim();
+        String upper = raw.toUpperCase(Locale.ROOT);
+        if (upper.equals("#AUTHENTICATED-USERS")) {
+            return "Speciale FileNet-groep (#AUTHENTICATED-USERS)";
+        }
+        if (upper.startsWith("#REALM-USERS")) {
+            return "Speciale FileNet-groep (" + raw + ")";
+        }
+        if (upper.equals("#CREATOR-OWNER")) {
+            return isOwnerOrCreator ? "Eigenaar / Maker (#CREATOR-OWNER)" : null;
+        }
+        String normGrantee = normalizePrincipal(raw);
+        if (!normUser.isEmpty() && normGrantee.equals(normUser)) {
+            return "Directe gebruiker (" + raw + ")";
+        }
+        if (normGroups.contains(normGrantee)) {
+            return "AD/ISVD-groepslidmaatschap (" + raw + ")";
+        }
+        return null;
+    }
+
+    private static boolean matchesPrincipal(String normUser, String principalValue) {
+        if (principalValue == null || principalValue.isBlank()) {
+            return false;
+        }
+        return normalizePrincipal(principalValue).equals(normUser);
+    }
+
+    public static String normalizePrincipal(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        String s = raw.trim();
+        // Extract CN=... if distinguished name is supplied
+        if (s.toLowerCase(Locale.ROOT).startsWith("cn=")) {
+            int comma = s.indexOf(',');
+            s = comma > 3 ? s.substring(3, comma) : s.substring(3);
+        }
+        int at = s.indexOf('@');
+        if (at > 0) {
+            s = s.substring(0, at);
+        }
+        return s.trim().toLowerCase(Locale.ROOT);
     }
 }

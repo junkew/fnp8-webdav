@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { AsyncDirectoryPicker } from './components/AsyncDirectoryPicker';
+import { AuditLogTab } from './components/AuditLogTab';
+import { FileNetMaskBadge } from './components/FileNetMaskBadge';
 import { FolderAclTab } from './components/FolderAclTab';
 import { GovernanceModal } from './components/GovernanceModal';
 import { GroupsOverviewTab } from './components/GroupsOverviewTab';
@@ -9,7 +11,9 @@ import { ScopesModal } from './components/ScopesModal';
 import { UserStateTab } from './components/UserStateTab';
 import type {
   AclAssignment,
+  AdminContext,
   CapabilityGroupDef,
+  DecodedFileNetBit,
   DepartmentScope,
   DirectoryGroup,
   DirectoryGroupsResponse,
@@ -18,19 +22,22 @@ import type {
   NodeAclResponse,
   RoleDefinition,
   SearchResult,
+  SubtreeScanResponse,
   TreeNode,
   UserFavorite,
   UserSubscription
 } from './types';
 
-type ActiveTab = 'groups' | 'acl' | 'roles' | 'userstate';
+type ActiveTab = 'groups' | 'acl' | 'roles' | 'audit' | 'userstate';
 
 export function App() {
-  const [tab, setTab] = useState<ActiveTab>('groups');
+  const [tab, setTab] = useState<ActiveTab>('acl');
 
   const [info, setInfo] = useState<GatewayInfo | null>(null);
+  const [adminContext, setAdminContext] = useState<AdminContext | null>(null);
   const [devUser, setDevUser] = useState('');
   const [capabilityGroups, setCapabilityGroups] = useState<CapabilityGroupDef[]>([]);
+  const [fileNetBits, setFileNetBits] = useState<DecodedFileNetBit[]>([]);
   const [roles, setRoles] = useState<RoleDefinition[]>([]);
   const [directoryGroupsRes, setDirectoryGroupsRes] = useState<DirectoryGroupsResponse | null>(null);
   const [scopes, setScopes] = useState<DepartmentScope[]>([]);
@@ -38,9 +45,11 @@ export function App() {
   const [scopesModalOpen, setScopesModalOpen] = useState(false);
   const [governanceModalOpen, setGovernanceModalOpen] = useState(false);
 
-  // Lazy-loading folder tree + subtree focus + ACL state
+  // Lazy-loading folder tree + subtree focus + on-demand FileNet subtree scan + ACL state
   const [subtreeRoot, setSubtreeRoot] = useState('/');
   const [tree, setTree] = useState<TreeNode | null>(null);
+  const [subtreeScan, setSubtreeScan] = useState<SubtreeScanResponse | null>(null);
+  const [scanningSubtree, setScanningSubtree] = useState(false);
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set(['/']));
   const [loadingTreePaths, setLoadingTreePaths] = useState<Set<string>>(() => new Set());
   const [selectedPath, setSelectedPath] = useState('/');
@@ -103,18 +112,22 @@ export function App() {
   async function refreshAll(pathToLoad = selectedPath, rootForTree = subtreeRoot) {
     try {
       setError(null);
-      const [infoRes, capRes, rolesRes, treeRes, favRes, subRes, grpRes, scopesRes] = await Promise.all([
-        api.getInfo(),
-        api.getCapabilities(),
-        api.getRoles(),
-        api.getTree(rootForTree || '/', 2),
-        api.getFavorites(),
-        api.getSubscriptions(),
-        api.getDirectoryGroups({ rootPath: rootForTree || '/', limit: 50 }),
-        api.getScopes()
-      ]);
+      const [infoRes, adminCtxRes, capRes, rolesRes, treeRes, favRes, subRes, grpRes, scopesRes] =
+        await Promise.all([
+          api.getInfo(),
+          api.getAdminContext(),
+          api.getCapabilities(),
+          api.getRoles(),
+          api.getTree(rootForTree || '/', 2),
+          api.getFavorites(),
+          api.getSubscriptions(),
+          api.getDirectoryGroups({ rootPath: rootForTree || '/', limit: 50 }),
+          api.getScopes()
+        ]);
       setInfo(infoRes);
+      setAdminContext(adminCtxRes);
       setCapabilityGroups(capRes.groups);
+      setFileNetBits(capRes.fileNetBits || []);
       setRoles(rolesRes.roles);
       setTree(treeRes);
       setFavorites(favRes.favorites);
@@ -127,6 +140,23 @@ export function App() {
       await loadAcl(pathToLoad);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleScanSubtree() {
+    try {
+      setScanningSubtree(true);
+      setError(null);
+      const targetRoot = activeScope?.rootPath || subtreeRoot || '/';
+      const res = await api.scanSubtreeNativeAcls(targetRoot, 500);
+      setSubtreeScan(res);
+      setNotice(
+        `FileNet subtree-scan voltooid op '${res.rootPath}': ${res.scannedFolderCount} mappen gescand (${res.customAclFolderCount} met eigen rechten, ${res.brokenInheritanceCount} doorbroken overerving).`
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setScanningSubtree(false);
     }
   }
 
@@ -355,9 +385,18 @@ export function App() {
             <>
               <span className="badge-chip ok">ECM: {info.ecmBackend}</span>
               <span className="badge-chip">State: {info.stateBackend}</span>
-              <span className="badge-chip">
-                RBAC: {info.rbacEnforced ? 'Actief' : 'Advies/POC'}
-              </span>
+              {adminContext?.nativeSourceOfTruth && (
+                <span className="badge-chip ok">🏛️ CPE Source of Truth</span>
+              )}
+              {adminContext && (
+                <span className="badge-chip">
+                  {adminContext.isCentralAdmin
+                    ? '👑 Centraal beheerder'
+                    : adminContext.isDelegatedAdmin
+                    ? `🏢 Afdelingsbeheerder (${adminContext.allowedScopes.length})`
+                    : '👁️ Alleen-lezen'}
+                </span>
+              )}
             </>
           )}
         </div>
@@ -473,7 +512,13 @@ export function App() {
             className={`tab-btn ${tab === 'roles' ? 'active' : ''}`}
             onClick={() => setTab('roles')}
           >
-            🎭 Rollen-catalogus ({roles.length})
+            🎭 Rol-sjablonen ({roles.length})
+          </button>
+          <button
+            className={`tab-btn ${tab === 'audit' ? 'active' : ''}`}
+            onClick={() => setTab('audit')}
+          >
+            📜 Audit Log
           </button>
           <button
             className={`tab-btn ${tab === 'userstate' ? 'active' : ''}`}
@@ -592,6 +637,10 @@ export function App() {
           activeScope={activeScope}
           subtreeRoot={subtreeRoot}
           initialData={directoryGroupsRes}
+          nativeSourceOfTruth={Boolean(adminContext?.nativeSourceOfTruth)}
+          subtreeScan={subtreeScan}
+          scanningSubtree={scanningSubtree}
+          onScanSubtree={handleScanSubtree}
           onOpenRole={(roleId) => {
             const found = rolesById[roleId];
             if (found) setEditingRole(found);
@@ -623,9 +672,13 @@ export function App() {
       {tab === 'acl' && (
         <FolderAclTab
           info={info}
+          adminContext={adminContext}
+          fileNetBits={fileNetBits}
           tree={tree}
           subtreeRoot={subtreeRoot}
           activeScope={activeScope}
+          subtreeScan={subtreeScan}
+          scanningSubtree={scanningSubtree}
           expandedPaths={expandedPaths}
           loadingTreePaths={loadingTreePaths}
           selectedPath={selectedPath}
@@ -642,6 +695,7 @@ export function App() {
           onNewGranteeChange={setNewGrantee}
           onSelectFolder={selectFolder}
           onFocusSubtree={focusSubtree}
+          onScanSubtree={handleScanSubtree}
           onClearHighlight={() => setHighlightedGroup(null)}
           onToggleExpand={toggleExpandTree}
           onRefreshTree={() => refreshAll(selectedPath, subtreeRoot)}
@@ -655,6 +709,11 @@ export function App() {
             }
           }}
           onPersistAcl={persistAcl}
+          onNativeSaved={async (msg) => {
+            setNotice(msg);
+            await loadAcl(selectedPath);
+          }}
+          onError={setError}
           onPinFavorite={handlePinFavorite}
           onSubscribe={handleSubscribe}
           onOpenRoleEditor={(roleId) => {
@@ -679,6 +738,17 @@ export function App() {
           onSaveRole={handleSaveRole}
           onResetRoles={handleResetRoles}
           onCreateBlankRole={createBlankRole}
+        />
+      )}
+
+      {/* TAB 4: Compliance Before/After Audit Log */}
+      {tab === 'audit' && (
+        <AuditLogTab
+          defaultPathPrefix={activeScope?.rootPath || subtreeRoot}
+          onOpenFolder={(p) => {
+            setTab('acl');
+            selectFolder(p);
+          }}
         />
       )}
 
@@ -771,6 +841,7 @@ export function App() {
         <ScopesModal
           scopes={scopes}
           selectedPath={selectedPath}
+          canManageScopes={adminContext?.canManageScopes !== false}
           onSave={async (scope) => {
             await api.saveScope(scope);
             setNotice(`Afdelings-scope '${scope.label}' opgeslagen.`);
@@ -876,6 +947,92 @@ export function App() {
                         👥 {g}
                       </span>
                     ))}
+                  </div>
+                )}
+
+                {/* Live FileNet CPE Effective Bitmask Evaluation (Source of Truth) */}
+                {simResult.nativeEvaluation && (
+                  <div className="group-card" style={{ marginBottom: 10, background: '#f8fafc' }}>
+                    <div className="inline-form" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                      <div>
+                        <strong>🏛️ Live FileNet CPE Effectief Recht (Bron van waarheid)</strong>
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          Exacte FileNet-evaluatie: som van ALLOW-masks minus DENY-masks (incl. #AUTHENTICATED-USERS &amp; #CREATOR-OWNER).
+                        </div>
+                      </div>
+                      <FileNetMaskBadge mask={simResult.nativeEvaluation.decodedEffectiveMask} />
+                    </div>
+                    {simResult.nativeEvaluation.decodedDenyMask && (
+                      <div style={{ marginBottom: 8 }}>
+                        <strong style={{ color: '#b91c1c' }}>⛔ Actieve DENY-blokkade:</strong>{' '}
+                        <FileNetMaskBadge
+                          mask={simResult.nativeEvaluation.decodedDenyMask}
+                          accessType="DENY"
+                          compact
+                        />
+                      </div>
+                    )}
+                    {simResult.nativeEvaluation.contributions.length === 0 ? (
+                      <div className="muted">⛔ Geen enkele FileNet ACL-regel matcht deze gebruiker/groepen op deze map.</div>
+                    ) : (
+                      <table className="compact-table">
+                        <thead>
+                          <tr>
+                            <th>Bijdragende Principal</th>
+                            <th>Type</th>
+                            <th>Bitmask</th>
+                            <th>Waarom matcht dit?</th>
+                            <th>Herkomst</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {simResult.nativeEvaluation.contributions.map((c, idx) => (
+                            <tr key={idx}>
+                              <td>
+                                <strong>{c.granteeName}</strong>
+                              </td>
+                              <td>
+                                {c.accessType === 'DENY' ? (
+                                  <span className="deny-pill">⛔ DENY</span>
+                                ) : (
+                                  <span className="status-pill active">✅ ALLOW</span>
+                                )}
+                              </td>
+                              <td>
+                                <FileNetMaskBadge
+                                  mask={c.decodedMask}
+                                  accessType={c.accessType}
+                                  depthLabel={c.depthLabel}
+                                  sourceLabel={c.sourceLabel}
+                                  compact
+                                />
+                              </td>
+                              <td style={{ fontSize: 11 }}>{c.matchedBecause}</td>
+                              <td className="muted" style={{ fontSize: 11 }}>
+                                {c.sourceLabel}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                )}
+
+                {/* Layer-2 Gateway Policy overlay on this folder */}
+                {simResult.folderPolicy && simResult.folderPolicy.restricted && (
+                  <div className="banner warning" style={{ marginBottom: 10 }}>
+                    <span>
+                      🛡️ <strong>Actief Gateway-beleid (Laag 2) op {selectedPath}:</strong>{' '}
+                      {!simResult.folderPolicy.allowFiles && 'Geen uploads · '}
+                      {!simResult.folderPolicy.allowSubfolders && 'Geen submappen · '}
+                      {simResult.folderPolicy.blockDownload && '⛔ DLP Download geblokkeerd · '}
+                      {simResult.folderPolicy.maxFileSizeMb > 0 &&
+                        `Max ${simResult.folderPolicy.maxFileSizeMb} MB · `}
+                      {simResult.folderPolicy.allowedExtensions.length > 0 &&
+                        `Alleen ${simResult.folderPolicy.allowedExtensions.join(', ')} · `}
+                      {simResult.folderPolicy.reason}
+                    </span>
                   </div>
                 )}
                 <div style={{ marginBottom: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>

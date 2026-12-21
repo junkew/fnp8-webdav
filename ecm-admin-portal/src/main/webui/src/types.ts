@@ -9,6 +9,9 @@ export interface DecodedFileNetBit {
   label: string;
   description: string;
   category: string;
+  appliesToFolder?: boolean;
+  appliesToDocument?: boolean;
+  keyRight?: boolean;
 }
 
 export interface DecodedFileNetMask {
@@ -110,12 +113,22 @@ export interface AclAssignment {
   inheritableDepthLabel?: string;
 }
 
+export interface NativeMatchedRole {
+  roleId: string;
+  label: string;
+  color: string;
+  symbol: string;
+}
+
 export interface NativePermissionEntry {
   granteeName: string;
   granteeType: string;
   accessType: string;
   accessMask: number;
   decodedMask?: DecodedFileNetMask;
+  matchedRole?: NativeMatchedRole | null;
+  isSystemPrincipal?: boolean;
+  editableByCaller?: boolean;
   permissionSource: string;
   sourceCategory: 'DIRECT' | 'INHERITED' | 'DEFAULT' | 'TEMPLATE' | 'MARKING' | string;
   sourceLabel: string;
@@ -127,6 +140,10 @@ export interface NativeAclSnapshot {
   backend: string;
   path: string;
   objectType: string;
+  inheritParentPermissions?: boolean;
+  owner?: string;
+  creator?: string;
+  securityFolderPath?: string;
   permissions: NativePermissionEntry[];
 }
 
@@ -148,9 +165,48 @@ export interface NodeAclResponse {
   updatedAt: string;
   updatedBy: string;
   nativeSyncSupported: boolean;
+  nativeSourceOfTruth?: boolean;
+  isCentralAdmin?: boolean;
+  callerCanEdit?: boolean;
+  callerScopeId?: string;
+  callerScopeGroupsOnly?: boolean;
+  callerScopePrefixes?: string[];
   nativeAcl?: NativeAclSnapshot;
   nativeAclError?: string;
   drift?: NativeAclDrift;
+}
+
+export interface FolderPolicyResponse {
+  path: string;
+  allowFiles: boolean;
+  allowSubfolders: boolean;
+  allowedExtensions: string[];
+  blockDownload: boolean;
+  maxFileSizeMb: number;
+  reason: string;
+  restricted: boolean;
+}
+
+export interface NativeEffectiveContribution {
+  granteeName: string;
+  accessType: 'ALLOW' | 'DENY' | string;
+  accessMask: number;
+  decodedMask?: DecodedFileNetMask;
+  sourceCategory: string;
+  sourceLabel: string;
+  inheritableDepth: number;
+  depthLabel: string;
+  matchedBecause: string;
+}
+
+export interface NativeEffectiveEvaluation {
+  allowMask: number;
+  denyMask: number;
+  effectiveMask: number;
+  decodedEffectiveMask: DecodedFileNetMask;
+  decodedDenyMask?: DecodedFileNetMask | null;
+  hasWriteAcl: boolean;
+  contributions: NativeEffectiveContribution[];
 }
 
 export interface EffectivePermissions {
@@ -166,6 +222,84 @@ export interface EffectivePermissions {
   trace: string[];
   contentDownloadLimitPerMin?: number;
   contentDownloadProfile?: string;
+  nativeSourceOfTruth?: boolean;
+  nativeEvaluation?: NativeEffectiveEvaluation;
+  nativeEvaluationError?: string;
+  folderPolicy?: FolderPolicyResponse;
+}
+
+export interface AdminContext {
+  userId: string;
+  displayName: string;
+  authType: string;
+  backend: string;
+  stateBackend: string;
+  nativeSourceOfTruth: boolean;
+  isCentralAdmin: boolean;
+  isDelegatedAdmin: boolean;
+  canManageRoles: boolean;
+  canManageScopes: boolean;
+  effectiveGroups: string[];
+  allowedScopes: DepartmentScope[];
+}
+
+export interface AclAuditEntry {
+  auditId: string;
+  timestamp: string;
+  actor: string;
+  authMode: string;
+  action: string;
+  path: string;
+  scopeId: string;
+  reason: string;
+  summary: string;
+  beforeState: Record<string, unknown>;
+  afterState: Record<string, unknown>;
+}
+
+export interface LinkDocumentsResponse {
+  ok: boolean;
+  backend: string;
+  path: string;
+  recursive: boolean;
+  dryRun: boolean;
+  foldersScanned: number;
+  truncatedFolders: boolean;
+  totalDocuments: number;
+  alreadyLinked: number;
+  needsLinking: number;
+  linkedNow: number;
+  errorCount: number;
+  samples: Array<{
+    folderPath: string;
+    documentName: string;
+    previousSecurityFolder: string | null;
+  }>;
+  errors: string[];
+}
+
+export interface ScannedFolderAclSummary {
+  path: string;
+  inheritParentPermissions: boolean;
+  directCount: number;
+  inheritedCount: number;
+  hasCustomAcl: boolean;
+  directGrantees: string[];
+  owner: string;
+  creator: string;
+  permissions: NativePermissionEntry[];
+}
+
+export interface SubtreeScanResponse {
+  ok: boolean;
+  backend: string;
+  rootPath: string;
+  scannedFolderCount: number;
+  customAclFolderCount: number;
+  brokenInheritanceCount: number;
+  truncated: boolean;
+  folders: ScannedFolderAclSummary[];
+  groupUsage: Record<string, string[]>;
 }
 
 export interface DevPersona {
@@ -318,6 +452,7 @@ export interface DepartmentScope {
   groupPrefixes: string[];
   delegatedAdminGroups: string[];
   description: string;
+  groupsOnly?: boolean;
   updatedAt?: string;
 }
 
@@ -350,15 +485,22 @@ export interface ReplaceGroupResponse {
 
 export interface AclAuditResponse {
   rootPath: string;
+  nativeSourceOfTruth?: boolean;
   generatedAt: string;
+  scannedFolderCount?: number;
   totalNodesWithCustomAcl: number;
   brokenInheritanceCount: number;
-  totalLocalAssignments: number;
+  totalLocalAssignments?: number;
   nodes: Array<{
     path: string;
-    inheritFromParent: boolean;
-    localAssignments: AclAssignment[];
-    updatedAt: string;
-    updatedBy: string;
+    inheritFromParent?: boolean;
+    inheritParentPermissions?: boolean;
+    hasCustomAcl?: boolean;
+    directCount?: number;
+    directGrantees?: string[];
+    localAssignments?: AclAssignment[];
+    owner?: string;
+    updatedAt?: string;
+    updatedBy?: string;
   }>;
 }

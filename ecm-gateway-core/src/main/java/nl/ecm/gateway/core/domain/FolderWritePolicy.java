@@ -16,7 +16,9 @@ public record FolderWritePolicy(
         boolean allowFiles,
         boolean allowSubfolders,
         List<String> allowedExtensions,
-        String reason
+        String reason,
+        boolean blockDownload,
+        int maxFileSizeMb
 ) {
 
     public static final String POLICY_NAMESPACE = "urn:ecm:folder:policy";
@@ -25,15 +27,27 @@ public record FolderWritePolicy(
     public static final DavPropertyName PROP_ALLOW_SUBFOLDERS = new DavPropertyName(POLICY_NAMESPACE, "allowSubfolders");
     public static final DavPropertyName PROP_ALLOWED_EXTENSIONS = new DavPropertyName(POLICY_NAMESPACE, "allowedExtensions");
     public static final DavPropertyName PROP_REASON = new DavPropertyName(POLICY_NAMESPACE, "reason");
+    public static final DavPropertyName PROP_BLOCK_DOWNLOAD = new DavPropertyName(POLICY_NAMESPACE, "blockDownload");
+    public static final DavPropertyName PROP_MAX_FILE_SIZE_MB = new DavPropertyName(POLICY_NAMESPACE, "maxFileSizeMb");
     public static final DavPropertyName PROP_INTERNAL_READONLY = new DavPropertyName(INTERNAL_NAMESPACE, "readonly");
     public static final DavPropertyName PROP_INTERNAL_HIDDEN_SYSTEM = new DavPropertyName(INTERNAL_NAMESPACE, "hiddenSystem");
     public static final DavPropertyName PROP_INTERNAL_VIRTUAL_INFO = new DavPropertyName(INTERNAL_NAMESPACE, "virtualInfoFile");
 
-    public static final FolderWritePolicy UNRESTRICTED = new FolderWritePolicy(true, true, List.of(), "");
+    public static final FolderWritePolicy UNRESTRICTED = new FolderWritePolicy(true, true, List.of(), "", false, 0);
+
+    public FolderWritePolicy(
+            boolean allowFiles,
+            boolean allowSubfolders,
+            List<String> allowedExtensions,
+            String reason
+    ) {
+        this(allowFiles, allowSubfolders, allowedExtensions, reason, false, 0);
+    }
 
     public FolderWritePolicy {
         allowedExtensions = normalizeExtensions(allowedExtensions);
         reason = reason == null ? "" : reason.trim();
+        maxFileSizeMb = Math.max(0, maxFileSizeMb);
     }
 
     public static FolderWritePolicy fromNode(DavNode node) {
@@ -52,14 +66,17 @@ public record FolderWritePolicy(
         String extRaw = findProperty(props, "allowedExtensions");
         List<String> extensions = parseExtensions(extRaw);
         String reason = findProperty(props, "reason", "policyReason");
-        if (allowFiles && allowSubfolders && extensions.isEmpty() && (reason == null || reason.isBlank())) {
+        boolean blockDownload = parseBoolean(findProperty(props, "blockDownload"), false);
+        int maxFileSizeMb = parseInt(findProperty(props, "maxFileSizeMb"), 0);
+        if (allowFiles && allowSubfolders && extensions.isEmpty()
+                && (reason == null || reason.isBlank()) && !blockDownload && maxFileSizeMb <= 0) {
             return UNRESTRICTED;
         }
-        return new FolderWritePolicy(allowFiles, allowSubfolders, extensions, reason);
+        return new FolderWritePolicy(allowFiles, allowSubfolders, extensions, reason, blockDownload, maxFileSizeMb);
     }
 
     public boolean isRestricted() {
-        return !allowFiles || !allowSubfolders || !allowedExtensions.isEmpty();
+        return !allowFiles || !allowSubfolders || !allowedExtensions.isEmpty() || blockDownload || maxFileSizeMb > 0;
     }
 
     public boolean isExtensionAllowed(String fileName) {
@@ -171,6 +188,12 @@ public record FolderWritePolicy(
         updates.add(reason.isEmpty()
                 ? DavPropertyUpdate.remove(PROP_REASON)
                 : DavPropertyUpdate.set(PROP_REASON, reason));
+        updates.add(blockDownload
+                ? DavPropertyUpdate.set(PROP_BLOCK_DOWNLOAD, "true")
+                : DavPropertyUpdate.remove(PROP_BLOCK_DOWNLOAD));
+        updates.add(maxFileSizeMb > 0
+                ? DavPropertyUpdate.set(PROP_MAX_FILE_SIZE_MB, String.valueOf(maxFileSizeMb))
+                : DavPropertyUpdate.remove(PROP_MAX_FILE_SIZE_MB));
         return updates;
     }
 
@@ -247,5 +270,16 @@ public record FolderWritePolicy(
             return true;
         }
         return defaultValue;
+    }
+
+    private static int parseInt(String value, int defaultValue) {
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Math.max(0, Integer.parseInt(value.trim()));
+        } catch (NumberFormatException e) {
+            return defaultValue;
+        }
     }
 }

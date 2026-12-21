@@ -1,25 +1,33 @@
 import React, { useMemo, useState } from 'react';
 import type {
   AclAssignment,
+  AdminContext,
   CapabilityGroupDef,
   CapabilityScope,
+  DecodedFileNetBit,
   DepartmentScope,
   DirectoryGroup,
   GatewayInfo,
   NodeAclResponse,
   RoleDefinition,
+  SubtreeScanResponse,
   TargetFilter,
   TreeNode,
   ViewDensity
 } from '../types';
 import { AsyncDirectoryPicker, type PickerItem } from './AsyncDirectoryPicker';
 import { FileNetMaskBadge } from './FileNetMaskBadge';
+import { NativeFileNetAclPanel } from './NativeFileNetAclPanel';
 
 interface Props {
   info: GatewayInfo | null;
+  adminContext: AdminContext | null;
+  fileNetBits: DecodedFileNetBit[];
   tree: TreeNode | null;
   subtreeRoot: string;
   activeScope: DepartmentScope | null;
+  subtreeScan: SubtreeScanResponse | null;
+  scanningSubtree: boolean;
   expandedPaths: Set<string>;
   loadingTreePaths: Set<string>;
   selectedPath: string;
@@ -36,6 +44,7 @@ interface Props {
   onNewGranteeChange: (val: string) => void;
   onSelectFolder: (path: string) => void;
   onFocusSubtree: (path: string) => void;
+  onScanSubtree: () => Promise<void>;
   onClearHighlight: () => void;
   onToggleExpand: (path: string) => void;
   onRefreshTree: () => void;
@@ -44,6 +53,8 @@ interface Props {
   onLocalDraftChange: (next: AclAssignment[]) => void;
   onDiscardDraft: () => void;
   onPersistAcl: (syncNative: boolean) => Promise<void>;
+  onNativeSaved: (message: string) => Promise<void>;
+  onError: (message: string) => void;
   onPinFavorite: () => Promise<void>;
   onSubscribe: () => Promise<void>;
   onOpenRoleEditor: (roleId: string) => void;
@@ -52,9 +63,13 @@ interface Props {
 
 export function FolderAclTab({
   info,
+  adminContext,
+  fileNetBits,
   tree,
   subtreeRoot,
   activeScope,
+  subtreeScan,
+  scanningSubtree,
   expandedPaths,
   loadingTreePaths,
   selectedPath,
@@ -71,6 +86,7 @@ export function FolderAclTab({
   onNewGranteeChange,
   onSelectFolder,
   onFocusSubtree,
+  onScanSubtree,
   onClearHighlight,
   onToggleExpand,
   onRefreshTree,
@@ -79,6 +95,8 @@ export function FolderAclTab({
   onLocalDraftChange,
   onDiscardDraft,
   onPersistAcl,
+  onNativeSaved,
+  onError,
   onPinFavorite,
   onSubscribe,
   onOpenRoleEditor,
@@ -112,6 +130,18 @@ export function FolderAclTab({
     () => new Set(highlightedGroup?.paths || []),
     [highlightedGroup]
   );
+
+  const scannedByPath = useMemo(() => {
+    const map: Record<string, { inheritParentPermissions: boolean; directCount: number; hasCustomAcl: boolean }> = {};
+    if (subtreeScan?.folders) {
+      for (const f of subtreeScan.folders) {
+        map[f.path] = f;
+      }
+    }
+    return map;
+  }, [subtreeScan]);
+
+  const isNativeSourceOfTruth = Boolean(acl?.nativeSourceOfTruth || adminContext?.nativeSourceOfTruth);
 
   // Suggest groups already used in this subtree or current folder first (great for 2,000+ groups)
   const suggestedGroupItems = useMemo<PickerItem[]>(() => {
@@ -180,9 +210,13 @@ export function FolderAclTab({
   }
 
   function hasCustomAcl(node: TreeNode): boolean {
+    const scanned = scannedByPath[node.path];
+    if (scanned) {
+      return scanned.hasCustomAcl || highlightedPathSet.has(node.path);
+    }
     return (
       !node.aclSummary.inheritFromParent ||
-      (node.aclSummary.assignmentCount > 0) ||
+      node.aclSummary.assignmentCount > 0 ||
       highlightedPathSet.has(node.path)
     );
   }
@@ -203,7 +237,10 @@ export function FolderAclTab({
     const isHighlighted = highlightedPathSet.has(node.path);
     const isExpanded = expandedPaths.has(node.path) || Boolean(treeFilterText.trim()) || onlyCustomAclTree;
     const isLoading = loadingTreePaths.has(node.path);
-    const isPureInherit = node.aclSummary.inheritFromParent && node.aclSummary.assignmentCount === 0 && node.path !== '/';
+    const scanned = scannedByPath[node.path];
+    const effectiveInherit = scanned ? scanned.inheritParentPermissions : node.aclSummary.inheritFromParent;
+    const effectiveDirectCount = scanned ? scanned.directCount : node.aclSummary.assignmentCount;
+    const isPureInherit = effectiveInherit && effectiveDirectCount === 0 && node.path !== '/';
     return (
       <div key={node.path}>
         <div
@@ -227,7 +264,7 @@ export function FolderAclTab({
             <span>{node.policyRestricted ? '🔒' : '📁'}</span>
             <span>{node.name === '/' ? '/ (Root)' : node.name}</span>
             <span className="muted" style={{ fontSize: 10 }}>
-              {!node.aclSummary.inheritFromParent ? '✂️' : node.aclSummary.assignmentCount > 0 ? '●' : '🔗'}
+              {!effectiveInherit ? '✂️' : effectiveDirectCount > 0 ? `●${effectiveDirectCount}` : '🔗'}
             </span>
           </span>
           <span className="mini-badges">
@@ -294,6 +331,26 @@ export function FolderAclTab({
             />
             <span>✂️ Alleen eigen rechten / doorbroken overerving</span>
           </label>
+          {isNativeSourceOfTruth && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={scanningSubtree}
+                onClick={onScanSubtree}
+                title="Haalt on-demand via één FileNet INSUBFOLDER-query alle afwijkende rechten in deze subtree op"
+              >
+                {scanningSubtree ? '⏳ Scannen in FileNet...' : '🔎 Scan subtree in FileNet'}
+              </button>
+              {subtreeScan && (
+                <div className="muted" style={{ fontSize: 10 }}>
+                  ✅ {subtreeScan.scannedFolderCount} mappen ·{' '}
+                  <strong>{subtreeScan.customAclFolderCount}</strong> eigen rechten ·{' '}
+                  <strong>{subtreeScan.brokenInheritanceCount}</strong> doorbroken
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {highlightedGroup && (
@@ -391,6 +448,25 @@ export function FolderAclTab({
           </button>
         </div>
 
+        {acl?.nativeSourceOfTruth && acl?.nativeAcl ? (
+          <NativeFileNetAclPanel
+            selectedPath={selectedPath}
+            acl={acl}
+            adminContext={adminContext}
+            activeScope={activeScope}
+            subtreeRoot={subtreeRoot}
+            roles={roles}
+            fileNetBits={fileNetBits}
+            suggestedGroupItems={suggestedGroupItems}
+            newGrantee={newGrantee}
+            onNewGranteeChange={onNewGranteeChange}
+            onPinFavorite={onPinFavorite}
+            onSubscribe={onSubscribe}
+            onSaved={onNativeSaved}
+            onError={onError}
+          />
+        ) : (
+        <>
         {hasUnsavedChanges && (
           <div className="banner warning">
             <span>
@@ -770,6 +846,8 @@ export function FolderAclTab({
               </tbody>
             </table>
           </div>
+        )}
+        </>
         )}
 
         {/* Compact Side-by-Side Matrix of Groups on THIS Folder */}

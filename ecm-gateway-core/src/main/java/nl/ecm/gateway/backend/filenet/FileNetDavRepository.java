@@ -232,7 +232,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
 
             ReferentialContainmentRelationship rcr = parent.file(
                     created, AutoUniqueName.NOT_AUTO_UNIQUE, documentPath.name(),
-                    DefineSecurityParentage.DO_NOT_DEFINE_SECURITY_PARENTAGE
+                    DefineSecurityParentage.DEFINE_SECURITY_PARENTAGE
             );
             rcr.save(RefreshMode.NO_REFRESH);
             return mapper.toDocument(documentPath, documentPath.name(), created);
@@ -325,7 +325,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
 
             ReferentialContainmentRelationship rcr = destParent.file(
                     copy, AutoUniqueName.NOT_AUTO_UNIQUE, destination.name(),
-                    DefineSecurityParentage.DO_NOT_DEFINE_SECURITY_PARENTAGE
+                    DefineSecurityParentage.DEFINE_SECURITY_PARENTAGE
             );
             rcr.save(RefreshMode.NO_REFRESH);
             return null;
@@ -368,7 +368,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
 
             ReferentialContainmentRelationship newRcr = destParent.file(
                     persistableHead, AutoUniqueName.NOT_AUTO_UNIQUE, destination.name(),
-                    DefineSecurityParentage.DO_NOT_DEFINE_SECURITY_PARENTAGE
+                    DefineSecurityParentage.DEFINE_SECURITY_PARENTAGE
             );
             newRcr.save(RefreshMode.NO_REFRESH);
             srcRcr.delete();

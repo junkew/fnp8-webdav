@@ -96,6 +96,7 @@ public class RestApiRouterRegistrar {
         router.put("/api/v1/nodes/policy").order(10).handler(ctx -> runAuthWithBody(ctx, contentApi::savePolicy));
 
         // Capabilities, Configurable Role Catalog & Live Directory Overview (Phases 1 & 2)
+        router.get("/api/v1/admin/context").order(10).handler(ctx -> runAuth(ctx, rbacApi::getAdminContext));
         router.get("/api/v1/capabilities").order(10).handler(ctx -> runAuth(ctx, rbacApi::listCapabilities));
         router.get("/api/v1/directory/groups").order(10).handler(ctx -> runAuth(ctx, rbacApi::listDirectoryGroups));
         router.get("/api/v1/directory/users").order(10).handler(ctx -> runAuth(ctx, rbacApi::listDirectoryUsers));
@@ -108,14 +109,18 @@ public class RestApiRouterRegistrar {
         router.delete("/api/v1/roles/:roleId").order(10).handler(ctx -> runAuth(ctx, rbacApi::deleteRole));
         router.post("/api/v1/roles/reset").order(10).handler(ctx -> runAuth(ctx, rbacApi::resetRoles));
 
-        // Node ACL Management, Effective Permission Simulator & Phase 3 Governance Tools
+        // Node ACL Management, Direct FileNet CPE Source-of-Truth, Simulator & Governance Tools
         router.get("/api/v1/acl").order(10).handler(ctx -> runAuth(ctx, rbacApi::getNodeAcl));
         router.put("/api/v1/acl").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::saveNodeAcl));
+        router.put("/api/v1/acl/native").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::saveDirectNativeAcl));
         router.delete("/api/v1/acl").order(10).handler(ctx -> runAuth(ctx, rbacApi::deleteNodeAcl));
+        router.post("/api/v1/acl/link-documents").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::linkDocumentsToSecurityFolder));
+        router.post("/api/v1/acl/scan-subtree").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::scanSubtreeNativeAcls));
         router.post("/api/v1/acl/simulate").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::simulate));
         router.post("/api/v1/acl/copy").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::copyNodeAcl));
         router.post("/api/v1/acl/replace-group").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::replaceGroupInSubtree));
         router.get("/api/v1/acl/audit").order(10).handler(ctx -> runAuth(ctx, rbacApi::auditSubtreeAcls));
+        router.get("/api/v1/acl/audit-log").order(10).handler(ctx -> runAuth(ctx, rbacApi::listAclAuditLog));
 
         // Per-User App State (Favorites & Subscriptions — PostgreSQL or Filesystem)
         router.get("/api/v1/favorites").order(10).handler(ctx -> runAuth(ctx, rbacApi::listFavorites));

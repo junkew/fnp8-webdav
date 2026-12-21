@@ -1,18 +1,25 @@
 import type {
   AclAssignment,
+  AclAuditEntry,
   AclAuditResponse,
+  AdminContext,
   CapabilityGroupDef,
   CopyAclResponse,
+  DecodedFileNetBit,
   DepartmentScope,
   DepartmentScopesResponse,
   DirectoryGroupsResponse,
   DirectoryUsersResponse,
   EffectivePermissions,
+  FolderPolicyResponse,
   GatewayInfo,
+  LinkDocumentsResponse,
+  NativeAclSnapshot,
   NodeAclResponse,
   ReplaceGroupResponse,
   RoleDefinition,
   SearchResult,
+  SubtreeScanResponse,
   TreeNode,
   UserFavorite,
   UserSubscription
@@ -60,6 +67,10 @@ class GatewayApiClient {
     return this.request('/api/v1/info');
   }
 
+  getAdminContext(): Promise<AdminContext> {
+    return this.request('/api/v1/admin/context');
+  }
+
   getWebDavToken(): Promise<{
     ok: boolean;
     userId: string;
@@ -70,7 +81,13 @@ class GatewayApiClient {
     return this.request('/api/v1/auth/webdav-token');
   }
 
-  getCapabilities(): Promise<{ totalCapabilities: number; groups: CapabilityGroupDef[] }> {
+  getCapabilities(): Promise<{
+    totalCapabilities: number;
+    fileNetNativeCount?: number;
+    gatewayPolicyCount?: number;
+    fileNetBits?: DecodedFileNetBit[];
+    groups: CapabilityGroupDef[];
+  }> {
     return this.request('/api/v1/capabilities');
   }
 
@@ -216,6 +233,79 @@ class GatewayApiClient {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path, inheritFromParent, localAssignments, syncNative })
+    });
+  }
+
+  saveDirectNativeAcl(payload: {
+    path: string;
+    inheritParentPermissions: boolean;
+    directPermissions: Array<{
+      granteeName: string;
+      granteeType?: string;
+      accessType: 'ALLOW' | 'DENY' | string;
+      accessMask: number;
+      inheritableDepth: number;
+    }>;
+    reason?: string;
+  }): Promise<{ ok: boolean; path: string; action: string; nativeAcl: NativeAclSnapshot }> {
+    return this.request(`/api/v1/acl/native?path=${encodeURIComponent(payload.path)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  }
+
+  linkDocumentsToSecurityFolder(payload: {
+    path: string;
+    recursive: boolean;
+    dryRun: boolean;
+    reason?: string;
+  }): Promise<LinkDocumentsResponse> {
+    return this.request('/api/v1/acl/link-documents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  }
+
+  scanSubtreeNativeAcls(rootPath: string, maxFolders = 500): Promise<SubtreeScanResponse> {
+    return this.request('/api/v1/acl/scan-subtree', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rootPath, maxFolders })
+    });
+  }
+
+  getAclAuditLog(opts?: {
+    pathPrefix?: string;
+    actor?: string;
+    limit?: number;
+  }): Promise<{ total: number; entries: AclAuditEntry[] }> {
+    const qs = new URLSearchParams();
+    if (opts?.pathPrefix?.trim()) qs.set('pathPrefix', opts.pathPrefix.trim());
+    if (opts?.actor?.trim()) qs.set('actor', opts.actor.trim());
+    qs.set('limit', String(opts?.limit ?? 100));
+    return this.request(`/api/v1/acl/audit-log?${qs.toString()}`);
+  }
+
+  getFolderPolicy(path: string): Promise<FolderPolicyResponse> {
+    return this.request(`/api/v1/nodes/policy?path=${encodeURIComponent(path)}`);
+  }
+
+  saveFolderPolicy(payload: {
+    path: string;
+    allowFiles: boolean;
+    allowSubfolders: boolean;
+    allowedExtensionsCsv: string;
+    blockDownload: boolean;
+    maxFileSizeMb: number;
+    reason: string;
+    auditReason?: string;
+  }): Promise<{ ok: boolean; path: string; policy: FolderPolicyResponse }> {
+    return this.request(`/api/v1/nodes/policy?path=${encodeURIComponent(payload.path)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
     });
   }
 

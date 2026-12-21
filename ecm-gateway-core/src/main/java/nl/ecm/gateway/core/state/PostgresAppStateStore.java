@@ -527,6 +527,75 @@ public class PostgresAppStateStore implements AppStateStore {
         }
     }
 
+    @Override
+    public void appendAclAudit(AclAuditEntry entry) {
+        if (entry == null) {
+            return;
+        }
+        ensureSchema();
+        String sql = """
+                INSERT INTO ecm_acl_audit_log
+                    (audit_id, created_at, actor, action, node_path, scope_id, reason, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """;
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, entry.auditId());
+            ps.setTimestamp(2, Timestamp.from(entry.timestamp()));
+            ps.setString(3, entry.actor());
+            ps.setString(4, entry.action());
+            ps.setString(5, entry.path());
+            ps.setString(6, entry.scopeId());
+            ps.setString(7, entry.reason());
+            ps.setString(8, entry.toJson().encode());
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed appending ACL audit entry to PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public List<AclAuditEntry> listAclAudit(String pathPrefix, String actor, int limit) {
+        ensureSchema();
+        int max = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 500));
+        String normPath = pathPrefix == null ? "" : pathPrefix.trim();
+        String normActor = actor == null ? "" : actor.trim().toLowerCase();
+        StringBuilder sql = new StringBuilder("SELECT payload_json FROM ecm_acl_audit_log WHERE 1=1");
+        List<Object> params = new ArrayList<>();
+        if (!normPath.isEmpty() && !"/".equals(normPath)) {
+            sql.append(" AND (node_path = ? OR node_path LIKE ?)");
+            params.add(normPath);
+            params.add(normPath + "/%");
+        }
+        if (!normActor.isEmpty()) {
+            sql.append(" AND LOWER(actor) LIKE ?");
+            params.add("%" + normActor + "%");
+        }
+        sql.append(" ORDER BY created_at DESC LIMIT ?");
+        params.add(max);
+
+        List<AclAuditEntry> result = new ArrayList<>();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            for (int i = 0; i < params.size(); i++) {
+                Object p = params.get(i);
+                if (p instanceof Integer iv) {
+                    ps.setInt(i + 1, iv);
+                } else {
+                    ps.setString(i + 1, String.valueOf(p));
+                }
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.add(AclAuditEntry.fromJson(new JsonObject(rs.getString(1))));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed listing ACL audit log from PostgreSQL", e);
+        }
+        return List.copyOf(result);
+    }
+
     private void upsertRole(Connection conn, RoleDefinition role, int sortOrder) throws SQLException {
         String sql = """
                 INSERT INTO ecm_roles (role_id, payload_json, sort_order, updated_at)

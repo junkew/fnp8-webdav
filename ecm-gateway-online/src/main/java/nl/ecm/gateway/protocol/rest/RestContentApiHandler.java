@@ -3,6 +3,7 @@ package nl.ecm.gateway.protocol.rest;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -39,6 +40,7 @@ import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.GatewaySearchService;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
+import nl.ecm.gateway.core.state.AclAuditEntry;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.observability.GatewayMetrics;
@@ -298,6 +300,14 @@ public class RestContentApiHandler {
         enforceIfEnabled(perms, EcmCapability.CONTENT_READ, false);
         if ("true".equalsIgnoreCase(ctx.request().getParam("download"))) {
             enforceIfEnabled(perms, EcmCapability.CONTENT_DOWNLOAD, false);
+            FolderWritePolicy parentPolicy = repositoryRegistry.active().find(principal, path.parent())
+                    .map(FolderWritePolicy::fromNode)
+                    .orElse(FolderWritePolicy.UNRESTRICTED);
+            if (parentPolicy.blockDownload()) {
+                throw DavException.forbidden(parentPolicy.reason().isEmpty()
+                        ? "Downloaden/exporteren is geblokkeerd door DLP-beleid op map '" + path.parent().value() + "'."
+                        : parentPolicy.reason());
+            }
         }
         contentDownloadRateLimiter.enforce(ctx, principal, path);
 
@@ -334,6 +344,13 @@ public class RestContentApiHandler {
 
         String contentType = ctx.request().getHeader("Content-Type");
         long length = Files.size(tempFile);
+        FolderWritePolicy parentPolicy = repositoryRegistry.active().find(principal, path.parent())
+                .map(FolderWritePolicy::fromNode)
+                .orElse(FolderWritePolicy.UNRESTRICTED);
+        if (parentPolicy.maxFileSizeMb() > 0 && length > parentPolicy.maxFileSizeMb() * 1024L * 1024L) {
+            throw new DavException(413, "Bestand overschrijdt de maximale bestandsgrootte van "
+                    + parentPolicy.maxFileSizeMb() + " MB voor map '" + path.parent().value() + "'.");
+        }
         DavDocument saved;
         try (InputStream in = Files.newInputStream(tempFile)) {
             saved = repositoryRegistry.active().putDocument(
@@ -401,6 +418,8 @@ public class RestContentApiHandler {
                 .put("allowFiles", policy.allowFiles())
                 .put("allowSubfolders", policy.allowSubfolders())
                 .put("allowedExtensions", new JsonArray(policy.allowedExtensions()))
+                .put("blockDownload", policy.blockDownload())
+                .put("maxFileSizeMb", policy.maxFileSizeMb())
                 .put("reason", policy.reason())
                 .put("restricted", policy.isRestricted()));
     }
@@ -410,8 +429,14 @@ public class RestContentApiHandler {
         EffectivePermissions perms = permissionEvaluator.evaluate(principal, path);
         enforceIfEnabled(perms, EcmCapability.ACL_MANAGE, true);
 
+        FolderWritePolicy beforePolicy = repositoryRegistry.active().find(principal, path)
+                .map(FolderWritePolicy::fromNode)
+                .orElse(FolderWritePolicy.UNRESTRICTED);
+
         boolean allowFiles = body.getBoolean("allowFiles", true);
         boolean allowSubfolders = body.getBoolean("allowSubfolders", true);
+        boolean blockDownload = Boolean.TRUE.equals(body.getBoolean("blockDownload", false));
+        int maxFileSizeMb = Math.max(0, body.getInteger("maxFileSizeMb", 0));
         String extCsv = body.getString("allowedExtensionsCsv", "");
         if (extCsv.isBlank() && body.getJsonArray("allowedExtensions") != null) {
             JsonArray arr = body.getJsonArray("allowedExtensions");
@@ -425,18 +450,46 @@ public class RestContentApiHandler {
             extCsv = sb.toString();
         }
         String reason = body.getString("reason", "");
+        String auditTicket = body.getString("auditReason", "");
         FolderWritePolicy policy = new FolderWritePolicy(
-                allowFiles, allowSubfolders, FolderWritePolicy.parseExtensions(extCsv), reason
+                allowFiles, allowSubfolders, FolderWritePolicy.parseExtensions(extCsv),
+                reason, blockDownload, maxFileSizeMb
         );
         repositoryRegistry.active().updateProperties(principal, path, policy.toPropertyUpdates());
+
+        JsonObject beforeJson = new JsonObject()
+                .put("allowFiles", beforePolicy.allowFiles())
+                .put("allowSubfolders", beforePolicy.allowSubfolders())
+                .put("allowedExtensions", new JsonArray(beforePolicy.allowedExtensions()))
+                .put("blockDownload", beforePolicy.blockDownload())
+                .put("maxFileSizeMb", beforePolicy.maxFileSizeMb())
+                .put("reason", beforePolicy.reason());
+        JsonObject afterJson = new JsonObject()
+                .put("allowFiles", policy.allowFiles())
+                .put("allowSubfolders", policy.allowSubfolders())
+                .put("allowedExtensions", new JsonArray(policy.allowedExtensions()))
+                .put("blockDownload", policy.blockDownload())
+                .put("maxFileSizeMb", policy.maxFileSizeMb())
+                .put("reason", policy.reason());
+        stateRegistry.active().appendAclAudit(new AclAuditEntry(
+                null,
+                Instant.now(),
+                principal.userId(),
+                principal.authType().name(),
+                "SAVE_POLICY",
+                path.value(),
+                "",
+                auditTicket.isBlank() ? reason : auditTicket,
+                "Gateway-beleid bijgewerkt (allowFiles=" + allowFiles + ", allowSubfolders=" + allowSubfolders
+                        + ", blockDownload=" + blockDownload + ", maxFileSizeMb=" + maxFileSizeMb + ")",
+                beforeJson,
+                afterJson
+        ));
+
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
                 .put("path", path.value())
-                .put("policy", new JsonObject()
-                        .put("allowFiles", policy.allowFiles())
-                        .put("allowSubfolders", policy.allowSubfolders())
-                        .put("allowedExtensions", new JsonArray(policy.allowedExtensions()))
-                        .put("reason", policy.reason())));
+                .put("policy", afterJson));
     }
 
     private JsonObject buildTreeNode(

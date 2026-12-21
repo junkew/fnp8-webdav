@@ -22,6 +22,7 @@ import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavNode;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.domain.FolderWritePolicy;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.port.NativeAclSyncPort;
 import nl.ecm.gateway.core.rbac.AclAssignment;
@@ -34,12 +35,14 @@ import nl.ecm.gateway.core.rbac.RoleDefinition;
 import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
+import nl.ecm.gateway.core.state.AclAuditEntry;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.core.state.DepartmentScope;
 import nl.ecm.gateway.core.state.UserFavorite;
 import nl.ecm.gateway.core.state.UserSubscription;
 import nl.ecm.gateway.security.ContentDownloadRateLimiter;
+import org.jboss.logging.Logger;
 
 /**
  * REST/JSON v1 handlers for configurable RBAC Roles, Capabilities, Node ACLs, Effective Permission
@@ -47,6 +50,31 @@ import nl.ecm.gateway.security.ContentDownloadRateLimiter;
  */
 @ApplicationScoped
 public class RestRbacAdminApiHandler {
+
+    private static final Logger LOG = Logger.getLogger(RestRbacAdminApiHandler.class);
+    private static final Set<String> CENTRAL_ADMIN_TOKENS = Set.of(
+            "p8admin", "p8admins", "ecm-admins", "ecm_admins", "ecm-admin", "ecm_admin", "role_admin", "admin"
+    );
+
+    private record AdminContext(
+            boolean isCentralAdmin,
+            boolean isDelegatedAdmin,
+            Set<String> effectiveGroups,
+            List<DepartmentScope> allowedScopes,
+            boolean nativeSourceOfTruth
+    ) {
+        Optional<DepartmentScope> findScopeForPath(DavPath path) {
+            DepartmentScope best = null;
+            for (DepartmentScope scope : allowedScopes) {
+                if (scope.containsPath(path)) {
+                    if (best == null || scope.rootPath().length() > best.rootPath().length()) {
+                        best = scope;
+                    }
+                }
+            }
+            return Optional.ofNullable(best);
+        }
+    }
 
     @Inject
     AppStateStoreRegistry stateRegistry;
@@ -104,7 +132,30 @@ public class RestRbacAdminApiHandler {
                 .put("totalCapabilities", EcmCapability.values().length)
                 .put("fileNetNativeCount", fileNetNativeCount)
                 .put("gatewayPolicyCount", gatewayPolicyCount)
+                .put("fileNetBits", FileNetAccessMaskDecoder.allBitsJson())
                 .put("groups", groups));
+    }
+
+    public void getAdminContext(RoutingContext ctx, GatewayPrincipal principal) {
+        AdminContext adminCtx = resolveAdminContext(principal);
+        AppStateStore state = stateRegistry.active();
+        JsonArray groupsArr = new JsonArray();
+        adminCtx.effectiveGroups().forEach(groupsArr::add);
+        JsonArray scopesArr = new JsonArray();
+        adminCtx.allowedScopes().forEach(s -> scopesArr.add(s.toJson()));
+        RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
+                .put("userId", principal.userId())
+                .put("displayName", principal.displayName())
+                .put("authType", principal.authType().name())
+                .put("backend", repositoryRegistry.active().backendName())
+                .put("stateBackend", state.backendName())
+                .put("nativeSourceOfTruth", adminCtx.nativeSourceOfTruth())
+                .put("isCentralAdmin", adminCtx.isCentralAdmin())
+                .put("isDelegatedAdmin", adminCtx.isDelegatedAdmin())
+                .put("canManageRoles", adminCtx.isCentralAdmin())
+                .put("canManageScopes", adminCtx.isCentralAdmin())
+                .put("effectiveGroups", groupsArr)
+                .put("allowedScopes", scopesArr));
     }
 
     public void listRoles(RoutingContext ctx, GatewayPrincipal principal) {
@@ -511,6 +562,7 @@ public class RestRbacAdminApiHandler {
     }
 
     public void saveRole(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
+        requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen rol-sjablonen wijzigen.");
         String pathRoleId = ctx.pathParam("roleId");
         JsonObject merged = body.copy();
         if (pathRoleId != null && !pathRoleId.isBlank()) {
@@ -523,6 +575,7 @@ public class RestRbacAdminApiHandler {
     }
 
     public void deleteRole(RoutingContext ctx, GatewayPrincipal principal) {
+        requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen rol-sjablonen verwijderen.");
         String roleId = ctx.pathParam("roleId");
         boolean deleted = stateRegistry.active().deleteRole(roleId);
         RestApiRouterRegistrar.sendJson(ctx, deleted ? 200 : 404, new JsonObject()
@@ -531,6 +584,7 @@ public class RestRbacAdminApiHandler {
     }
 
     public void resetRoles(RoutingContext ctx, GatewayPrincipal principal) {
+        requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen rol-sjablonen resetten.");
         AppStateStore state = stateRegistry.active();
         state.resetDefaultRoles();
         JsonArray arr = new JsonArray();
@@ -545,6 +599,10 @@ public class RestRbacAdminApiHandler {
     public void getNodeAcl(RoutingContext ctx, GatewayPrincipal principal) {
         DavPath path = RestContentApiHandler.parsePathParam(ctx, "/");
         AppStateStore state = stateRegistry.active();
+        AdminContext adminCtx = resolveAdminContext(principal);
+        Optional<DepartmentScope> matchingScope = adminCtx.findScopeForPath(path);
+        boolean callerCanEdit = adminCtx.isCentralAdmin() || matchingScope.isPresent();
+
         NodeAcl local = state.findNodeAcl(path).orElseGet(() -> NodeAcl.inheritDefault(path));
         List<AclAssignment> effective = evaluator.resolveEffectiveAssignments(state, path);
 
@@ -560,13 +618,22 @@ public class RestRbacAdminApiHandler {
                 .put("localAssignments", local.toJson().getJsonArray("localAssignments"))
                 .put("effectiveAssignments", effectiveArr)
                 .put("updatedAt", local.updatedAt().toString())
-                .put("updatedBy", local.updatedBy());
+                .put("updatedBy", local.updatedBy())
+                .put("isCentralAdmin", adminCtx.isCentralAdmin())
+                .put("callerCanEdit", callerCanEdit)
+                .put("callerScopeId", matchingScope.map(DepartmentScope::scopeId).orElse(""))
+                .put("callerScopeGroupsOnly", matchingScope.map(DepartmentScope::groupsOnly).orElse(false))
+                .put("callerScopePrefixes", new JsonArray(matchingScope.map(DepartmentScope::groupPrefixes).orElse(List.of())));
 
         Optional<NativeAclSyncPort> nativePort = findActiveNativeAclPort();
         resp.put("nativeSyncSupported", nativePort.isPresent());
-        if (nativePort.isPresent() && "true".equalsIgnoreCase(ctx.request().getParam("includeNative"))) {
+        resp.put("nativeSourceOfTruth", nativePort.isPresent());
+        boolean wantNative = nativePort.isPresent()
+                && !"false".equalsIgnoreCase(ctx.request().getParam("includeNative"));
+        if (wantNative) {
             try {
                 JsonObject nativeAcl = nativePort.get().inspectNativeAcl(principal, path);
+                enrichNativePermissions(nativeAcl, state.listRoles(), adminCtx, matchingScope.orElse(null));
                 resp.put("nativeAcl", nativeAcl);
                 resp.put("drift", computeNativeDrift(local, nativeAcl));
             } catch (Exception e) {
@@ -574,6 +641,152 @@ public class RestRbacAdminApiHandler {
             }
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, resp);
+    }
+
+    /**
+     * Direct FileNet CPE Source-of-Truth ACL editor ({@code PUT /api/v1/acl/native}).
+     * Writes direct permissions and {@code InheritParentPermissions} directly to FileNet CPE
+     * without duplicating base rights into {@code ecm_acls}, enforcing delegated department-admin
+     * guardrails, dual-path OIDC {@code WRITE_ACL} verification, and Before/After audit logging.
+     */
+    public void saveDirectNativeAcl(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
+        NativeAclSyncPort nativePort = findActiveNativeAclPort()
+                .orElseThrow(() -> DavException.badRequest("Directe FileNet CPE ACL-bewerking vereist de FileNet-backend."));
+        DavPath path = RestContentApiHandler.parsePathParam(ctx, body.getString("path", "/"));
+        String reason = Optional.ofNullable(body.getString("reason")).orElse("").trim();
+        AdminContext adminCtx = resolveAdminContext(principal);
+        DepartmentScope matchingScope = enforceScopeAccess(adminCtx, path);
+
+        JsonObject beforeNative = nativePort.inspectNativeAcl(principal, path);
+        enforceDualPathWriteAcl(principal, adminCtx, beforeNative, path);
+
+        boolean beforeInherit = !Boolean.FALSE.equals(beforeNative.getBoolean("inheritParentPermissions", Boolean.TRUE));
+        boolean nextInherit = path.isRoot()
+                ? false
+                : !Boolean.FALSE.equals(body.getBoolean("inheritParentPermissions", beforeInherit));
+
+        JsonArray rawEntries = body.getJsonArray("directPermissions", new JsonArray());
+        List<NativeAclSyncPort.NativePermissionEntry> finalEntries = buildGuardedDirectEntries(
+                adminCtx, matchingScope, beforeNative, rawEntries
+        );
+
+        JsonObject afterNative = nativePort.saveDirectNativeAcl(principal, path, nextInherit, finalEntries);
+        AppStateStore state = stateRegistry.active();
+        enrichNativePermissions(afterNative, state.listRoles(), adminCtx, matchingScope);
+
+        String action = (beforeInherit && !nextInherit)
+                ? "BREAK_INHERITANCE"
+                : ((!beforeInherit && nextInherit) ? "RESTORE_INHERITANCE" : "SAVE_NATIVE_ACL");
+        String summary = "FileNet CPE ACL opgeslagen (overerving=" + (nextInherit ? "AAN" : "UIT")
+                + ", directe regels=" + finalEntries.size() + ")";
+        recordAclAudit(
+                principal,
+                action,
+                path.value(),
+                matchingScope != null ? matchingScope.scopeId() : "",
+                reason,
+                summary,
+                compactAuditSnapshot(beforeNative),
+                compactAuditSnapshot(afterNative)
+        );
+        openSearchIndexer.indexNodeAsync(principal, path);
+
+        RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
+                .put("ok", true)
+                .put("path", path.value())
+                .put("action", action)
+                .put("nativeAcl", afterNative));
+    }
+
+    /**
+     * Links existing documents in a folder (or subtree) to their parent folder's FileNet
+     * {@code SecurityFolder} so they inherit folder ACLs dynamically ({@code POST /api/v1/acl/link-documents}).
+     */
+    public void linkDocumentsToSecurityFolder(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
+        NativeAclSyncPort nativePort = findActiveNativeAclPort()
+                .orElseThrow(() -> DavException.badRequest("SecurityFolder koppelen vereist de FileNet-backend."));
+        DavPath path = RestContentApiHandler.parsePathParam(ctx, body.getString("path", "/"));
+        boolean recursive = Boolean.TRUE.equals(body.getBoolean("recursive", false));
+        boolean dryRun = !Boolean.FALSE.equals(body.getBoolean("dryRun", true));
+        String reason = Optional.ofNullable(body.getString("reason")).orElse("").trim();
+
+        AdminContext adminCtx = resolveAdminContext(principal);
+        DepartmentScope matchingScope = enforceScopeAccess(adminCtx, path);
+        if (!dryRun) {
+            JsonObject currentNative = nativePort.inspectNativeAcl(principal, path);
+            enforceDualPathWriteAcl(principal, adminCtx, currentNative, path);
+        }
+
+        JsonObject result = nativePort.linkDocumentsToSecurityFolder(principal, path, recursive, dryRun);
+        if (!dryRun) {
+            recordAclAudit(
+                    principal,
+                    "LINK_SECURITY_FOLDER",
+                    path.value(),
+                    matchingScope != null ? matchingScope.scopeId() : "",
+                    reason,
+                    "SecurityFolder gekoppeld op " + result.getInteger("linkedNow", 0)
+                            + " document(en) (recursive=" + recursive + ")",
+                    new JsonObject().put("needsLinking", result.getInteger("needsLinking", 0)),
+                    new JsonObject()
+                            .put("linkedNow", result.getInteger("linkedNow", 0))
+                            .put("alreadyLinked", result.getInteger("alreadyLinked", 0))
+                            .put("errorCount", result.getInteger("errorCount", 0))
+            );
+            openSearchIndexer.indexNodeAsync(principal, path);
+        }
+        RestApiRouterRegistrar.sendJson(ctx, 200, result);
+    }
+
+    /**
+     * Explicit on-demand FileNet CPE subtree scan ({@code POST /api/v1/acl/scan-subtree}).
+     * Powered by a single paged {@code INSUBFOLDER} CPE query with zero background crawling.
+     */
+    public void scanSubtreeNativeAcls(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
+        NativeAclSyncPort nativePort = findActiveNativeAclPort()
+                .orElseThrow(() -> DavException.badRequest("Subtree-scan vereist de FileNet-backend."));
+        DavPath rootPath = DavPath.of(body.getString("rootPath", "/"));
+        int maxFolders = Math.max(1, Math.min(body.getInteger("maxFolders", 500), 2000));
+        AdminContext adminCtx = resolveAdminContext(principal);
+        if (!adminCtx.isCentralAdmin()) {
+            enforceScopeAccess(adminCtx, rootPath);
+        }
+        JsonObject scan = nativePort.scanSubtreeNativeAcls(principal, rootPath, maxFolders);
+        List<RoleDefinition> allRoles = stateRegistry.active().listRoles();
+        JsonArray folders = scan.getJsonArray("folders", new JsonArray());
+        for (int i = 0; i < folders.size(); i++) {
+            JsonObject folderObj = folders.getJsonObject(i);
+            if (folderObj != null) {
+                enrichNativePermissions(folderObj, allRoles, adminCtx, adminCtx.findScopeForPath(DavPath.of(folderObj.getString("path", "/"))).orElse(null));
+            }
+        }
+        RestApiRouterRegistrar.sendJson(ctx, 200, scan);
+    }
+
+    /**
+     * Compliance Before/After Audit Log viewer ({@code GET /api/v1/acl/audit-log}).
+     */
+    public void listAclAuditLog(RoutingContext ctx, GatewayPrincipal principal) {
+        String pathPrefix = Optional.ofNullable(ctx.request().getParam("pathPrefix")).orElse("").trim();
+        String actor = Optional.ofNullable(ctx.request().getParam("actor")).orElse("").trim();
+        int limit = RestContentApiHandler.parseIntParam(ctx, "limit", 100, 1, 500);
+        AdminContext adminCtx = resolveAdminContext(principal);
+
+        List<AclAuditEntry> rawEntries = stateRegistry.active().listAclAudit(pathPrefix, actor, limit);
+        JsonArray out = new JsonArray();
+        for (AclAuditEntry entry : rawEntries) {
+            if (!adminCtx.isCentralAdmin()) {
+                boolean allowed = adminCtx.allowedScopes().stream()
+                        .anyMatch(s -> s.containsPath(DavPath.of(entry.path())));
+                if (!allowed) {
+                    continue;
+                }
+            }
+            out.add(entry.toJson());
+        }
+        RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
+                .put("total", out.size())
+                .put("entries", out));
     }
 
     private static JsonObject computeNativeDrift(NodeAcl local, JsonObject nativeAcl) {
@@ -738,6 +951,40 @@ public class RestRbacAdminApiHandler {
                 .put("effectiveGroups", effectiveGroupsArr)
                 .put("contentDownloadLimitPerMin", dlQuota.limitPerMinute())
                 .put("contentDownloadProfile", dlQuota.profileLabel());
+
+        // Attach active Gateway folder policy (Layer 2)
+        FolderWritePolicy folderPolicy = repositoryRegistry.active().find(principal, path)
+                .map(FolderWritePolicy::fromNode)
+                .orElse(FolderWritePolicy.UNRESTRICTED);
+        out.put("folderPolicy", new JsonObject()
+                .put("allowFiles", folderPolicy.allowFiles())
+                .put("allowSubfolders", folderPolicy.allowSubfolders())
+                .put("blockDownload", folderPolicy.blockDownload())
+                .put("maxFileSizeMb", folderPolicy.maxFileSizeMb())
+                .put("allowedExtensions", new JsonArray(folderPolicy.allowedExtensions()))
+                .put("reason", folderPolicy.reason())
+                .put("restricted", folderPolicy.isRestricted()));
+
+        // When FileNet CPE is active, evaluate real effective FileNet bitmask (Source of Truth)
+        Optional<NativeAclSyncPort> nativePort = findActiveNativeAclPort();
+        out.put("nativeSourceOfTruth", nativePort.isPresent());
+        if (nativePort.isPresent()) {
+            try {
+                JsonObject nativeAcl = nativePort.get().inspectNativeAcl(principal, path);
+                boolean isFolder = !"Document".equalsIgnoreCase(nativeAcl.getString("objectType", "Folder"));
+                JsonObject nativeEval = FileNetAccessMaskDecoder.evaluateEffectiveMask(
+                        nativeAcl.getJsonArray("permissions", new JsonArray()),
+                        isFolder,
+                        testUserId,
+                        testGroups,
+                        nativeAcl.getString("owner", ""),
+                        nativeAcl.getString("creator", "")
+                );
+                out.put("nativeEvaluation", nativeEval);
+            } catch (Exception e) {
+                out.put("nativeEvaluationError", e.getMessage());
+            }
+        }
         RestApiRouterRegistrar.sendJson(ctx, 200, out);
     }
 
@@ -757,6 +1004,7 @@ public class RestRbacAdminApiHandler {
     }
 
     public void saveScope(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
+        requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen afdelings-scopes beheren.");
         String pathScopeId = ctx.pathParam("scopeId");
         JsonObject merged = body.copy();
         if (pathScopeId != null && !pathScopeId.isBlank()) {
@@ -770,6 +1018,7 @@ public class RestRbacAdminApiHandler {
     }
 
     public void deleteScope(RoutingContext ctx, GatewayPrincipal principal) {
+        requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen afdelings-scopes verwijderen.");
         String scopeId = ctx.pathParam("scopeId");
         if (scopeId == null || scopeId.isBlank()) {
             throw DavException.badRequest("Path parameter 'scopeId' is required");
@@ -797,6 +1046,86 @@ public class RestRbacAdminApiHandler {
         boolean merge = Boolean.TRUE.equals(body.getBoolean("merge", false));
         boolean dryRun = Boolean.TRUE.equals(body.getBoolean("dryRun", true));
         boolean syncNative = Boolean.TRUE.equals(body.getBoolean("syncNative", false));
+        String reason = Optional.ofNullable(body.getString("reason")).orElse("").trim();
+
+        Optional<NativeAclSyncPort> nativePortOpt = findActiveNativeAclPort();
+        if (nativePortOpt.isPresent()) {
+            NativeAclSyncPort nativePort = nativePortOpt.get();
+            AdminContext adminCtx = resolveAdminContext(principal);
+            DepartmentScope targetScope = enforceScopeAccess(adminCtx, dstPath);
+            JsonObject srcNative = nativePort.inspectNativeAcl(principal, srcPath);
+            JsonObject dstNative = nativePort.inspectNativeAcl(principal, dstPath);
+            if (!dryRun) {
+                enforceDualPathWriteAcl(principal, adminCtx, dstNative, dstPath);
+            }
+
+            List<NativeAclSyncPort.NativePermissionEntry> srcDirect = extractDirectEntries(srcNative);
+            List<NativeAclSyncPort.NativePermissionEntry> dstDirect = extractDirectEntries(dstNative);
+            List<NativeAclSyncPort.NativePermissionEntry> mergedEntries = new ArrayList<>();
+            if (merge) {
+                mergedEntries.addAll(dstDirect);
+            }
+            for (NativeAclSyncPort.NativePermissionEntry e : srcDirect) {
+                if (!adminCtx.isCentralAdmin() && targetScope != null
+                        && (FileNetAccessMaskDecoder.isSystemPrincipal(e.granteeName())
+                        || !targetScope.matchesGroupPrefix(e.granteeName()))) {
+                    continue;
+                }
+                boolean duplicate = mergedEntries.stream().anyMatch(x ->
+                        x.granteeName().equalsIgnoreCase(e.granteeName())
+                                && x.accessType().equalsIgnoreCase(e.accessType())
+                                && x.accessMask() == e.accessMask()
+                                && x.inheritableDepth() == e.inheritableDepth());
+                if (!duplicate) {
+                    mergedEntries.add(e);
+                }
+            }
+            // Preserve read-only entries on target for delegated admins
+            if (!adminCtx.isCentralAdmin() && targetScope != null) {
+                for (NativeAclSyncPort.NativePermissionEntry existing : dstDirect) {
+                    if (FileNetAccessMaskDecoder.isSystemPrincipal(existing.granteeName())
+                            || !targetScope.matchesGroupPrefix(existing.granteeName())) {
+                        boolean present = mergedEntries.stream().anyMatch(x ->
+                                x.granteeName().equalsIgnoreCase(existing.granteeName())
+                                        && x.accessType().equalsIgnoreCase(existing.accessType())
+                                        && x.accessMask() == existing.accessMask());
+                        if (!present) {
+                            mergedEntries.add(existing);
+                        }
+                    }
+                }
+            }
+            boolean srcInherit = !Boolean.FALSE.equals(srcNative.getBoolean("inheritParentPermissions", Boolean.TRUE));
+            boolean dstInherit = !Boolean.FALSE.equals(dstNative.getBoolean("inheritParentPermissions", Boolean.TRUE));
+            boolean nextInherit = dstPath.isRoot() ? false : (copyInheritance ? srcInherit : dstInherit);
+
+            JsonObject resp = new JsonObject()
+                    .put("ok", true)
+                    .put("dryRun", dryRun)
+                    .put("nativeSourceOfTruth", true)
+                    .put("sourcePath", srcPath.value())
+                    .put("targetPath", dstPath.value())
+                    .put("previousAssignmentCount", dstDirect.size())
+                    .put("newAssignmentCount", mergedEntries.size());
+            if (!dryRun) {
+                JsonObject afterNative = nativePort.saveDirectNativeAcl(principal, dstPath, nextInherit, mergedEntries);
+                recordAclAudit(
+                        principal,
+                        "COPY_ACL",
+                        dstPath.value(),
+                        targetScope != null ? targetScope.scopeId() : "",
+                        reason,
+                        "FileNet ACL gekopieerd van " + srcPath.value() + " naar " + dstPath.value()
+                                + " (merge=" + merge + ", regels=" + mergedEntries.size() + ")",
+                        compactAuditSnapshot(dstNative),
+                        compactAuditSnapshot(afterNative)
+                );
+                resp.put("nativeAcl", afterNative);
+                openSearchIndexer.indexNodeAsync(principal, dstPath);
+            }
+            RestApiRouterRegistrar.sendJson(ctx, 200, resp);
+            return;
+        }
 
         AppStateStore state = stateRegistry.active();
         NodeAcl srcAcl = state.findNodeAcl(srcPath)
@@ -857,6 +1186,94 @@ public class RestRbacAdminApiHandler {
         DavPath rootPath = DavPath.of(rawRoot);
         boolean dryRun = !Boolean.FALSE.equals(body.getBoolean("dryRun", true));
         boolean syncNative = Boolean.TRUE.equals(body.getBoolean("syncNative", false));
+        String reason = Optional.ofNullable(body.getString("reason")).orElse("").trim();
+
+        Optional<NativeAclSyncPort> nativePortOpt = findActiveNativeAclPort();
+        if (nativePortOpt.isPresent()) {
+            NativeAclSyncPort nativePort = nativePortOpt.get();
+            AdminContext adminCtx = resolveAdminContext(principal);
+            DepartmentScope scope = enforceScopeAccess(adminCtx, rootPath);
+            if (!adminCtx.isCentralAdmin() && scope != null) {
+                if (FileNetAccessMaskDecoder.isSystemPrincipal(fromGroup)
+                        || FileNetAccessMaskDecoder.isSystemPrincipal(toGroup)
+                        || !scope.matchesGroupPrefix(fromGroup)
+                        || !scope.matchesGroupPrefix(toGroup)) {
+                    throw DavException.forbidden("Afdelingsbeheerder mag alleen groepen binnen eigen prefix ("
+                            + String.join(", ", scope.groupPrefixes()) + ") vervangen.");
+                }
+            }
+            JsonObject scan = nativePort.scanSubtreeNativeAcls(principal, rootPath, 500);
+            JsonArray scannedFolders = scan.getJsonArray("folders", new JsonArray());
+            JsonArray affected = new JsonArray();
+            int replacedEntries = 0;
+
+            for (int i = 0; i < scannedFolders.size(); i++) {
+                JsonObject folderObj = scannedFolders.getJsonObject(i);
+                if (folderObj == null) {
+                    continue;
+                }
+                DavPath folderPath = DavPath.of(folderObj.getString("path", "/"));
+                List<NativeAclSyncPort.NativePermissionEntry> direct = extractDirectEntries(folderObj);
+                List<NativeAclSyncPort.NativePermissionEntry> updated = new ArrayList<>();
+                boolean changed = false;
+                int countOnNode = 0;
+                for (NativeAclSyncPort.NativePermissionEntry e : direct) {
+                    if (normalizeGroupKey(e.granteeName()).equals(fromKey)) {
+                        changed = true;
+                        countOnNode++;
+                        replacedEntries++;
+                        NativeAclSyncPort.NativePermissionEntry candidate = new NativeAclSyncPort.NativePermissionEntry(
+                                toGroup, e.accessType(), e.accessMask(), e.inheritableDepth()
+                        );
+                        boolean exists = updated.stream().anyMatch(x ->
+                                normalizeGroupKey(x.granteeName()).equals(toKey)
+                                        && x.accessType().equalsIgnoreCase(candidate.accessType())
+                                        && x.accessMask() == candidate.accessMask()
+                                        && x.inheritableDepth() == candidate.inheritableDepth());
+                        if (!exists) {
+                            updated.add(candidate);
+                        }
+                    } else {
+                        updated.add(e);
+                    }
+                }
+                if (changed) {
+                    JsonObject item = new JsonObject()
+                            .put("path", folderPath.value())
+                            .put("replacedCount", countOnNode);
+                    if (!dryRun) {
+                        enforceDualPathWriteAcl(principal, adminCtx, folderObj, folderPath);
+                        boolean inherit = !Boolean.FALSE.equals(folderObj.getBoolean("inheritParentPermissions", Boolean.TRUE));
+                        JsonObject after = nativePort.saveDirectNativeAcl(principal, folderPath, inherit, updated);
+                        recordAclAudit(
+                                principal,
+                                "REPLACE_GROUP",
+                                folderPath.value(),
+                                scope != null ? scope.scopeId() : "",
+                                reason,
+                                "Groep '" + fromGroup + "' vervangen door '" + toGroup + "' (" + countOnNode + " regel(s))",
+                                compactAuditSnapshot(folderObj),
+                                compactAuditSnapshot(after)
+                        );
+                        openSearchIndexer.indexNodeAsync(principal, folderPath);
+                    }
+                    affected.add(item);
+                }
+            }
+
+            RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
+                    .put("ok", true)
+                    .put("dryRun", dryRun)
+                    .put("nativeSourceOfTruth", true)
+                    .put("rootPath", rootPath.value())
+                    .put("fromGroup", fromGroup)
+                    .put("toGroup", toGroup)
+                    .put("scannedFolderCount", scannedFolders.size())
+                    .put("affectedNodes", affected.size())
+                    .put("replacedEntries", replacedEntries)
+                    .put("nodes", affected));
+            return;
+        }
 
         AppStateStore state = stateRegistry.active();
         List<RoleDefinition> allRoles = state.listRoles();
@@ -927,6 +1344,67 @@ public class RestRbacAdminApiHandler {
         String rawRoot = ctx.request().getParam("rootPath");
         DavPath rootPath = DavPath.of(rawRoot == null || rawRoot.isBlank() ? "/" : rawRoot);
         String format = Optional.ofNullable(ctx.request().getParam("format")).orElse("json").trim().toLowerCase(Locale.ROOT);
+
+        Optional<NativeAclSyncPort> nativePortOpt = findActiveNativeAclPort();
+        if (nativePortOpt.isPresent()) {
+            JsonObject scan = nativePortOpt.get().scanSubtreeNativeAcls(principal, rootPath, 500);
+            JsonArray folders = scan.getJsonArray("folders", new JsonArray());
+            List<RoleDefinition> roles = stateRegistry.active().listRoles();
+            if ("csv".equals(format)) {
+                StringBuilder sb = new StringBuilder();
+                sb.append("path,inheritParentPermissions,source,grantee,accessType,accessMaskHex,matchedLevel,matchedRole,inheritableDepth\n");
+                for (int i = 0; i < folders.size(); i++) {
+                    JsonObject f = folders.getJsonObject(i);
+                    if (f == null || !Boolean.TRUE.equals(f.getBoolean("hasCustomAcl", false))) {
+                        continue;
+                    }
+                    String fPath = f.getString("path", "/");
+                    boolean inherit = !Boolean.FALSE.equals(f.getBoolean("inheritParentPermissions", Boolean.TRUE));
+                    JsonArray perms = f.getJsonArray("permissions", new JsonArray());
+                    boolean wroteRow = false;
+                    for (int j = 0; j < perms.size(); j++) {
+                        JsonObject p = perms.getJsonObject(j);
+                        if (p == null || !"DIRECT".equals(p.getString("sourceCategory", ""))) {
+                            continue;
+                        }
+                        int mask = p.getInteger("accessMask", 0);
+                        int depth = p.getInteger("inheritableDepth", 0);
+                        JsonObject decoded = p.getJsonObject("decodedMask", FileNetAccessMaskDecoder.decode(mask, true));
+                        JsonObject roleMatch = FileNetAccessMaskDecoder.matchRolePreset(mask, true, depth, roles);
+                        sb.append(csvCell(fPath)).append(',')
+                                .append(inherit).append(',')
+                                .append("DIRECT,")
+                                .append(csvCell(p.getString("granteeName", ""))).append(',')
+                                .append(csvCell(p.getString("accessType", "ALLOW"))).append(',')
+                                .append(csvCell(decoded.getString("hexFull", ""))).append(',')
+                                .append(csvCell(decoded.getString("matchedLevelLabel", ""))).append(',')
+                                .append(csvCell(roleMatch != null ? roleMatch.getString("label", "") : "Aangepast")).append(',')
+                                .append(depth).append('\n');
+                        wroteRow = true;
+                    }
+                    if (!wroteRow) {
+                        sb.append(csvCell(fPath)).append(',').append(inherit).append(",,,,,,,\n");
+                    }
+                }
+                byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+                ctx.response()
+                        .setStatusCode(200)
+                        .putHeader("Content-Type", "text/csv; charset=utf-8")
+                        .putHeader("Content-Disposition", "attachment; filename=\"ecm-filenet-acl-audit.csv\"")
+                        .putHeader("Cache-Control", "no-store")
+                        .end(Buffer.buffer(bytes));
+                return;
+            }
+            RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
+                    .put("rootPath", rootPath.value())
+                    .put("nativeSourceOfTruth", true)
+                    .put("generatedAt", Instant.now().toString())
+                    .put("scannedFolderCount", scan.getInteger("scannedFolderCount", 0))
+                    .put("totalNodesWithCustomAcl", scan.getInteger("customAclFolderCount", 0))
+                    .put("brokenInheritanceCount", scan.getInteger("brokenInheritanceCount", 0))
+                    .put("nodes", folders));
+            return;
+        }
 
         AppStateStore state = stateRegistry.active();
         Map<String, RoleDefinition> rolesById = new LinkedHashMap<>();
@@ -1093,6 +1571,293 @@ public class RestRbacAdminApiHandler {
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", removed)
                 .put("path", path.value()));
+    }
+
+    private AdminContext resolveAdminContext(GatewayPrincipal principal) {
+        AppStateStore state = stateRegistry.active();
+        Optional<NativeAclSyncPort> nativePort = findActiveNativeAclPort();
+        Set<String> effectiveGroups = new LinkedHashSet<>();
+        for (String g : principal.groups()) {
+            String sn = extractShortGroupName(g);
+            if (!sn.isBlank()) {
+                effectiveGroups.add(sn);
+            }
+        }
+        for (String r : principal.roles()) {
+            String sn = extractShortGroupName(r);
+            if (!sn.isBlank()) {
+                effectiveGroups.add(sn);
+            }
+        }
+        if (nativePort.isPresent() && principal.userId() != null && !principal.userId().isBlank()) {
+            for (String g : nativePort.get().resolveUserGroups(principal, principal.userId())) {
+                String sn = extractShortGroupName(g);
+                if (!sn.isBlank()) {
+                    effectiveGroups.add(sn);
+                }
+            }
+        }
+
+        boolean isCentral = principal.authType() == GatewayPrincipal.AuthType.DEV_PERSONA
+                || principal.authType() == GatewayPrincipal.AuthType.SERVICE_ACCOUNT;
+        if (!isCentral) {
+            String normUser = FileNetAccessMaskDecoder.normalizePrincipal(principal.userId());
+            if (CENTRAL_ADMIN_TOKENS.contains(normUser)) {
+                isCentral = true;
+            }
+        }
+        if (!isCentral) {
+            for (String g : effectiveGroups) {
+                if (CENTRAL_ADMIN_TOKENS.contains(FileNetAccessMaskDecoder.normalizePrincipal(g))) {
+                    isCentral = true;
+                    break;
+                }
+            }
+        }
+
+        List<DepartmentScope> allScopes = state.listDepartmentScopes();
+        List<DepartmentScope> allowedScopes;
+        if (isCentral) {
+            allowedScopes = allScopes;
+        } else {
+            Set<String> normGroups = new LinkedHashSet<>();
+            for (String g : effectiveGroups) {
+                normGroups.add(FileNetAccessMaskDecoder.normalizePrincipal(g));
+            }
+            normGroups.add(FileNetAccessMaskDecoder.normalizePrincipal(principal.userId()));
+            allowedScopes = allScopes.stream()
+                    .filter(s -> s.delegatedAdminGroups().stream()
+                            .anyMatch(dg -> normGroups.contains(FileNetAccessMaskDecoder.normalizePrincipal(dg))))
+                    .toList();
+        }
+        boolean isDelegated = !isCentral && !allowedScopes.isEmpty();
+        return new AdminContext(isCentral, isDelegated, Set.copyOf(effectiveGroups), allowedScopes, nativePort.isPresent());
+    }
+
+    private void requireCentralAdmin(GatewayPrincipal principal, String message) {
+        if (!resolveAdminContext(principal).isCentralAdmin()) {
+            throw DavException.forbidden(message);
+        }
+    }
+
+    private DepartmentScope enforceScopeAccess(AdminContext adminCtx, DavPath targetPath) {
+        Optional<DepartmentScope> match = adminCtx.findScopeForPath(targetPath);
+        if (adminCtx.isCentralAdmin()) {
+            return match.orElse(null);
+        }
+        return match.orElseThrow(() -> DavException.forbidden(
+                "Geen beheerrechten op map '" + targetPath.value()
+                        + "'. Je bent geen centrale ECM-beheerder en deze map valt buiten je toegewezen afdelings-scope."));
+    }
+
+    private void enforceDualPathWriteAcl(
+            GatewayPrincipal principal,
+            AdminContext adminCtx,
+            JsonObject nativeAcl,
+            DavPath path
+    ) {
+        if (principal.isBasicPassthrough() || adminCtx.isCentralAdmin()) {
+            return;
+        }
+        boolean isFolder = !"Document".equalsIgnoreCase(nativeAcl.getString("objectType", "Folder"));
+        JsonObject eval = FileNetAccessMaskDecoder.evaluateEffectiveMask(
+                nativeAcl.getJsonArray("permissions", new JsonArray()),
+                isFolder,
+                principal.userId(),
+                adminCtx.effectiveGroups(),
+                nativeAcl.getString("owner", ""),
+                nativeAcl.getString("creator", "")
+        );
+        if (!Boolean.TRUE.equals(eval.getBoolean("hasWriteAcl", false))) {
+            throw DavException.forbidden(
+                    "Geen FileNet WRITE_ACL recht op '" + path.value()
+                            + "' voor OIDC-gebruiker '" + principal.userId() + "'.");
+        }
+    }
+
+    private List<NativeAclSyncPort.NativePermissionEntry> buildGuardedDirectEntries(
+            AdminContext adminCtx,
+            DepartmentScope scope,
+            JsonObject beforeNative,
+            JsonArray submitted
+    ) {
+        List<NativeAclSyncPort.NativePermissionEntry> out = new ArrayList<>();
+        if (adminCtx.isCentralAdmin()) {
+            for (int i = 0; i < submitted.size(); i++) {
+                JsonObject item = submitted.getJsonObject(i);
+                if (item == null) {
+                    continue;
+                }
+                String grantee = Optional.ofNullable(item.getString("granteeName")).orElse("").trim();
+                int mask = item.getInteger("accessMask", 0);
+                if (grantee.isEmpty() || mask == 0) {
+                    continue;
+                }
+                out.add(new NativeAclSyncPort.NativePermissionEntry(
+                        grantee,
+                        item.getString("accessType", "ALLOW"),
+                        mask,
+                        item.getInteger("inheritableDepth", -1)
+                ));
+            }
+            return out;
+        }
+
+        // Delegated admin: preserve existing read-only (system or out-of-prefix) direct entries untouched
+        for (NativeAclSyncPort.NativePermissionEntry existing : extractDirectEntries(beforeNative)) {
+            if (!canEditGrantee(adminCtx, scope, existing.granteeName())) {
+                out.add(existing);
+            }
+        }
+        for (int i = 0; i < submitted.size(); i++) {
+            JsonObject item = submitted.getJsonObject(i);
+            if (item == null) {
+                continue;
+            }
+            String grantee = Optional.ofNullable(item.getString("granteeName")).orElse("").trim();
+            int mask = item.getInteger("accessMask", 0);
+            if (grantee.isEmpty() || mask == 0) {
+                continue;
+            }
+            if (!canEditGrantee(adminCtx, scope, grantee)) {
+                // Skip silently if it was echoed back from existing read-only list; reject if newly altered
+                boolean unchanged = out.stream().anyMatch(e ->
+                        e.granteeName().equalsIgnoreCase(grantee)
+                                && e.accessMask() == mask
+                                && e.accessType().equalsIgnoreCase(item.getString("accessType", "ALLOW"))
+                                && e.inheritableDepth() == item.getInteger("inheritableDepth", -1));
+                if (unchanged) {
+                    continue;
+                }
+                throw DavException.forbidden("Afdelingsbeheerder mag '" + grantee
+                        + "' niet aanpassen (valt buiten scope-prefix "
+                        + (scope != null ? String.join(", ", scope.groupPrefixes()) : "") + ").");
+            }
+            String granteeType = Optional.ofNullable(item.getString("granteeType")).orElse("GROUP");
+            if (scope != null && scope.groupsOnly() && granteeType.toUpperCase(Locale.ROOT).contains("USER")) {
+                throw DavException.badRequest("Deze afdelings-scope staat alleen AD/ISVD-groepen toe (geen losse gebruikers).");
+            }
+            out.add(new NativeAclSyncPort.NativePermissionEntry(
+                    grantee,
+                    item.getString("accessType", "ALLOW"),
+                    mask,
+                    item.getInteger("inheritableDepth", -1)
+            ));
+        }
+        return out;
+    }
+
+    private static List<NativeAclSyncPort.NativePermissionEntry> extractDirectEntries(JsonObject nativeObj) {
+        List<NativeAclSyncPort.NativePermissionEntry> list = new ArrayList<>();
+        JsonArray perms = nativeObj.getJsonArray("permissions", new JsonArray());
+        for (int i = 0; i < perms.size(); i++) {
+            JsonObject p = perms.getJsonObject(i);
+            if (p != null && "DIRECT".equals(p.getString("sourceCategory", ""))) {
+                list.add(new NativeAclSyncPort.NativePermissionEntry(
+                        p.getString("granteeName", ""),
+                        p.getString("accessType", "ALLOW"),
+                        p.getInteger("accessMask", 0),
+                        p.getInteger("inheritableDepth", 0)
+                ));
+            }
+        }
+        return list;
+    }
+
+    private static boolean canEditGrantee(AdminContext adminCtx, DepartmentScope scope, String granteeName) {
+        if (adminCtx.isCentralAdmin()) {
+            return true;
+        }
+        if (scope == null || FileNetAccessMaskDecoder.isSystemPrincipal(granteeName)) {
+            return false;
+        }
+        return scope.matchesGroupPrefix(granteeName);
+    }
+
+    private static void enrichNativePermissions(
+            JsonObject nativeObj,
+            List<RoleDefinition> roleCatalog,
+            AdminContext adminCtx,
+            DepartmentScope scope
+    ) {
+        if (nativeObj == null) {
+            return;
+        }
+        boolean isFolder = !"Document".equalsIgnoreCase(nativeObj.getString("objectType", "Folder"));
+        JsonArray perms = nativeObj.getJsonArray("permissions");
+        if (perms == null) {
+            return;
+        }
+        for (int i = 0; i < perms.size(); i++) {
+            JsonObject p = perms.getJsonObject(i);
+            if (p == null) {
+                continue;
+            }
+            int mask = p.getInteger("accessMask", 0);
+            int depth = p.getInteger("inheritableDepth", 0);
+            String grantee = p.getString("granteeName", "");
+            String cat = p.getString("sourceCategory", "DIRECT");
+            JsonObject roleMatch = FileNetAccessMaskDecoder.matchRolePreset(mask, isFolder, depth, roleCatalog);
+            if (roleMatch != null) {
+                p.put("matchedRole", roleMatch);
+            }
+            p.put("isSystemPrincipal", FileNetAccessMaskDecoder.isSystemPrincipal(grantee));
+            p.put("editableByCaller", "DIRECT".equals(cat) && canEditGrantee(adminCtx, scope, grantee));
+        }
+    }
+
+    private static JsonObject compactAuditSnapshot(JsonObject nativeAcl) {
+        if (nativeAcl == null) {
+            return new JsonObject();
+        }
+        JsonArray directSummary = new JsonArray();
+        JsonArray perms = nativeAcl.getJsonArray("permissions", new JsonArray());
+        for (int i = 0; i < perms.size(); i++) {
+            JsonObject p = perms.getJsonObject(i);
+            if (p != null && "DIRECT".equals(p.getString("sourceCategory", ""))) {
+                int mask = p.getInteger("accessMask", 0);
+                JsonObject decoded = p.getJsonObject("decodedMask", FileNetAccessMaskDecoder.decode(mask, true));
+                directSummary.add(new JsonObject()
+                        .put("granteeName", p.getString("granteeName", ""))
+                        .put("accessType", p.getString("accessType", "ALLOW"))
+                        .put("accessMask", mask)
+                        .put("hex", decoded.getString("hexFull", String.format("0x%08X", mask)))
+                        .put("level", decoded.getString("matchedLevelLabel", ""))
+                        .put("inheritableDepth", p.getInteger("inheritableDepth", 0)));
+            }
+        }
+        return new JsonObject()
+                .put("inheritParentPermissions", !Boolean.FALSE.equals(nativeAcl.getBoolean("inheritParentPermissions", Boolean.TRUE)))
+                .put("directPermissions", directSummary);
+    }
+
+    private void recordAclAudit(
+            GatewayPrincipal principal,
+            String action,
+            String path,
+            String scopeId,
+            String reason,
+            String summary,
+            JsonObject beforeState,
+            JsonObject afterState
+    ) {
+        AclAuditEntry entry = new AclAuditEntry(
+                null,
+                Instant.now(),
+                principal.userId(),
+                principal.authType().name(),
+                action,
+                path,
+                scopeId,
+                reason,
+                summary,
+                beforeState,
+                afterState
+        );
+        stateRegistry.active().appendAclAudit(entry);
+        LOG.infof("ACL_AUDIT action=%s actor=%s auth=%s path=%s scope=%s reason=%s summary=%s",
+                entry.action(), entry.actor(), entry.authMode(), entry.path(),
+                entry.scopeId(), entry.reason(), entry.summary());
     }
 
     private Optional<NativeAclSyncPort> findActiveNativeAclPort() {

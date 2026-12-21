@@ -25,8 +25,21 @@ public record DepartmentScope(
         List<String> groupPrefixes,
         List<String> delegatedAdminGroups,
         String description,
-        Instant updatedAt
+        Instant updatedAt,
+        boolean groupsOnly
 ) {
+
+    public DepartmentScope(
+            String scopeId,
+            String label,
+            String rootPath,
+            List<String> groupPrefixes,
+            List<String> delegatedAdminGroups,
+            String description,
+            Instant updatedAt
+    ) {
+        this(scopeId, label, rootPath, groupPrefixes, delegatedAdminGroups, description, updatedAt, false);
+    }
 
     public DepartmentScope {
         scopeId = normalizeId(scopeId);
@@ -36,6 +49,33 @@ public record DepartmentScope(
         delegatedAdminGroups = sanitizeList(delegatedAdminGroups);
         description = description == null ? "" : description.trim();
         updatedAt = updatedAt == null ? Instant.now() : updatedAt;
+    }
+
+    public boolean containsPath(DavPath target) {
+        if (target == null) {
+            return false;
+        }
+        if ("/".equals(rootPath)) {
+            return true;
+        }
+        String p = target.value();
+        return p.equals(rootPath) || p.startsWith(rootPath + "/");
+    }
+
+    public boolean matchesGroupPrefix(String granteeName) {
+        if (granteeName == null || granteeName.isBlank()) {
+            return false;
+        }
+        if (groupPrefixes.isEmpty()) {
+            return true;
+        }
+        String lower = granteeName.trim().toLowerCase(Locale.ROOT);
+        for (String prefix : groupPrefixes) {
+            if (lower.startsWith(prefix.toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public JsonObject toJson() {
@@ -50,6 +90,7 @@ public record DepartmentScope(
                 .put("groupPrefixes", prefixes)
                 .put("delegatedAdminGroups", admins)
                 .put("description", description)
+                .put("groupsOnly", groupsOnly)
                 .put("updatedAt", updatedAt.toString());
     }
 
@@ -60,6 +101,7 @@ public record DepartmentScope(
         List<String> prefixes = readStringList(json.getJsonArray("groupPrefixes"));
         List<String> admins = readStringList(json.getJsonArray("delegatedAdminGroups"));
         String desc = json.getString("description", "");
+        boolean groupsOnly = Boolean.TRUE.equals(json.getBoolean("groupsOnly", Boolean.FALSE));
         Instant updated = Instant.now();
         String rawTs = json.getString("updatedAt");
         if (rawTs != null && !rawTs.isBlank()) {
@@ -68,7 +110,7 @@ public record DepartmentScope(
             } catch (Exception ignored) {
             }
         }
-        return new DepartmentScope(id, label, rootPath, prefixes, admins, desc, updated);
+        return new DepartmentScope(id, label, rootPath, prefixes, admins, desc, updated, groupsOnly);
     }
 
     private static String normalizeId(String raw) {

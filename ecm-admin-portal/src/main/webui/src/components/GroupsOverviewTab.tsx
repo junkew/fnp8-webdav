@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
-import type { DepartmentScope, DirectoryGroup, DirectoryGroupsResponse } from '../types';
+import type {
+  DepartmentScope,
+  DirectoryGroup,
+  DirectoryGroupsResponse,
+  SubtreeScanResponse
+} from '../types';
 
 type GroupFilter = 'ALL' | 'ACTIVE' | 'UNMAPPED' | 'CONFIG_ONLY';
 
@@ -8,6 +13,10 @@ interface Props {
   activeScope: DepartmentScope | null;
   subtreeRoot: string;
   initialData: DirectoryGroupsResponse | null;
+  nativeSourceOfTruth?: boolean;
+  subtreeScan?: SubtreeScanResponse | null;
+  scanningSubtree?: boolean;
+  onScanSubtree?: () => Promise<void>;
   onOpenRole: (roleId: string) => void;
   onOpenFolder: (path: string) => void;
   onAssignToFolder: (groupName: string) => void;
@@ -23,6 +32,10 @@ export function GroupsOverviewTab({
   activeScope,
   subtreeRoot,
   initialData,
+  nativeSourceOfTruth = false,
+  subtreeScan,
+  scanningSubtree = false,
+  onScanSubtree,
   onOpenRole,
   onOpenFolder,
   onAssignToFolder,
@@ -98,6 +111,16 @@ export function GroupsOverviewTab({
             </div>
           </div>
           <div className="inline-form">
+            {nativeSourceOfTruth && onScanSubtree && (
+              <button
+                className="btn primary sm"
+                onClick={onScanSubtree}
+                disabled={scanningSubtree}
+                title="Haalt on-demand via één FileNet INSUBFOLDER-query live op welke mappen elke groep direct gebruikt"
+              >
+                {scanningSubtree ? '⏳ FileNet scannen...' : '🔎 Scan subtree in FileNet'}
+              </button>
+            )}
             <button className="btn sm" onClick={onOpenScopes}>
               🏢 Afdelings-scopes
             </button>
@@ -236,26 +259,57 @@ export function GroupsOverviewTab({
                   )}
                 </td>
                 <td>
-                  {g.aclPaths.length === 0 ? (
-                    <span className="muted">Geen map-ACLs</span>
-                  ) : (
-                    <div>
-                      {g.aclPaths.map((a, idx) => (
-                        <button
-                          key={`${a.path}-${idx}`}
-                          className="path-chip"
-                          onClick={() => onOpenFolder(a.path)}
-                          title={`Open rechten voor ${a.path} (${a.roleLabel})`}
-                        >
-                          <span style={{ color: a.roleColor }}>{a.roleSymbol}</span>
-                          <span>{a.path}</span>
-                          {a.explicitDeny.length > 0 && (
-                            <span style={{ color: '#dc2626' }}>⛔{a.explicitDeny.length}</span>
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  {(() => {
+                    const scannedPaths = subtreeScan?.groupUsage
+                      ? Object.entries(subtreeScan.groupUsage)
+                          .filter(([k]) => k.toLowerCase() === g.shortName.toLowerCase())
+                          .flatMap(([, paths]) => paths)
+                      : [];
+                    if (scannedPaths.length > 0) {
+                      return (
+                        <div>
+                          {scannedPaths.map((p) => (
+                            <button
+                              key={`scan-${p}`}
+                              className="path-chip"
+                              onClick={() => onOpenFolder(p)}
+                              title={`Live FileNet CPE directe toegang op ${p}`}
+                            >
+                              <span>🏛️</span>
+                              <span>{p}</span>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    }
+                    if (g.aclPaths.length === 0) {
+                      return (
+                        <span className="muted">
+                          {nativeSourceOfTruth && !subtreeScan
+                            ? 'Klik op "Scan subtree" voor live CPE-mappen'
+                            : 'Geen directe map-ACLs'}
+                        </span>
+                      );
+                    }
+                    return (
+                      <div>
+                        {g.aclPaths.map((a, idx) => (
+                          <button
+                            key={`${a.path}-${idx}`}
+                            className="path-chip"
+                            onClick={() => onOpenFolder(a.path)}
+                            title={`Open rechten voor ${a.path} (${a.roleLabel})`}
+                          >
+                            <span style={{ color: a.roleColor }}>{a.roleSymbol}</span>
+                            <span>{a.path}</span>
+                            {a.explicitDeny.length > 0 && (
+                              <span style={{ color: '#dc2626' }}>⛔{a.explicitDeny.length}</span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </td>
                 <td>
                   {g.effectiveDownloadLimitPerMin > 0 ? (
@@ -265,31 +319,51 @@ export function GroupsOverviewTab({
                   )}
                 </td>
                 <td>
-                  <div className="inline-form">
-                    <button
-                      className="btn sm"
-                      onClick={() => onSimulateGroup(g)}
-                      title="Simuleer effectieve rechten van deze groep"
-                    >
-                      🔍 Test
-                    </button>
-                    {g.aclPaths.length > 0 && (
-                      <button
-                        className="btn sm"
-                        onClick={() => onHighlightGroupInTree(g)}
-                        title="Toon in de mappenboom waar deze groep toegang heeft"
-                      >
-                        📍 Boom
-                      </button>
-                    )}
-                    <button
-                      className="btn primary sm"
-                      onClick={() => onAssignToFolder(g.shortName)}
-                      title="Ken deze groep toe aan de geselecteerde map"
-                    >
-                      + Map
-                    </button>
-                  </div>
+          <div className="inline-form">
+            <button
+              className="btn sm"
+              onClick={() => onSimulateGroup(g)}
+              title="Simuleer effectieve rechten van deze groep"
+            >
+              🔍 Test
+            </button>
+            {(() => {
+              const scannedPaths = subtreeScan?.groupUsage
+                ? Object.entries(subtreeScan.groupUsage)
+                    .filter(([k]) => k.toLowerCase() === g.shortName.toLowerCase())
+                    .flatMap(([, paths]) => paths)
+                : [];
+              const mergedPaths = scannedPaths.length > 0 ? scannedPaths : g.aclPaths.map((a) => a.path);
+              return mergedPaths.length > 0 ? (
+                <button
+                  className="btn sm"
+                  onClick={() =>
+                    onHighlightGroupInTree({
+                      ...g,
+                      aclPaths: mergedPaths.map((p) => ({
+                        path: p,
+                        roleId: 'filenet',
+                        roleLabel: 'FileNet CPE',
+                        roleSymbol: '🏛️',
+                        roleColor: '#2563eb',
+                        explicitDeny: []
+                      }))
+                    })
+                  }
+                  title="Toon in de mappenboom waar deze groep toegang heeft"
+                >
+                  📍 Boom
+                </button>
+              ) : null;
+            })()}
+            <button
+              className="btn primary sm"
+              onClick={() => onAssignToFolder(g.shortName)}
+              title="Ken deze groep toe aan de geselecteerde map"
+            >
+              + Map
+            </button>
+          </div>
                 </td>
               </tr>
             ))}

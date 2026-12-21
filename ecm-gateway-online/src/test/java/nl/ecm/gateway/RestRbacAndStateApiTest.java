@@ -536,6 +536,90 @@ class RestRbacAndStateApiTest {
                 nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.describeDepth(-1));
     }
 
+    @Test
+    void enterprisePhasesOneToThreeAdminContextAuditPolicyAndEffectiveMaskWorkEndToEnd() throws Exception {
+        // 1. Admin context endpoint returns caller identity, admin flags, and allowedScopes
+        HttpResponse<String> ctxRes = send("GET", "/api/v1/admin/context", null, "elwin");
+        assertEquals(200, ctxRes.statusCode());
+        JsonObject adminCtx = new JsonObject(ctxRes.body());
+        assertTrue(adminCtx.getBoolean("isCentralAdmin"));
+        assertTrue(adminCtx.getBoolean("canManageRoles"));
+        assertTrue(adminCtx.getBoolean("canManageScopes"));
+
+        // 2. Scope with groupsOnly flag persists and matches prefixes/paths accurately
+        JsonObject scopeReq = new JsonObject()
+                .put("label", "Financien")
+                .put("rootPath", "/Financien")
+                .put("groupPrefixes", new JsonArray().add("AD_FIN_"))
+                .put("delegatedAdminGroups", new JsonArray().add("AD_FIN_Admins"))
+                .put("groupsOnly", true);
+        HttpResponse<String> scopeSave = send("PUT", "/api/v1/scopes/fin", scopeReq.encode(), "elwin");
+        assertEquals(200, scopeSave.statusCode());
+        assertTrue(new JsonObject(scopeSave.body()).getJsonObject("scope").getBoolean("groupsOnly"));
+
+        // 3. Layer-2 Gateway Policy (DLP blockDownload + maxFileSizeMb) persists, enforces, and audits
+        assertEquals(201, send("POST", "/api/v1/nodes/folder",
+                new JsonObject().put("parentPath", "/").put("name", "DlpTest").encode(), "elwin").statusCode());
+        assertEquals(201, send("PUT", "/api/v1/nodes/content?path=/DlpTest/secret.txt",
+                "geheim-contract", "elwin").statusCode());
+        JsonObject policyReq = new JsonObject()
+                .put("path", "/DlpTest")
+                .put("allowFiles", true)
+                .put("allowSubfolders", false)
+                .put("blockDownload", true)
+                .put("maxFileSizeMb", 10)
+                .put("reason", "Vertrouwelijk DLP-beleid")
+                .put("auditReason", "INC-2026-001");
+        HttpResponse<String> policySave = send("PUT", "/api/v1/nodes/policy", policyReq.encode(), "elwin");
+        assertEquals(200, policySave.statusCode());
+        assertTrue(new JsonObject(policySave.body()).getJsonObject("policy").getBoolean("blockDownload"));
+
+        // Download with ?download=true is blocked by DLP policy
+        HttpResponse<String> dlBlocked = send("GET", "/api/v1/nodes/content?path=/DlpTest/secret.txt&download=true", null, "elwin");
+        assertEquals(403, dlBlocked.statusCode());
+
+        // Audit log contains the SAVE_POLICY entry with ticket number and before/after snapshot
+        HttpResponse<String> auditRes = send("GET", "/api/v1/acl/audit-log?pathPrefix=/DlpTest", null, "elwin");
+        assertEquals(200, auditRes.statusCode());
+        JsonArray entries = new JsonObject(auditRes.body()).getJsonArray("entries");
+        assertEquals(1, entries.size());
+        assertEquals("SAVE_POLICY", entries.getJsonObject(0).getString("action"));
+        assertEquals("INC-2026-001", entries.getJsonObject(0).getString("reason"));
+
+        // 4. FileNet effective mask evaluator enforces exact CPE precedence (ALLOW union minus DENY + #CREATOR-OWNER)
+        JsonArray livePerms = new JsonArray()
+                .add(new JsonObject()
+                        .put("granteeName", "AD_FIN_Editors")
+                        .put("accessType", "ALLOW")
+                        .put("accessMask", nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.MAJOR_VERSION_DOCUMENT_MASK)
+                        .put("sourceCategory", "DIRECT")
+                        .put("sourceLabel", "Direct"))
+                .add(new JsonObject()
+                        .put("granteeName", "AD_FIN_NoDelete")
+                        .put("accessType", "DENY")
+                        .put("accessMask", com.filenet.api.constants.AccessRight.WRITE_AS_INT)
+                        .put("sourceCategory", "DIRECT")
+                        .put("sourceLabel", "Direct"))
+                .add(new JsonObject()
+                        .put("granteeName", "#CREATOR-OWNER")
+                        .put("accessType", "ALLOW")
+                        .put("accessMask", com.filenet.api.constants.AccessRight.WRITE_ACL_AS_INT)
+                        .put("sourceCategory", "DEFAULT")
+                        .put("sourceLabel", "Standaard"));
+        JsonObject eval = nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.evaluateEffectiveMask(
+                livePerms, false, "jdoe", Set.of("AD_FIN_Editors", "AD_FIN_NoDelete"), "jdoe", "jdoe"
+        );
+        int effectiveMask = eval.getInteger("effectiveMask");
+        // DENY WRITE beats ALLOW WRITE
+        assertEquals(0, effectiveMask & com.filenet.api.constants.AccessRight.WRITE_AS_INT);
+        // ALLOW VIEW_CONTENT still stands
+        assertEquals(com.filenet.api.constants.AccessRight.VIEW_CONTENT_AS_INT,
+                effectiveMask & com.filenet.api.constants.AccessRight.VIEW_CONTENT_AS_INT);
+        // #CREATOR-OWNER grants WRITE_ACL because owner == jdoe
+        assertTrue(eval.getBoolean("hasWriteAcl"));
+        assertEquals(3, eval.getJsonArray("contributions").size());
+    }
+
     private JsonObject simulate(String path, String userId, String group) throws Exception {
         JsonObject req = new JsonObject()
                 .put("path", path)

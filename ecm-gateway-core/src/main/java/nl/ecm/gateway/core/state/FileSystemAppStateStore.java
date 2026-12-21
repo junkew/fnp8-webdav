@@ -370,6 +370,72 @@ public class FileSystemAppStateStore implements AppStateStore {
         }
     }
 
+    @Override
+    public void appendAclAudit(AclAuditEntry entry) {
+        if (entry == null) {
+            return;
+        }
+        lock.writeLock().lock();
+        try {
+            List<AclAuditEntry> all = new ArrayList<>(readAuditInternal());
+            all.add(0, entry);
+            // Keep up to 1,000 most recent entries in local filesystem dev mode
+            if (all.size() > 1000) {
+                all = new ArrayList<>(all.subList(0, 1000));
+            }
+            JsonArray arr = new JsonArray();
+            for (AclAuditEntry e : all) {
+                arr.add(e.toJson());
+            }
+            writeAtomic(rootDir().resolve("acl-audit.json"), arr.encodePrettily());
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public List<AclAuditEntry> listAclAudit(String pathPrefix, String actor, int limit) {
+        int max = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 500));
+        String normPath = pathPrefix == null ? "" : pathPrefix.trim();
+        String normActor = actor == null ? "" : actor.trim().toLowerCase(Locale.ROOT);
+        lock.readLock().lock();
+        try {
+            List<AclAuditEntry> out = new ArrayList<>();
+            for (AclAuditEntry e : readAuditInternal()) {
+                if (!normPath.isEmpty() && !"/".equals(normPath)
+                        && !e.path().equals(normPath) && !e.path().startsWith(normPath + "/")) {
+                    continue;
+                }
+                if (!normActor.isEmpty() && !e.actor().toLowerCase(Locale.ROOT).contains(normActor)) {
+                    continue;
+                }
+                out.add(e);
+                if (out.size() >= max) {
+                    break;
+                }
+            }
+            return List.copyOf(out);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    private List<AclAuditEntry> readAuditInternal() {
+        Path file = rootDir().resolve("acl-audit.json");
+        List<AclAuditEntry> list = new ArrayList<>();
+        if (!Files.isRegularFile(file)) {
+            return list;
+        }
+        JsonArray arr = readJsonArray(file);
+        for (int i = 0; i < arr.size(); i++) {
+            JsonObject obj = arr.getJsonObject(i);
+            if (obj != null) {
+                list.add(AclAuditEntry.fromJson(obj));
+            }
+        }
+        return list;
+    }
+
     private Map<String, DepartmentScope> readScopesInternal() {
         Path file = rootDir().resolve("scopes.json");
         Map<String, DepartmentScope> map = new LinkedHashMap<>();

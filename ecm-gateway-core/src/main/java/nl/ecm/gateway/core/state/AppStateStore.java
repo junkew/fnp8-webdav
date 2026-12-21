@@ -85,4 +85,12 @@ public interface AppStateStore {
     default boolean deleteDepartmentScope(String scopeId) {
         return false;
     }
+
+    // --- Compliance Before/After ACL Audit Trail ---
+    default void appendAclAudit(AclAuditEntry entry) {
+    }
+
+    default List<AclAuditEntry> listAclAudit(String pathPrefix, String actor, int limit) {
+        return List.of();
+    }
 }

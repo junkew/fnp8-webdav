@@ -137,6 +137,23 @@ public class PostgresDataSourceProvider {
                     )
                     """,
                     "CREATE INDEX IF NOT EXISTS idx_ecm_scopes_root ON ecm_department_scopes (root_path)"
+            )),
+            new Migration(6, "Before/After compliance ACL audit trail", List.of(
+                    """
+                    CREATE TABLE IF NOT EXISTS ecm_acl_audit_log (
+                        audit_id VARCHAR(64) PRIMARY KEY,
+                        created_at TIMESTAMP NOT NULL,
+                        actor VARCHAR(256) NOT NULL,
+                        action VARCHAR(64) NOT NULL,
+                        node_path VARCHAR(1024) NOT NULL,
+                        scope_id VARCHAR(128),
+                        reason TEXT,
+                        payload_json TEXT NOT NULL
+                    )
+                    """,
+                    "CREATE INDEX IF NOT EXISTS idx_ecm_acl_audit_created ON ecm_acl_audit_log (created_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_ecm_acl_audit_path ON ecm_acl_audit_log (node_path)",
+                    "CREATE INDEX IF NOT EXISTS idx_ecm_acl_audit_actor ON ecm_acl_audit_log (actor)"
             ))
     );
 

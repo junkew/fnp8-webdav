@@ -10,6 +10,8 @@ import java.util.Set;
 
 import com.filenet.api.collection.AccessPermissionList;
 import com.filenet.api.collection.GroupSet;
+import com.filenet.api.collection.IndependentObjectSet;
+import com.filenet.api.collection.ReferentialContainmentRelationshipSet;
 import com.filenet.api.collection.UserSet;
 import com.filenet.api.constants.AccessType;
 import com.filenet.api.constants.PermissionSource;
@@ -23,8 +25,11 @@ import com.filenet.api.core.EntireNetwork;
 import com.filenet.api.core.Factory;
 import com.filenet.api.core.Folder;
 import com.filenet.api.core.IndependentObject;
+import com.filenet.api.core.ReferentialContainmentRelationship;
 import com.filenet.api.property.FilterElement;
 import com.filenet.api.property.PropertyFilter;
+import com.filenet.api.query.SearchSQL;
+import com.filenet.api.query.SearchScope;
 import com.filenet.api.security.AccessPermission;
 import com.filenet.api.security.Group;
 import com.filenet.api.security.Realm;
@@ -68,13 +73,316 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
     public JsonObject inspectNativeAcl(GatewayPrincipal principal, DavPath path) {
         return bridge.execute(principal, os -> {
             IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
+            return buildInspectionPayload(obj, path.value());
+        });
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public JsonObject saveDirectNativeAcl(
+            GatewayPrincipal principal,
+            DavPath path,
+            boolean inheritParentPermissions,
+            List<NativePermissionEntry> directEntries
+    ) {
+        return bridge.execute(principal, os -> {
+            IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
             boolean isFolder = obj instanceof Folder;
-            AccessPermissionList perms = extractPermissions(obj);
+            AccessPermissionList existing = extractPermissions(obj);
+            AccessPermissionList updated = Factory.AccessPermission.createList();
+
+            // Preserve non-direct permissions; drop SOURCE_PARENT when breaking inheritance
+            if (existing != null) {
+                Iterator<?> it = existing.iterator();
+                while (it.hasNext()) {
+                    Object item = it.next();
+                    if (item instanceof AccessPermission perm) {
+                        PermissionSource src = perm.get_PermissionSource();
+                        if (src == PermissionSource.SOURCE_DIRECT) {
+                            continue;
+                        }
+                        if (!inheritParentPermissions && src == PermissionSource.SOURCE_PARENT) {
+                            continue;
+                        }
+                        updated.add(perm);
+                    }
+                }
+            }
+
+            int savedAllow = 0;
+            int savedDeny = 0;
+            if (directEntries != null) {
+                for (NativePermissionEntry entry : directEntries) {
+                    if (entry == null || entry.granteeName().isBlank() || entry.accessMask() == 0) {
+                        continue;
+                    }
+                    AccessPermission perm = Factory.AccessPermission.createInstance();
+                    perm.set_GranteeName(entry.granteeName());
+                    boolean isDeny = "DENY".equalsIgnoreCase(entry.accessType());
+                    perm.set_AccessType(isDeny ? AccessType.DENY : AccessType.ALLOW);
+                    perm.set_AccessMask(entry.accessMask());
+                    perm.set_InheritableDepth(isFolder ? entry.inheritableDepth() : 0);
+                    updated.add(perm);
+                    if (isDeny) {
+                        savedDeny++;
+                    } else {
+                        savedAllow++;
+                    }
+                }
+            }
+
+            if (obj instanceof Folder folder) {
+                folder.set_InheritParentPermissions(inheritParentPermissions);
+                folder.set_Permissions(updated);
+                folder.save(RefreshMode.REFRESH);
+            } else if (obj instanceof Document doc) {
+                doc.set_Permissions(updated);
+                doc.save(RefreshMode.REFRESH);
+            }
+
+            JsonObject inspection = buildInspectionPayload(obj, path.value());
+            inspection.put("ok", true)
+                    .put("savedAllowEntries", savedAllow)
+                    .put("savedDenyEntries", savedDeny);
+            return inspection;
+        });
+    }
+
+    @Override
+    public JsonObject linkDocumentsToSecurityFolder(
+            GatewayPrincipal principal,
+            DavPath folderPath,
+            boolean recursive,
+            boolean dryRun
+    ) {
+        return bridge.execute(principal, os -> {
+            Folder rootFolder = Factory.Folder.fetchInstance(os, folderPath.value(), null);
+            List<Folder> foldersToProcess = new ArrayList<>();
+            foldersToProcess.add(rootFolder);
+
+            boolean truncatedFolders = false;
+            if (recursive) {
+                SearchSQL sql = new SearchSQL();
+                if (folderPath.isRoot()) {
+                    sql.setQueryString("SELECT This, Id, PathName FROM Folder");
+                } else {
+                    sql.setQueryString("SELECT This, Id, PathName FROM Folder WHERE This INSUBFOLDER '"
+                            + escapeSqlLiteral(folderPath.value()) + "'");
+                }
+                PropertyFilter folderPf = new PropertyFilter();
+                folderPf.setMaxRecursion(2);
+                folderPf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.ID, null));
+                folderPf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.PATH_NAME, null));
+                folderPf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.CONTAINED_DOCUMENTS, null));
+                SearchScope scope = new SearchScope(os);
+                IndependentObjectSet set = scope.fetchObjects(sql, 200, folderPf, Boolean.TRUE);
+                Iterator<?> it = set.iterator();
+                while (it.hasNext()) {
+                    if (foldersToProcess.size() >= 500) {
+                        truncatedFolders = true;
+                        break;
+                    }
+                    Object item = it.next();
+                    if (item instanceof Folder sub && !sub.get_Id().equals(rootFolder.get_Id())) {
+                        foldersToProcess.add(sub);
+                    }
+                }
+            }
+
+            PropertyFilter docPf = new PropertyFilter();
+            docPf.setMaxRecursion(2);
+            docPf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.ID, null));
+            docPf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.NAME, null));
+            docPf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, "DocumentTitle", null));
+            docPf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.PATH_NAME, null));
+            docPf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.SECURITY_FOLDER, null));
+
+            int totalDocs = 0;
+            int alreadyLinked = 0;
+            int needsLinking = 0;
+            int linkedNow = 0;
+            int errorCount = 0;
+            JsonArray samples = new JsonArray();
+            JsonArray errors = new JsonArray();
+
+            for (Folder folder : foldersToProcess) {
+                Folder hydratedFolder = Factory.Folder.fetchInstance(os, folder.get_Id(), null);
+                String currentPath = safeNonBlank(hydratedFolder.get_PathName(), folderPath.value());
+                ReferentialContainmentRelationshipSet containees = hydratedFolder.get_Containees();
+                if (containees == null) {
+                    continue;
+                }
+                Iterator<?> docIt = containees.iterator();
+                while (docIt.hasNext()) {
+                    Object r = docIt.next();
+                    if (!(r instanceof ReferentialContainmentRelationship rcr)) {
+                        continue;
+                    }
+                    IndependentObject head = rcr.get_Head();
+                    if (!(head instanceof Document doc)) {
+                        continue;
+                    }
+                    totalDocs++;
+                    try {
+                        Document hydrated = Factory.Document.fetchInstance(os, doc.get_Id(), docPf);
+                        Folder secFolder = hydrated.get_SecurityFolder();
+                        boolean linkedToThis = secFolder != null && secFolder.get_Id().equals(hydratedFolder.get_Id());
+                        if (linkedToThis) {
+                            alreadyLinked++;
+                            continue;
+                        }
+                        needsLinking++;
+                        String title = safeNonBlank(rcr.get_ContainmentName(),
+                                safeNonBlank(hydrated.get_Name(), String.valueOf(hydrated.get_Id())));
+                        if (samples.size() < 25) {
+                            samples.add(new JsonObject()
+                                    .put("folderPath", currentPath)
+                                    .put("documentName", title)
+                                    .put("previousSecurityFolder",
+                                            secFolder == null ? null : safeNonBlank(secFolder.get_PathName(), secFolder.get_Id().toString())));
+                        }
+                        if (!dryRun) {
+                            hydrated.set_SecurityFolder(hydratedFolder);
+                            hydrated.save(RefreshMode.NO_REFRESH);
+                            linkedNow++;
+                        }
+                    } catch (Exception e) {
+                        errorCount++;
+                        if (errors.size() < 15) {
+                            errors.add(currentPath + ": " + e.getMessage());
+                        }
+                    }
+                }
+            }
+
             return new JsonObject()
+                    .put("ok", true)
                     .put("backend", backendName())
-                    .put("path", path.value())
-                    .put("objectType", isFolder ? "Folder" : "Document")
-                    .put("permissions", serializePermissions(perms, isFolder));
+                    .put("path", folderPath.value())
+                    .put("recursive", recursive)
+                    .put("dryRun", dryRun)
+                    .put("foldersScanned", foldersToProcess.size())
+                    .put("truncatedFolders", truncatedFolders)
+                    .put("totalDocuments", totalDocs)
+                    .put("alreadyLinked", alreadyLinked)
+                    .put("needsLinking", needsLinking)
+                    .put("linkedNow", linkedNow)
+                    .put("errorCount", errorCount)
+                    .put("samples", samples)
+                    .put("errors", errors);
+        });
+    }
+
+    @Override
+    public JsonObject scanSubtreeNativeAcls(GatewayPrincipal principal, DavPath rootPath, int maxFolders) {
+        int cap = Math.max(1, Math.min(maxFolders <= 0 ? 500 : maxFolders, 2000));
+        return bridge.execute(principal, os -> {
+            PropertyFilter pf = new PropertyFilter();
+            pf.setMaxRecursion(2);
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.ID, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.PATH_NAME, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.INHERIT_PARENT_PERMISSIONS, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.PERMISSIONS, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.OWNER, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.CREATOR, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.ACCESS_MASK, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.GRANTEE_NAME, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.GRANTEE_TYPE, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.ACCESS_TYPE, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.PERMISSION_SOURCE, null));
+            pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.INHERITABLE_DEPTH, null));
+
+            Map<String, Folder> scanned = new LinkedHashMap<>();
+            Folder rootFolder = Factory.Folder.fetchInstance(os, rootPath.value(), pf);
+            scanned.put(DavPath.of(safeNonBlank(rootFolder.get_PathName(), rootPath.value())).value(), rootFolder);
+
+            boolean truncated = false;
+            SearchSQL sql = new SearchSQL();
+            if (rootPath.isRoot()) {
+                sql.setQueryString("SELECT This, Id, PathName, InheritParentPermissions, Permissions, Owner, Creator FROM Folder");
+            } else {
+                sql.setQueryString("SELECT This, Id, PathName, InheritParentPermissions, Permissions, Owner, Creator FROM Folder "
+                        + "WHERE This INSUBFOLDER '" + escapeSqlLiteral(rootPath.value()) + "'");
+            }
+            SearchScope scope = new SearchScope(os);
+            IndependentObjectSet set = scope.fetchObjects(sql, 200, pf, Boolean.TRUE);
+            Iterator<?> it = set.iterator();
+            while (it.hasNext()) {
+                if (scanned.size() >= cap) {
+                    truncated = true;
+                    break;
+                }
+                Object item = it.next();
+                if (item instanceof Folder f) {
+                    String p = DavPath.of(safeNonBlank(f.get_PathName(), "/")).value();
+                    scanned.putIfAbsent(p, f);
+                }
+            }
+
+            JsonArray foldersArr = new JsonArray();
+            Map<String, Set<String>> groupFolders = new LinkedHashMap<>();
+            int customAclFolders = 0;
+            int brokenInheritanceFolders = 0;
+
+            for (Map.Entry<String, Folder> entry : scanned.entrySet()) {
+                String folderPath = entry.getKey();
+                Folder f = entry.getValue();
+                boolean inherit = !Boolean.FALSE.equals(f.get_InheritParentPermissions());
+                JsonArray perms = serializePermissions(f.get_Permissions(), true);
+                int directCount = 0;
+                int inheritedCount = 0;
+                Set<String> directGrantees = new LinkedHashSet<>();
+
+                for (int i = 0; i < perms.size(); i++) {
+                    JsonObject p = perms.getJsonObject(i);
+                    String cat = p.getString("sourceCategory", "DIRECT");
+                    String g = p.getString("granteeName", "");
+                    if ("DIRECT".equals(cat)) {
+                        directCount++;
+                        if (!g.isBlank()) {
+                            directGrantees.add(g);
+                            groupFolders.computeIfAbsent(g, k -> new LinkedHashSet<>()).add(folderPath);
+                        }
+                    } else if ("INHERITED".equals(cat)) {
+                        inheritedCount++;
+                    }
+                }
+
+                boolean hasCustom = !inherit || directCount > 0;
+                if (hasCustom) {
+                    customAclFolders++;
+                }
+                if (!inherit) {
+                    brokenInheritanceFolders++;
+                }
+
+                foldersArr.add(new JsonObject()
+                        .put("path", folderPath)
+                        .put("inheritParentPermissions", inherit)
+                        .put("directCount", directCount)
+                        .put("inheritedCount", inheritedCount)
+                        .put("hasCustomAcl", hasCustom)
+                        .put("directGrantees", new JsonArray(List.copyOf(directGrantees)))
+                        .put("owner", safeNonBlank(f.get_Owner(), ""))
+                        .put("creator", safeNonBlank(f.get_Creator(), ""))
+                        .put("permissions", perms));
+            }
+
+            JsonObject groupUsage = new JsonObject();
+            for (Map.Entry<String, Set<String>> ge : groupFolders.entrySet()) {
+                groupUsage.put(ge.getKey(), new JsonArray(List.copyOf(ge.getValue())));
+            }
+
+            return new JsonObject()
+                    .put("ok", true)
+                    .put("backend", backendName())
+                    .put("rootPath", rootPath.value())
+                    .put("scannedFolderCount", foldersArr.size())
+                    .put("customAclFolderCount", customAclFolders)
+                    .put("brokenInheritanceCount", brokenInheritanceFolders)
+                    .put("truncated", truncated)
+                    .put("folders", foldersArr)
+                    .put("groupUsage", groupUsage);
         });
     }
 
@@ -98,12 +406,18 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             AccessPermissionList updated = Factory.AccessPermission.createList();
 
             // Preserve inherited/system permissions unless inheritance is explicitly broken
-            if (existing != null && nodeAcl.inheritFromParent()) {
+            if (existing != null) {
                 Iterator<?> it = existing.iterator();
                 while (it.hasNext()) {
                     Object item = it.next();
-                    if (item instanceof AccessPermission perm
-                            && perm.get_PermissionSource() != PermissionSource.SOURCE_DIRECT) {
+                    if (item instanceof AccessPermission perm) {
+                        PermissionSource src = perm.get_PermissionSource();
+                        if (src == PermissionSource.SOURCE_DIRECT) {
+                            continue;
+                        }
+                        if (!nodeAcl.inheritFromParent() && src == PermissionSource.SOURCE_PARENT) {
+                            continue;
+                        }
                         updated.add(perm);
                     }
                 }
@@ -159,6 +473,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             }
 
             if (obj instanceof Folder folder) {
+                folder.set_InheritParentPermissions(nodeAcl.inheritFromParent());
                 folder.set_Permissions(updated);
                 folder.save(RefreshMode.REFRESH);
             } else if (obj instanceof Document doc) {
@@ -344,6 +659,48 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             LOG.warnf("FileNet user group-membership lookup failed (user='%s'): %s", target, e.getMessage());
             return List.of();
         }
+    }
+
+    private JsonObject buildInspectionPayload(IndependentObject obj, String path) {
+        boolean isFolder = obj instanceof Folder;
+        AccessPermissionList perms = extractPermissions(obj);
+        boolean inheritParent = true;
+        String owner = "";
+        String creator = "";
+        String securityFolderPath = null;
+        if (obj instanceof Folder folder) {
+            inheritParent = !Boolean.FALSE.equals(folder.get_InheritParentPermissions());
+            owner = safeNonBlank(folder.get_Owner(), "");
+            creator = safeNonBlank(folder.get_Creator(), "");
+        } else if (obj instanceof Document doc) {
+            owner = safeNonBlank(doc.get_Owner(), "");
+            creator = safeNonBlank(doc.get_Creator(), "");
+            try {
+                Folder sf = doc.get_SecurityFolder();
+                if (sf != null) {
+                    securityFolderPath = safeNonBlank(sf.get_PathName(), sf.get_Id().toString());
+                } else {
+                    inheritParent = false;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        JsonObject out = new JsonObject()
+                .put("backend", backendName())
+                .put("path", path)
+                .put("objectType", isFolder ? "Folder" : "Document")
+                .put("inheritParentPermissions", inheritParent)
+                .put("owner", owner)
+                .put("creator", creator)
+                .put("permissions", serializePermissions(perms, isFolder));
+        if (securityFolderPath != null) {
+            out.put("securityFolderPath", securityFolderPath);
+        }
+        return out;
+    }
+
+    private static String escapeSqlLiteral(String raw) {
+        return raw == null ? "" : raw.replace("'", "''");
     }
 
     private static String safeNonBlank(String primary, String fallback) {

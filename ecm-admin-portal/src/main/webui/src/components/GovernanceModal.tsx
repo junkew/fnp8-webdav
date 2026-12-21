@@ -365,9 +365,15 @@ export function GovernanceModal({
                   </div>
                   <div className="kpi-card">
                     <div className="kpi-value" style={{ color: '#2563eb' }}>
-                      {auditData.totalLocalAssignments}
+                      {auditData.nativeSourceOfTruth
+                        ? auditData.scannedFolderCount ?? auditData.nodes.length
+                        : auditData.totalLocalAssignments ?? 0}
                     </div>
-                    <div className="kpi-label">Lokale ACL-toewijzingen</div>
+                    <div className="kpi-label">
+                      {auditData.nativeSourceOfTruth
+                        ? '🏛️ FileNet mappen gescand'
+                        : 'Lokale ACL-toewijzingen'}
+                    </div>
                   </div>
                 </div>
                 <table className="compact-table">
@@ -375,35 +381,50 @@ export function GovernanceModal({
                     <tr>
                       <th>Mappad</th>
                       <th>Overerving</th>
-                      <th>Lokale toewijzingen</th>
-                      <th>Gewijzigd door</th>
+                      <th>Directe rechten</th>
+                      <th>{auditData.nativeSourceOfTruth ? 'Owner' : 'Gewijzigd door'}</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {auditData.nodes.map((n) => (
-                      <tr key={n.path}>
-                        <td>
-                          <button
-                            className="path-chip"
-                            onClick={() => {
-                              onOpenFolder(n.path);
-                              onClose();
-                            }}
-                          >
-                            📁 {n.path}
-                          </button>
-                        </td>
-                        <td>{n.inheritFromParent ? '🔗 Erft + extra' : '✂️ Doorbroken'}</td>
-                        <td>
-                          {n.localAssignments.map((a, i) => (
-                            <span key={i} className="source-chip">
-                              {a.granteeType === 'GROUP' ? '👥' : '👤'} {a.grantee} ({a.roleId})
-                            </span>
-                          ))}
-                        </td>
-                        <td className="muted">{n.updatedBy}</td>
-                      </tr>
-                    ))}
+                    {auditData.nodes
+                      .filter((n) => !auditData.nativeSourceOfTruth || n.hasCustomAcl)
+                      .map((n) => {
+                        const inherits = auditData.nativeSourceOfTruth
+                          ? n.inheritParentPermissions !== false
+                          : n.inheritFromParent !== false;
+                        return (
+                          <tr key={n.path}>
+                            <td>
+                              <button
+                                className="path-chip"
+                                onClick={() => {
+                                  onOpenFolder(n.path);
+                                  onClose();
+                                }}
+                              >
+                                📁 {n.path}
+                              </button>
+                            </td>
+                            <td>{inherits ? '🔗 Erft + extra' : '✂️ Doorbroken'}</td>
+                            <td>
+                              {auditData.nativeSourceOfTruth
+                                ? (n.directGrantees || []).map((g, i) => (
+                                    <span key={i} className="source-chip ldap">
+                                      🏛️ {g}
+                                    </span>
+                                  ))
+                                : (n.localAssignments || []).map((a, i) => (
+                                    <span key={i} className="source-chip">
+                                      {a.granteeType === 'GROUP' ? '👥' : '👤'} {a.grantee} ({a.roleId})
+                                    </span>
+                                  ))}
+                            </td>
+                            <td className="muted">
+                              {auditData.nativeSourceOfTruth ? n.owner || '—' : n.updatedBy || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     {auditData.nodes.length === 0 && (
                       <tr>
                         <td colSpan={4} className="muted">
