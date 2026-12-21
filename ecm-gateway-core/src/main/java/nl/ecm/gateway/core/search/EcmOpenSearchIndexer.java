@@ -181,6 +181,44 @@ public class EcmOpenSearchIndexer {
         virtualThreads.execute(() -> openSearch.deleteByPath(path));
     }
 
+    /**
+     * Asynchronously indexes a single file or entire folder subtree (used after WebDAV {@code COPY}).
+     */
+    public void indexTreeAsync(GatewayPrincipal principal, DavPath rootPath) {
+        if (!openSearch.isEnabled() || rootPath == null || rootPath.isRoot()) {
+            return;
+        }
+        virtualThreads.execute(() -> {
+            try {
+                reindexTree(principal, rootPath);
+            } catch (Exception e) {
+                LOG.debugf("Async OpenSearch subtree index skipped for %s: %s", rootPath, e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Asynchronously removes the old path (and any subtree entries) and re-indexes the moved
+     * destination (used after WebDAV {@code MOVE} / folder rename).
+     */
+    public void moveNodeAsync(GatewayPrincipal principal, DavPath source, DavPath destination) {
+        if (!openSearch.isEnabled() || source == null || destination == null) {
+            return;
+        }
+        virtualThreads.execute(() -> {
+            try {
+                if (!source.isRoot()) {
+                    openSearch.deleteByPath(source);
+                }
+                if (!destination.isRoot()) {
+                    reindexTree(principal, destination);
+                }
+            } catch (Exception e) {
+                LOG.debugf("Async OpenSearch move sync skipped (%s -> %s): %s", source, destination, e.getMessage());
+            }
+        });
+    }
+
     private boolean indexSingleNode(
             GatewayPrincipal principal,
             FilteringDavRepository repo,

@@ -69,7 +69,10 @@ public class PortalGatewayProxy {
                     .putHeader("X-Content-Type-Options", "nosniff")
                     .putHeader("X-Frame-Options", "DENY")
                     .putHeader("Referrer-Policy", "no-referrer")
-                    .putHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+                    .putHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+                    .putHeader("Content-Security-Policy",
+                            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                    + "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'");
             if (ctx.request().isSSL()) {
                 ctx.response().putHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
             }
@@ -86,6 +89,16 @@ public class PortalGatewayProxy {
                     .putHeader("Content-Type", "application/json; charset=utf-8")
                     .end(health.encode());
         });
+
+        router.get("/portal/oidc/login").order(10).handler(ctx -> ctx.response()
+                .setStatusCode(302)
+                .putHeader("Location", normalizedGatewayUrl() + "/wopi/oidc/login?returnTo=portal")
+                .end());
+
+        router.get("/portal/oidc/logout").order(10).handler(ctx -> ctx.response()
+                .setStatusCode(302)
+                .putHeader("Location", normalizedGatewayUrl() + "/wopi/oidc/logout")
+                .end());
 
         router.route("/api/v1/*").order(20).handler(this::proxyToGateway);
 

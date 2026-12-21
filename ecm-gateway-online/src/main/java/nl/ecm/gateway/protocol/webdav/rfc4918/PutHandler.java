@@ -1,7 +1,6 @@
 package nl.ecm.gateway.protocol.webdav.rfc4918;
 
 import java.io.InputStream;
-import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -10,13 +9,14 @@ import io.vertx.core.http.HttpMethod;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavDocument;
-import nl.ecm.gateway.core.domain.DavNode;
 import nl.ecm.gateway.core.domain.VersioningPolicy;
 import nl.ecm.gateway.core.port.DavLock;
 import nl.ecm.gateway.core.port.LockManager;
+import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.protocol.webdav.DavContext;
 import nl.ecm.gateway.protocol.webdav.MsDavExtEnvelopeUnwrapper;
 import nl.ecm.gateway.protocol.webdav.WebDavMethodHandler;
+import nl.ecm.gateway.protocol.webdav.WebDavRouterRegistrar;
 
 /**
  * RFC 4918 §9.7 {@code PUT} with streamed upload body, lock enforcement, MS-WDVME
@@ -51,11 +51,11 @@ public class PutHandler implements WebDavMethodHandler {
         lockManager.assertUnlockedOrTokenValid(ctx.path(), lockTokens);
         lockManager.assertUnlockedOrTokenValid(ctx.path().parent(), lockTokens);
 
-        Optional<DavNode> existing = ctx.repository().find(ctx.principal(), ctx.path());
+        boolean knownExisting = !lockTokens.isEmpty() && !lockManager.activeLocksFor(ctx.path()).isEmpty();
         String contentType = ctx.header("Content-Type");
         long length = ctx.requestBodyLength();
 
-        DavDocument saved;
+        FilteringDavRepository.PutOutcome outcome;
         long effectiveLength = length;
         try (InputStream rawBody = ctx.openRequestBodyStream()) {
             InputStream effectiveBody = rawBody;
@@ -66,21 +66,42 @@ public class PutHandler implements WebDavMethodHandler {
                 effectiveLength = unwrapped.contentLength();
                 effectiveContentType = null;
             }
-            saved = ctx.repository().putDocument(
-                    ctx.principal(),
-                    ctx.path(),
-                    effectiveBody,
-                    effectiveLength,
-                    effectiveContentType,
-                    ctx.submittedLockToken().orElse(null)
-            );
+            if (ctx.repository() instanceof FilteringDavRepository fRepo) {
+                outcome = fRepo.putDocumentWithOutcome(
+                        ctx.principal(),
+                        ctx.path(),
+                        effectiveBody,
+                        effectiveLength,
+                        effectiveContentType,
+                        ctx.submittedLockToken().orElse(null),
+                        knownExisting
+                );
+            } else {
+                boolean created = !knownExisting && ctx.repository().find(ctx.principal(), ctx.path()).isEmpty();
+                DavDocument doc = ctx.repository().putDocument(
+                        ctx.principal(),
+                        ctx.path(),
+                        effectiveBody,
+                        effectiveLength,
+                        effectiveContentType,
+                        ctx.submittedLockToken().orElse(null)
+                );
+                outcome = new FilteringDavRepository.PutOutcome(doc, created);
+            }
+        }
+
+        DavDocument saved = outcome.document();
+        if (effectiveLength == 0 && outcome.created()) {
+            // Skip redundant OpenSearch indexing for Windows MiniRedir's 0-byte placeholder PUT;
+            // the actual content PUT immediately following will index the document cleanly once.
+            ctx.routingContext().put(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
         }
 
         if (effectiveLength > 0 && !lockTokens.isEmpty()) {
             lockManager.markModified(ctx.path(), lockTokens);
         }
 
-        int status = existing.isPresent() ? 204 : 201;
+        int status = outcome.created() ? 201 : 204;
         var res = ctx.response()
                 .setStatusCode(status)
                 .putHeader("ETag", saved.etag());

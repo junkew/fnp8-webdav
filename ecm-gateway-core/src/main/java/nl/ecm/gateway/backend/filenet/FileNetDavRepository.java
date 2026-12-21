@@ -394,6 +394,26 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
             List<DavPropertyUpdate> updates
     ) {
         requireWritable();
+        boolean hasFileNetProp = false;
+        for (DavPropertyUpdate u : updates) {
+            String ns = u.name().namespaceUri();
+            if (FileNetNodeMapper.FILENET_NAMESPACE.equals(ns)
+                    || FolderWritePolicy.POLICY_NAMESPACE.equals(ns)) {
+                hasFileNetProp = true;
+                break;
+            }
+        }
+        if (!hasFileNetProp) {
+            Map<DavPropertyName, Integer> results = new LinkedHashMap<>();
+            for (DavPropertyUpdate u : updates) {
+                if (config.webdav().msWdvmeEnabled() && WIN32_NS.equals(u.name().namespaceUri())) {
+                    results.put(u.name(), 200);
+                } else {
+                    results.put(u.name(), 403);
+                }
+            }
+            return results;
+        }
         return bridge.execute(principal, os -> {
             IndependentObject target = resolveFolderOrDocumentOrThrow(os, path);
             Properties props = target.getProperties();

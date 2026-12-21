@@ -5,10 +5,11 @@ import java.util.Set;
 import io.vertx.core.http.HttpMethod;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.port.LockManager;
 import nl.ecm.gateway.protocol.webdav.DavContext;
 import nl.ecm.gateway.protocol.webdav.WebDavMethodHandler;
-import nl.ecm.gateway.core.port.LockManager;
-import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.protocol.webdav.WebDavRouterRegistrar;
 
 /**
  * RFC 4918 §9.9 {@code MOVE}.
@@ -42,6 +43,7 @@ public class MoveHandler implements WebDavMethodHandler {
         boolean existed = ctx.repository().find(ctx.principal(), dest).isPresent();
         ctx.repository().move(ctx.principal(), ctx.path(), dest, overwrite);
         tokens.forEach(t -> lockManager.unlock(ctx.path(), t));
+        ctx.routingContext().put(WebDavRouterRegistrar.CTX_DESTINATION_PATH, dest);
         ctx.sendStatus(existed ? 204 : 201);
     }
 }

@@ -79,18 +79,27 @@ public class RateLimitAndAbuseFilter {
         String remoteIp = resolveClientIp(ctx, config.security().trustForwardedHeaders());
         ctx.put(CTX_REMOTE_IP, remoteIp);
 
-        // Observe 401/403 outcomes before headers flush for brute-force / authorization-failure spike alerting
+        // Observe 401/403 outcomes before headers flush for brute-force / authorization-failure spike alerting.
+        // Skip unauthenticated RFC 9110 auth challenges (401 with WWW-Authenticate and no Authorization header),
+        // which WebDAV clients such as Windows MiniRedir legitimately emit on every HEAD probe during bulk uploads.
         ctx.addHeadersEndHandler(v -> {
             int status = ctx.response().getStatusCode();
             if (status == 401 || status == 403) {
                 String user = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME);
-                alertEmitter.recordAuthOrAccessFailure(
-                        remoteIp,
-                        user,
-                        ctx.request().method().name(),
-                        path,
-                        status
-                );
+                String authHeader = ctx.request().getHeader("Authorization");
+                boolean unauthenticatedChallenge = status == 401
+                        && (authHeader == null || authHeader.isBlank())
+                        && user == null
+                        && ctx.response().headers().contains("WWW-Authenticate");
+                if (!unauthenticatedChallenge) {
+                    alertEmitter.recordAuthOrAccessFailure(
+                            remoteIp,
+                            user,
+                            ctx.request().method().name(),
+                            path,
+                            status
+                    );
+                }
             }
         });
 

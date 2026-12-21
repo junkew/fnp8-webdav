@@ -326,6 +326,75 @@ public class FileSystemAppStateStore implements AppStateStore {
         }
     }
 
+    @Override
+    public List<DepartmentScope> listDepartmentScopes() {
+        lock.readLock().lock();
+        try {
+            List<DepartmentScope> list = new ArrayList<>(readScopesInternal().values());
+            list.sort(Comparator.comparing(s -> s.label().toLowerCase(Locale.ROOT)));
+            return List.copyOf(list);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public DepartmentScope saveDepartmentScope(DepartmentScope scope) {
+        lock.writeLock().lock();
+        try {
+            Map<String, DepartmentScope> scopes = readScopesInternal();
+            scopes.put(scope.scopeId(), scope);
+            writeScopesInternal(scopes);
+            return scope;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public boolean deleteDepartmentScope(String scopeId) {
+        if (scopeId == null || scopeId.isBlank()) {
+            return false;
+        }
+        lock.writeLock().lock();
+        try {
+            Map<String, DepartmentScope> scopes = readScopesInternal();
+            if (scopes.remove(scopeId.trim().toLowerCase(Locale.ROOT)) != null
+                    || scopes.remove(scopeId.trim()) != null) {
+                writeScopesInternal(scopes);
+                return true;
+            }
+            return false;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private Map<String, DepartmentScope> readScopesInternal() {
+        Path file = rootDir().resolve("scopes.json");
+        Map<String, DepartmentScope> map = new LinkedHashMap<>();
+        if (!Files.isRegularFile(file)) {
+            return map;
+        }
+        JsonArray arr = readJsonArray(file);
+        for (int i = 0; i < arr.size(); i++) {
+            JsonObject obj = arr.getJsonObject(i);
+            if (obj != null) {
+                DepartmentScope s = DepartmentScope.fromJson(obj);
+                map.put(s.scopeId(), s);
+            }
+        }
+        return map;
+    }
+
+    private void writeScopesInternal(Map<String, DepartmentScope> scopes) {
+        JsonArray arr = new JsonArray();
+        for (DepartmentScope s : scopes.values()) {
+            arr.add(s.toJson());
+        }
+        writeAtomic(rootDir().resolve("scopes.json"), arr.encodePrettily());
+    }
+
     private Map<String, Map<String, String>> readNodeMetadataInternal() {
         Path file = rootDir().resolve("node-metadata.json");
         Map<String, Map<String, String>> map = new LinkedHashMap<>();

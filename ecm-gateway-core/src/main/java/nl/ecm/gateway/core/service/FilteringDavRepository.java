@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import nl.ecm.gateway.core.convention.ShortLivedPathAliasCache;
 import nl.ecm.gateway.core.convention.WindowsNameValidator;
@@ -39,6 +40,14 @@ import org.jboss.logging.Logger;
 public final class FilteringDavRepository implements DavRepository, DavVersionRepository {
 
     private static final Logger LOG = Logger.getLogger(FilteringDavRepository.class);
+    private static final long FOLDER_CACHE_TTL_MS = 5_000L;
+    private static final int MAX_FOLDER_CACHE_ENTRIES = 512;
+
+    public record PutOutcome(DavDocument document, boolean created) {
+    }
+
+    public record CachedFolder(DavCollection collection, long expiresAtMillis) {
+    }
 
     private final DavRepository delegate;
     private final List<NodeVisibilityPolicy> visibilityPolicies;
@@ -47,6 +56,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
     private final List<MetadataEnricher> metadataEnrichers;
     private final ShortLivedPathAliasCache aliasCache;
     private final AppStateStore metadataOverlayStore;
+    private final ConcurrentHashMap<String, CachedFolder> folderCache;
 
     public FilteringDavRepository(DavRepository delegate, List<NodeVisibilityPolicy> visibilityPolicies) {
         this(delegate, visibilityPolicies, List.of(), List.of(), List.of(), null, null);
@@ -80,6 +90,19 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             ShortLivedPathAliasCache aliasCache,
             AppStateStore metadataOverlayStore
     ) {
+        this(delegate, visibilityPolicies, writePolicies, namingRules, metadataEnrichers, aliasCache, metadataOverlayStore, null);
+    }
+
+    public FilteringDavRepository(
+            DavRepository delegate,
+            List<NodeVisibilityPolicy> visibilityPolicies,
+            List<NodeWritePolicy> writePolicies,
+            List<NamingConventionRule> namingRules,
+            List<MetadataEnricher> metadataEnrichers,
+            ShortLivedPathAliasCache aliasCache,
+            AppStateStore metadataOverlayStore,
+            ConcurrentHashMap<String, CachedFolder> sharedFolderCache
+    ) {
         this.delegate = delegate;
         this.visibilityPolicies = List.copyOf(visibilityPolicies);
         this.writePolicies = List.copyOf(writePolicies);
@@ -87,6 +110,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         this.metadataEnrichers = List.copyOf(metadataEnrichers);
         this.aliasCache = aliasCache;
         this.metadataOverlayStore = metadataOverlayStore;
+        this.folderCache = sharedFolderCache;
     }
 
     public DavRepository unwrap() {
@@ -267,12 +291,27 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             String contentType,
             String heldLockToken
     ) {
+        return putDocumentWithOutcome(
+                principal, documentPath, content, contentLength, contentType, heldLockToken, false
+        ).document();
+    }
+
+    public PutOutcome putDocumentWithOutcome(
+            GatewayPrincipal principal,
+            DavPath documentPath,
+            InputStream content,
+            long contentLength,
+            String contentType,
+            String heldLockToken,
+            boolean knownExisting
+    ) {
         if (isSilentJunkPath(documentPath)) {
             Instant now = Instant.now();
-            return new DavDocument(
+            DavDocument ignored = new DavDocument(
                     documentPath, "ignored", documentPath.name(), "application/octet-stream",
                     0L, now, now, "\"ignored\"", "0.0", false, Map.of()
             );
+            return new PutOutcome(ignored, !knownExisting);
         }
         if (!isPathVisible(principal, documentPath)) {
             throw DavException.forbidden("Access denied to hidden path: " + documentPath);
@@ -305,7 +344,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             throw DavException.forbidden("Access denied to target path: " + targetPath);
         }
 
-        boolean creatingNew = delegate.find(principal, targetPath).isEmpty();
+        boolean creatingNew = !knownExisting && delegate.find(principal, targetPath).isEmpty();
         if (creatingNew) {
             enforceCreateFile(principal, targetPath, contentType);
         }
@@ -315,22 +354,26 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             registerAlias(documentPath, targetPath);
             LOG.infof("Applied file convention on PUT: '%s' -> '%s' (%s)",
                     documentPath.value(), targetPath.value(), fileMatch.get().summary());
-            return delegate.find(principal, targetPath)
+            DavDocument refreshed = delegate.find(principal, targetPath)
                     .filter(DavDocument.class::isInstance)
                     .map(DavDocument.class::cast)
                     .orElse(saved);
+            return new PutOutcome(refreshed, creatingNew);
         }
         if (!documentPath.equals(targetPath)) {
             registerAlias(documentPath, targetPath);
         }
         if (creatingNew) {
-            applyInheritedMetadata(principal, targetPath, false, Map.of());
-            return delegate.find(principal, targetPath)
-                    .filter(DavDocument.class::isInstance)
-                    .map(DavDocument.class::cast)
-                    .orElse(saved);
+            boolean inheritedApplied = applyInheritedMetadata(principal, targetPath, false, Map.of());
+            if (inheritedApplied) {
+                DavDocument refreshed = delegate.find(principal, targetPath)
+                        .filter(DavDocument.class::isInstance)
+                        .map(DavDocument.class::cast)
+                        .orElse(saved);
+                return new PutOutcome(refreshed, true);
+            }
         }
-        return saved;
+        return new PutOutcome(saved, creatingNew);
     }
 
     @Override
@@ -362,21 +405,35 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         enforceCreateFolder(principal, targetPath);
 
         DavCollection created = delegate.createCollection(principal, targetPath);
+        invalidateFolderCache(targetPath);
+        boolean metadataUpdated = false;
         if (match.isPresent()) {
             applyConventionToFolder(principal, targetPath, match.get());
             registerAlias(collectionPath, targetPath);
+            metadataUpdated = true;
             LOG.infof("Applied folder convention on MKCOL: '%s' -> '%s' (%s)",
                     collectionPath.value(), targetPath.value(), match.get().summary());
         } else {
             if (!collectionPath.equals(targetPath)) {
                 registerAlias(collectionPath, targetPath);
             }
-            applyInheritedMetadata(principal, targetPath, true, Map.of());
+            metadataUpdated = applyInheritedMetadata(principal, targetPath, true, Map.of());
         }
-        return delegate.find(principal, targetPath)
-                .filter(DavCollection.class::isInstance)
-                .map(DavCollection.class::cast)
-                .orElse(created);
+        if (metadataUpdated) {
+            DavCollection refreshed = delegate.find(principal, targetPath)
+                    .map(this::mergeOverlay)
+                    .filter(DavCollection.class::isInstance)
+                    .map(DavCollection.class::cast)
+                    .orElse(created);
+            putFolderCache(principal, targetPath, refreshed);
+            return refreshed;
+        }
+        DavNode merged = mergeOverlay(created);
+        if (merged instanceof DavCollection col) {
+            putFolderCache(principal, targetPath, col);
+            return col;
+        }
+        return created;
     }
 
     @Override
@@ -407,6 +464,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             delegate.delete(principal, path);
             deleteOverlay(path);
             invalidateCanonicalAlias(path);
+            invalidateFolderCache(path);
             return;
         }
         Optional<DavPath> activeAlias = resolveAlias(path);
@@ -418,10 +476,12 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             delegate.delete(principal, target);
             deleteOverlay(target);
             invalidateCanonicalAlias(target);
+            invalidateFolderCache(target);
             return;
         }
         delegate.delete(principal, path);
         deleteOverlay(path);
+        invalidateFolderCache(path);
     }
 
     @Override
@@ -532,6 +592,8 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
         delegate.move(principal, effectiveSource, targetDest, overwrite);
         invalidateCanonicalAlias(effectiveSource);
+        invalidateFolderCache(effectiveSource);
+        invalidateFolderCache(targetDest);
 
         if (folderMatch.isPresent()) {
             applyConventionToFolder(principal, targetDest, folderMatch.get());
@@ -581,6 +643,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             throw DavException.notFound("Resource not found: " + path);
         }
         persistOverlayUpdates(effectivePath, updates);
+        invalidateFolderCache(effectivePath);
         return delegate.updateProperties(principal, effectivePath, updates);
     }
 
@@ -689,18 +752,18 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         }
     }
 
-    private void applyInheritedMetadata(
+    private boolean applyInheritedMetadata(
             GatewayPrincipal principal,
             DavPath nodePath,
             boolean isCollection,
             Map<DavPropertyName, String> explicitOverrides
     ) {
         if (metadataEnrichers.isEmpty() || nodePath.isRoot()) {
-            return;
+            return false;
         }
         List<DavCollection> ancestors = collectAncestors(principal, nodePath.parent());
         if (ancestors.isEmpty()) {
-            return;
+            return false;
         }
         Map<DavPropertyName, String> merged = new LinkedHashMap<>();
         for (MetadataEnricher enricher : metadataEnrichers) {
@@ -714,7 +777,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             }
         }
         if (merged.isEmpty()) {
-            return;
+            return false;
         }
         List<DavPropertyUpdate> updates = new ArrayList<>();
         for (Map.Entry<DavPropertyName, String> e : merged.entrySet()) {
@@ -726,6 +789,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         } catch (Exception e) {
             LOG.debugf("Skipped persisting inherited metadata on %s: %s", nodePath, e.getMessage());
         }
+        return true;
     }
 
     private List<DavCollection> collectAncestors(GatewayPrincipal principal, DavPath startParent) {
@@ -733,9 +797,9 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         DavPath cursor = startParent;
         int guard = 0;
         while (cursor != null && guard++ < 32) {
-            Optional<DavNode> node = delegate.find(principal, cursor).map(this::mergeOverlay);
-            if (node.isPresent() && node.get() instanceof DavCollection col) {
-                ancestors.add(col);
+            Optional<DavCollection> cached = findFolderCached(principal, cursor);
+            if (cached.isPresent()) {
+                ancestors.add(cached.get());
             }
             if (cursor.isRoot()) {
                 break;
@@ -743,6 +807,52 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             cursor = cursor.parent();
         }
         return ancestors;
+    }
+
+    private Optional<DavCollection> findFolderCached(GatewayPrincipal principal, DavPath folderPath) {
+        if (folderCache != null) {
+            String key = folderCacheKey(principal, folderPath);
+            long now = System.currentTimeMillis();
+            CachedFolder hit = folderCache.get(key);
+            if (hit != null && hit.expiresAtMillis() > now) {
+                return Optional.of(hit.collection());
+            }
+        }
+        Optional<DavCollection> fetched = delegate.find(principal, folderPath)
+                .map(this::mergeOverlay)
+                .filter(DavCollection.class::isInstance)
+                .map(DavCollection.class::cast);
+        fetched.ifPresent(col -> putFolderCache(principal, folderPath, col));
+        return fetched;
+    }
+
+    private void putFolderCache(GatewayPrincipal principal, DavPath folderPath, DavCollection collection) {
+        if (folderCache == null) {
+            return;
+        }
+        if (folderCache.size() > MAX_FOLDER_CACHE_ENTRIES) {
+            long now = System.currentTimeMillis();
+            folderCache.entrySet().removeIf(e -> e.getValue().expiresAtMillis() <= now);
+            if (folderCache.size() > MAX_FOLDER_CACHE_ENTRIES) {
+                folderCache.clear();
+            }
+        }
+        folderCache.put(folderCacheKey(principal, folderPath),
+                new CachedFolder(collection, System.currentTimeMillis() + FOLDER_CACHE_TTL_MS));
+    }
+
+    private void invalidateFolderCache(DavPath path) {
+        if (path == null || folderCache == null || folderCache.isEmpty()) {
+            return;
+        }
+        String suffix = "|" + path.value();
+        String prefix = path.isRoot() ? "|/" : suffix + "/";
+        folderCache.keySet().removeIf(k -> k.endsWith(suffix) || k.contains(prefix));
+    }
+
+    private static String folderCacheKey(GatewayPrincipal principal, DavPath path) {
+        String user = principal != null && principal.userId() != null ? principal.userId() : "anonymous";
+        return user + "|" + path.value();
     }
 
     private void enforceCreateFile(GatewayPrincipal principal, DavPath targetFile, String contentType) {
@@ -782,10 +892,9 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (!isPathVisible(principal, effective)) {
             return Optional.empty();
         }
-        return delegate.find(principal, effective)
-                .map(this::mergeOverlay)
-                .filter(DavNode::isCollection)
-                .filter(node -> isNodeVisible(principal, node));
+        return findFolderCached(principal, effective)
+                .filter(node -> isNodeVisible(principal, node))
+                .map(DavNode.class::cast);
     }
 
     private void persistOverlayUpdates(DavPath path, List<DavPropertyUpdate> updates) {
@@ -1011,7 +1120,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         return false;
     }
 
-    private boolean isVirtualInfoFile(DavPath path) {
+    public boolean isVirtualInfoFile(DavPath path) {
         for (NodeWritePolicy policy : writePolicies) {
             if (policy.isVirtualInfoFile(path)) {
                 return true;

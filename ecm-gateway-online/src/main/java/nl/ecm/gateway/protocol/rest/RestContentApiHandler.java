@@ -578,7 +578,7 @@ public class RestContentApiHandler {
         return DavPath.of(raw);
     }
 
-    private static int parseIntParam(RoutingContext ctx, String name, int def, int min, int max) {
+    static int parseIntParam(RoutingContext ctx, String name, int def, int min, int max) {
         String raw = ctx.request().getParam(name);
         if (raw == null || raw.isBlank()) {
             return def;

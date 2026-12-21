@@ -1,6 +1,6 @@
 services:
   lgtm:
-    image: grafana/otel-lgtm:0.31.0
+    image: grafana/otel-lgtm:0.44.0
     container_name: fnp8-webdav-lgtm
     ports:
       - "3000:3000"   # Grafana UI (admin / admin) -> Explore -> Loki
@@ -9,7 +9,8 @@ services:
     restart: unless-stopped
 
   collabora:
-    image: collabora/code:latest
+    # Pinned CODE release tag (avoid floating :latest for supply-chain safety)
+    image: collabora/code:26.04.7.1.1
     container_name: fnp8-webdav-collabora
     ports:
       - "9980:9980"   # Collabora Online (CODE) WOPI Client

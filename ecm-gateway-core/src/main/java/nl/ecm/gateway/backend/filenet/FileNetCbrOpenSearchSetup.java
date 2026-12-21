@@ -205,7 +205,7 @@ public class FileNetCbrOpenSearchSetup {
             try {
                 SearchScope scope = new SearchScope(os);
                 SearchSQL sql = new SearchSQL(
-                        "SELECT TOP 10 Id, DescriptiveText, JobStatus, SubmittedCount, "
+                        "SELECT TOP 10 Id, DateCreated, DescriptiveText, JobStatus, SubmittedCount, "
                                 + "TimeLastProcessed, TimeAllSubmitted, LastFailureReason "
                                 + "FROM IndexJob ORDER BY DateCreated DESC");
                 IndependentObjectSet jobSet = scope.fetchObjects(sql, 10, null, Boolean.FALSE);
@@ -216,6 +216,7 @@ public class FileNetCbrOpenSearchSetup {
                             Properties jp = job.getProperties();
                             indexJobs.add(new JsonObject()
                                     .put("id", safeString(jp, "Id"))
+                                    .put("dateCreated", safeString(jp, "DateCreated"))
                                     .put("descriptiveText", safeString(jp, "DescriptiveText"))
                                     .put("jobStatus", safeString(jp, "JobStatus"))
                                     .put("submittedCount", safeProp(jp, "SubmittedCount"))

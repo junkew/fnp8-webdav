@@ -1,47 +1,54 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
+import { AsyncDirectoryPicker } from './components/AsyncDirectoryPicker';
+import { FolderAclTab } from './components/FolderAclTab';
+import { GovernanceModal } from './components/GovernanceModal';
+import { GroupsOverviewTab } from './components/GroupsOverviewTab';
+import { RolesCatalogTab } from './components/RolesCatalogTab';
+import { ScopesModal } from './components/ScopesModal';
+import { UserStateTab } from './components/UserStateTab';
 import type {
   AclAssignment,
   CapabilityGroupDef,
-  CapabilityScope,
+  DepartmentScope,
+  DirectoryGroup,
+  DirectoryGroupsResponse,
   EffectivePermissions,
   GatewayInfo,
   NodeAclResponse,
   RoleDefinition,
   SearchResult,
-  TargetFilter,
   TreeNode,
   UserFavorite,
-  UserSubscription,
-  ViewDensity
+  UserSubscription
 } from './types';
 
-type ActiveTab = 'acl' | 'roles' | 'userstate';
+type ActiveTab = 'groups' | 'acl' | 'roles' | 'userstate';
 
 export function App() {
-  const [tab, setTab] = useState<ActiveTab>('acl');
-  const [density, setDensity] = useState<ViewDensity>('groups');
-  const [targetFilter, setTargetFilter] = useState<TargetFilter>('all');
+  const [tab, setTab] = useState<ActiveTab>('groups');
 
   const [info, setInfo] = useState<GatewayInfo | null>(null);
   const [devUser, setDevUser] = useState('');
-  const [groups, setGroups] = useState<CapabilityGroupDef[]>([]);
+  const [capabilityGroups, setCapabilityGroups] = useState<CapabilityGroupDef[]>([]);
   const [roles, setRoles] = useState<RoleDefinition[]>([]);
+  const [directoryGroupsRes, setDirectoryGroupsRes] = useState<DirectoryGroupsResponse | null>(null);
+  const [scopes, setScopes] = useState<DepartmentScope[]>([]);
+  const [activeScopeId, setActiveScopeId] = useState<string>('');
+  const [scopesModalOpen, setScopesModalOpen] = useState(false);
+  const [governanceModalOpen, setGovernanceModalOpen] = useState(false);
+
+  // Lazy-loading folder tree + subtree focus + ACL state
+  const [subtreeRoot, setSubtreeRoot] = useState('/');
   const [tree, setTree] = useState<TreeNode | null>(null);
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set(['/']));
+  const [loadingTreePaths, setLoadingTreePaths] = useState<Set<string>>(() => new Set());
   const [selectedPath, setSelectedPath] = useState('/');
+  const [highlightedGroup, setHighlightedGroup] = useState<{ name: string; paths: string[] } | null>(null);
   const [acl, setAcl] = useState<NodeAclResponse | null>(null);
   const [inheritDraft, setInheritDraft] = useState(false);
   const [localDraft, setLocalDraft] = useState<AclAssignment[]>([]);
-  const [inspectedRoleId, setInspectedRoleId] = useState<string>('editor');
-
-  // New assignment form
-  const [newGrantee, setNewGrantee] = useState('CN=FN_Editors,OU=Groups,O=ISVD');
-  const [newGranteeType, setNewGranteeType] = useState<'GROUP' | 'USER'>('GROUP');
-  const [newRoleId, setNewRoleId] = useState('editor');
-  const [newDenyCap, setNewDenyCap] = useState('');
-
-  // Quick create folder
-  const [newFolderName, setNewFolderName] = useState('');
+  const [newGrantee, setNewGrantee] = useState('');
 
   // Role editor state
   const [editingRole, setEditingRole] = useState<RoleDefinition | null>(null);
@@ -50,10 +57,11 @@ export function App() {
   const [favorites, setFavorites] = useState<UserFavorite[]>([]);
   const [subscriptions, setSubscriptions] = useState<UserSubscription[]>([]);
 
-  // Simulator modal
+  // Simulator modal (with live AD/ISVD User.get_MemberOfGroups lookup!)
   const [simOpen, setSimOpen] = useState(false);
-  const [simUserId, setSimUserId] = useState('zoeker');
-  const [simGroupsText, setSimGroupsText] = useState('CN=GRP_KCC_Frontoffice,OU=Groups,O=ISVD');
+  const [simUserId, setSimUserId] = useState('jdoe');
+  const [simResolveDirectory, setSimResolveDirectory] = useState(true);
+  const [simGroupsText, setSimGroupsText] = useState('');
   const [simResult, setSimResult] = useState<EffectivePermissions | null>(null);
 
   // Instant server-side search
@@ -81,23 +89,38 @@ export function App() {
     return map;
   }, [roles]);
 
-  async function refreshAll(pathToLoad = selectedPath) {
+  const activeScope = useMemo(
+    () => scopes.find((s) => s.scopeId === activeScopeId) || null,
+    [scopes, activeScopeId]
+  );
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!acl) return false;
+    if (inheritDraft !== acl.inheritFromParent) return true;
+    return JSON.stringify(localDraft) !== JSON.stringify(acl.localAssignments);
+  }, [acl, inheritDraft, localDraft]);
+
+  async function refreshAll(pathToLoad = selectedPath, rootForTree = subtreeRoot) {
     try {
       setError(null);
-      const [infoRes, capRes, rolesRes, treeRes, favRes, subRes] = await Promise.all([
+      const [infoRes, capRes, rolesRes, treeRes, favRes, subRes, grpRes, scopesRes] = await Promise.all([
         api.getInfo(),
         api.getCapabilities(),
         api.getRoles(),
-        api.getTree('/', 5),
+        api.getTree(rootForTree || '/', 2),
         api.getFavorites(),
-        api.getSubscriptions()
+        api.getSubscriptions(),
+        api.getDirectoryGroups({ rootPath: rootForTree || '/', limit: 50 }),
+        api.getScopes()
       ]);
       setInfo(infoRes);
-      setGroups(capRes.groups);
+      setCapabilityGroups(capRes.groups);
       setRoles(rolesRes.roles);
       setTree(treeRes);
       setFavorites(favRes.favorites);
       setSubscriptions(subRes.subscriptions);
+      setDirectoryGroupsRes(grpRes);
+      setScopes(scopesRes.scopes);
       if (!editingRole && rolesRes.roles.length > 0) {
         setEditingRole(rolesRes.roles[0]);
       }
@@ -105,6 +128,21 @@ export function App() {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
+  }
+
+  async function focusSubtree(rootPath: string) {
+    const clean = rootPath || '/';
+    setSubtreeRoot(clean);
+    setSelectedPath(clean);
+    setExpandedPaths(new Set([clean]));
+    await refreshAll(clean, clean);
+  }
+
+  async function activateScope(scopeId: string) {
+    setActiveScopeId(scopeId);
+    const found = scopes.find((s) => s.scopeId === scopeId);
+    const nextRoot = found ? found.rootPath : '/';
+    await focusSubtree(nextRoot);
   }
 
   async function loadAcl(path: string) {
@@ -124,25 +162,39 @@ export function App() {
   }, [devUser]);
 
   function selectFolder(path: string) {
+    if (hasUnsavedChanges && path !== selectedPath) {
+      const ok = window.confirm(
+        `Je hebt niet-opgeslagen rechtenwijzigingen op '${selectedPath}'. Wil je doorgaan zonder op te slaan?`
+      );
+      if (!ok) return;
+    }
     setSelectedPath(path);
     loadAcl(path);
   }
 
-  function addAssignmentToDraft() {
-    if (!newGrantee.trim()) return;
-    const entry: AclAssignment = {
-      grantee: newGrantee.trim(),
-      granteeType: newGranteeType,
-      roleId: newRoleId,
-      extraAllow: [],
-      explicitDeny: newDenyCap ? [newDenyCap] : []
-    };
-    setLocalDraft((prev) => [...prev, entry]);
-    setNewDenyCap('');
-  }
-
-  function removeDraftAssignment(index: number) {
-    setLocalDraft((prev) => prev.filter((_, i) => i !== index));
+  async function toggleExpandTree(path: string) {
+    if (expandedPaths.has(path)) {
+      setExpandedPaths((prev) => {
+        const next = new Set(prev);
+        next.delete(path);
+        return next;
+      });
+      return;
+    }
+    setExpandedPaths((prev) => new Set(prev).add(path));
+    setLoadingTreePaths((prev) => new Set(prev).add(path));
+    try {
+      const subTree = await api.getTree(path, 2);
+      setTree((prev) => (prev ? mergeSubtree(prev, subTree) : subTree));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingTreePaths((prev) => {
+        const next = new Set(prev);
+        next.delete(path);
+        return next;
+      });
+    }
   }
 
   async function persistAcl(syncNative = false) {
@@ -161,12 +213,10 @@ export function App() {
     }
   }
 
-  async function handleCreateFolder() {
-    if (!newFolderName.trim()) return;
+  async function handleCreateFolder(parentPath: string, name: string) {
     try {
       setError(null);
-      await api.createFolder(selectedPath, newFolderName.trim());
-      setNewFolderName('');
+      await api.createFolder(parentPath, name);
       setNotice('Map aangemaakt.');
       await refreshAll(selectedPath);
     } catch (e) {
@@ -178,7 +228,7 @@ export function App() {
     try {
       setError(null);
       await api.addFavorite(selectedPath);
-      setNotice(`'${selectedPath}' toegevoegd aan favorieten (${info?.stateBackend}).`);
+      setNotice(`'${selectedPath}' toegevoegd aan favorieten.`);
       const favRes = await api.getFavorites();
       setFavorites(favRes.favorites);
     } catch (e) {
@@ -203,7 +253,7 @@ export function App() {
     try {
       setError(null);
       await api.saveRole(editingRole);
-      setNotice(`Rol '${editingRole.label}' (${editingRole.roleId}) opgeslagen zonder code-release.`);
+      setNotice(`Rol '${editingRole.label}' (${editingRole.roleId}) opgeslagen.`);
       await refreshAll(selectedPath);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -216,6 +266,7 @@ export function App() {
       const res = await api.resetRoles();
       setRoles(res.roles);
       if (res.roles.length > 0) setEditingRole(res.roles[0]);
+      await refreshAll(selectedPath, subtreeRoot);
       setNotice('Standaard 8-rollen Separation-of-Duties catalogus hersteld.');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -232,35 +283,26 @@ export function App() {
       color: '#0d9488',
       description: 'Eigen configureerbare rol.',
       platformRole: false,
-      boundGroups: ['CN=GRP_Custom,OU=Groups,O=ISVD'],
+      boundGroups: [],
       contentDownloadRateLimitPerMin: 60,
       capabilities: { NODE_VIEW_META: 'BOTH' }
     });
   }
 
-  function updateRoleCapability(capId: string, scope: CapabilityScope) {
-    if (!editingRole) return;
-    const next = { ...editingRole.capabilities };
-    if (scope === 'NONE') {
-      delete next[capId];
-    } else {
-      next[capId] = scope;
-    }
-    setEditingRole({ ...editingRole, capabilities: next });
-  }
-
-  async function runSimulation() {
+  async function runSimulation(opts?: { userId?: string; groups?: string; resolveDir?: boolean }) {
     try {
       setError(null);
-      const groupList = simGroupsText
+      const raw = opts?.groups ?? simGroupsText;
+      const groupList = raw
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
       const res = await api.simulateAcl({
         path: selectedPath,
-        userId: simUserId.trim() || 'testuser',
+        userId: (opts?.userId ?? simUserId).trim() || 'testuser',
         roles: [],
-        groups: groupList
+        groups: groupList,
+        resolveDirectoryGroups: opts?.resolveDir ?? simResolveDirectory
       });
       setSimResult(res);
     } catch (e) {
@@ -268,10 +310,19 @@ export function App() {
     }
   }
 
+  function openSimulateForGroup(group: DirectoryGroup) {
+    setSimUserId(`lid-van-${group.shortName}`);
+    setSimResolveDirectory(false);
+    setSimGroupsText(group.shortName);
+    setSimOpen(true);
+    runSimulation({ userId: `lid-van-${group.shortName}`, groups: group.shortName, resolveDir: false });
+  }
+
   function applyPersonaToSimulator(personaId: string) {
     const found = info?.devPersonas?.find((p) => p.userId === personaId);
     if (!found) return;
     setSimUserId(found.userId);
+    setSimResolveDirectory(false);
     setSimGroupsText(found.groups.join(', '));
   }
 
@@ -294,47 +345,9 @@ export function App() {
     }
   }
 
-  function renderTree(node: TreeNode, depth = 0): React.ReactNode {
-    const isSel = node.path === selectedPath;
-    return (
-      <div key={node.path}>
-        <div
-          className={`tree-row ${isSel ? 'selected' : ''}`}
-          style={{ paddingLeft: `${8 + depth * 14}px` }}
-          onClick={() => selectFolder(node.path)}
-          title={node.policySummary || node.path}
-        >
-          <span className="tree-name">
-            <span>{node.policyRestricted ? '🔒' : '📁'}</span>
-            <span>{node.name === '/' ? '/ (Root)' : node.name}</span>
-            <span className="muted" style={{ fontSize: 10 }}>
-              {node.aclSummary.inheritFromParent ? '🔗' : '✂️'}
-            </span>
-          </span>
-          <span className="mini-badges">
-            {node.aclSummary.roleBadges.slice(0, 4).map((b) => (
-              <span
-                key={b.roleId}
-                className="mini-dot"
-                style={{ background: b.color }}
-                title={`${b.symbol} ${b.label}`}
-              >
-                {b.symbol}
-              </span>
-            ))}
-          </span>
-        </div>
-        {node.children.map((child) => renderTree(child, depth + 1))}
-      </div>
-    );
-  }
-
-  const inspectedRole = rolesById[inspectedRoleId] || roles[0] || null;
-  const inheritedAssignments = (acl?.effectiveAssignments || []).filter((a) => a.inherited);
-
   return (
     <div>
-      {/* Topbar */}
+      {/* Clean Topbar (no hardcoded localhost:8443 links, no misplaced density switch) */}
       <header className="topbar">
         <div className="brand">
           <span>🛡️ ECM Admin Portal</span>
@@ -350,29 +363,31 @@ export function App() {
         </div>
 
         <div className="topbar-controls">
-          <div className="segmented" title="Kies detailniveau van de rechtenmatrix">
-            <button
-              className={density === 'compact' ? 'active' : ''}
-              onClick={() => setDensity('compact')}
+          <div className="inline-form">
+            <select
+              value={activeScopeId}
+              onChange={(e) => activateScope(e.target.value)}
+              title="Actieve afdelings-scope (filtert mappenboom, picker en groepen-overzicht)"
             >
-              Compact
-            </button>
+              <option value="">🌐 Scope: Alle afdelingen (/)</option>
+              {scopes.map((s) => (
+                <option key={s.scopeId} value={s.scopeId}>
+                  🏢 {s.label} ({s.rootPath})
+                </option>
+              ))}
+            </select>
             <button
-              className={density === 'groups' ? 'active' : ''}
-              onClick={() => setDensity('groups')}
+              className="btn sm"
+              style={{ background: '#1e293b', color: '#f8fafc', borderColor: '#334155' }}
+              onClick={() => setScopesModalOpen(true)}
+              title="Beheer afdelings-scopes en toegestane AD-groep prefixes"
             >
-              5 Groepen
-            </button>
-            <button
-              className={density === 'expert' ? 'active' : ''}
-              onClick={() => setDensity('expert')}
-            >
-              Alle 23 acties
+              ⚙️ Scopes
             </button>
           </div>
 
-          {info?.oidcConfigured && (
-            info.principal.authType === 'KEYCLOAK_OIDC' ? (
+          {info?.oidcConfigured &&
+            (info.principal.authType === 'KEYCLOAK_OIDC' ? (
               <>
                 <button
                   className="btn sm"
@@ -390,9 +405,14 @@ export function App() {
                   🔑 WebDAV-token
                 </button>
                 <a
-                  href="https://localhost:8443/wopi/oidc/logout"
+                  href="/portal/oidc/logout"
                   className="btn sm"
-                  style={{ textDecoration: 'none', background: '#059669', color: '#fff', borderColor: '#059669' }}
+                  style={{
+                    textDecoration: 'none',
+                    background: '#059669',
+                    color: '#fff',
+                    borderColor: '#059669'
+                  }}
                   title={`Ingelogd via Keycloak/ISVD: ${info.principal.groups.join(', ') || 'geen groepen in JWT'}`}
                 >
                   🔐 {info.principal.userId} ({info.principal.groups.length} groepen) · Uitloggen
@@ -400,14 +420,18 @@ export function App() {
               </>
             ) : (
               <a
-                href="https://localhost:8443/wopi/oidc/login"
+                href="/portal/oidc/login"
                 className="btn sm"
-                style={{ textDecoration: 'none', background: '#4f46e5', color: '#fff', borderColor: '#4f46e5' }}
+                style={{
+                  textDecoration: 'none',
+                  background: '#4f46e5',
+                  color: '#fff',
+                  borderColor: '#4f46e5'
+                }}
               >
                 🔐 Inloggen met Keycloak/ISVD
               </a>
-            )
-          )}
+            ))}
 
           {info?.devPersonas && (
             <select
@@ -434,6 +458,12 @@ export function App() {
       <nav className="nav-tabs">
         <div className="tabs-left">
           <button
+            className={`tab-btn ${tab === 'groups' ? 'active' : ''}`}
+            onClick={() => setTab('groups')}
+          >
+            👥 Groepen-overzicht ({directoryGroupsRes?.totalGroups ?? 0})
+          </button>
+          <button
             className={`tab-btn ${tab === 'acl' ? 'active' : ''}`}
             onClick={() => setTab('acl')}
           >
@@ -458,8 +488,8 @@ export function App() {
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="🔍 Zoek in hele ECM (bv. Needle)..."
-              style={{ width: 230 }}
+              placeholder="🔍 Zoek in hele ECM..."
+              style={{ width: 220 }}
             />
             <button className="btn primary sm" type="submit" disabled={searching}>
               {searching ? '...' : 'Zoek'}
@@ -484,12 +514,12 @@ export function App() {
             className="muted"
             style={{ textDecoration: 'none' }}
           >
-            OpenAPI v1 JSON ↗
+            OpenAPI v1 ↗
           </a>
         </div>
       </nav>
 
-      {/* Global feedback banners & Instant Server-Side Search Results */}
+      {/* Global feedback banners & Search Results */}
       <div style={{ padding: '10px 18px 0', maxWidth: 1520, margin: '0 auto' }}>
         {error && <div className="banner error">⚠️ {error}</div>}
         {notice && <div className="banner success">✅ {notice}</div>}
@@ -499,11 +529,13 @@ export function App() {
             <div className="card-header">
               <div>
                 <h3 className="card-title">
-                  🔍 Zoekresultaten voor &ldquo;{searchResult.query}&rdquo; — {searchResult.totalHits} treffer(s)
+                  🔍 Zoekresultaten voor &ldquo;{searchResult.query}&rdquo; —{' '}
+                  {searchResult.totalHits} treffer(s)
                 </h3>
                 <div className="muted">
-                  Engine: <code>{searchResult.engine}</code> · <strong>{searchResult.durationMs} ms</strong> ·{' '}
-                  {searchResult.scannedNodes} nodes gescand (1 server-call i.p.v. honderden WebDAV PROPFINDs)
+                  Engine: <code>{searchResult.engine}</code> ·{' '}
+                  <strong>{searchResult.durationMs} ms</strong> · {searchResult.scannedNodes} nodes
+                  gescand
                 </div>
               </div>
               <button className="btn sm" onClick={() => setSearchResult(null)}>
@@ -554,708 +586,138 @@ export function App() {
         )}
       </div>
 
-      {/* TAB 1: Compact Folder Tree + ACL Cockpit */}
+      {/* TAB 1: Unified Groups Overview Cockpit */}
+      {tab === 'groups' && (
+        <GroupsOverviewTab
+          activeScope={activeScope}
+          subtreeRoot={subtreeRoot}
+          initialData={directoryGroupsRes}
+          onOpenRole={(roleId) => {
+            const found = rolesById[roleId];
+            if (found) setEditingRole(found);
+            setTab('roles');
+          }}
+          onOpenFolder={(path) => {
+            setTab('acl');
+            selectFolder(path);
+          }}
+          onAssignToFolder={(groupName) => {
+            setNewGrantee(groupName);
+            setTab('acl');
+          }}
+          onHighlightGroupInTree={(group) => {
+            const paths = group.aclPaths.map((a) => a.path);
+            setHighlightedGroup({ name: group.shortName, paths });
+            setTab('acl');
+            if (paths.length > 0) {
+              selectFolder(paths[0]);
+            }
+          }}
+          onSimulateGroup={openSimulateForGroup}
+          onOpenScopes={() => setScopesModalOpen(true)}
+          onOpenGovernance={() => setGovernanceModalOpen(true)}
+        />
+      )}
+
+      {/* TAB 2: Folder Tree + ACL + Group Comparison Matrix */}
       {tab === 'acl' && (
-        <div className="main-layout">
-          {/* Left: Folder Tree */}
-          <aside className="card">
-            <div className="card-header">
-              <h2 className="card-title">Mappenstructuur</h2>
-              <button className="btn sm" onClick={() => refreshAll(selectedPath)}>
-                ↻
-              </button>
-            </div>
-            {tree ? renderTree(tree) : <p className="muted">Laden...</p>}
-
-            <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-              <div className="muted" style={{ marginBottom: 5 }}>
-                Nieuwe map in <code>{selectedPath}</code> (tip: <code>@pdf</code>, <code>@dossier=...</code>)
-              </div>
-              <div className="inline-form">
-                <input
-                  type="text"
-                  value={newFolderName}
-                  onChange={(e) => setNewFolderName(e.target.value)}
-                  placeholder="@pdf Facturen"
-                  style={{ flex: 1 }}
-                />
-                <button className="btn primary sm" onClick={handleCreateFolder}>
-                  + Maak
-                </button>
-              </div>
-            </div>
-
-            <div className="legend-grid">
-              {roles.map((r) => (
-                <span
-                  key={r.roleId}
-                  className="role-pill"
-                  style={{ background: r.color, cursor: 'pointer' }}
-                  onClick={() => setInspectedRoleId(r.roleId)}
-                  title={r.description}
-                >
-                  {r.symbol} {r.shortCode}
-                </span>
-              ))}
-            </div>
-          </aside>
-
-          {/* Right: Selected Folder ACL & Action View */}
-          <section>
-            <div className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">
-                    📁 {selectedPath}{' '}
-                    <span className="muted" style={{ fontWeight: 500 }}>
-                      ({inheritDraft ? '🔗 Erft rechten van bovenliggende map' : '✂️ Overerving doorbroken'})
-                    </span>
-                  </h2>
-                  <div className="muted">
-                    Opgeslagen in App State Store: <strong>{acl?.stateBackend || info?.stateBackend}</strong>
-                  </div>
-                </div>
-                <div className="inline-form">
-                  <button className="btn sm" onClick={handlePinFavorite}>
-                    ⭐ Favoriet
-                  </button>
-                  <button className="btn sm" onClick={handleSubscribe}>
-                    🔔 Abonneer
-                  </button>
-                  {selectedPath !== '/' && (
-                    <button
-                      className="btn sm"
-                      onClick={() => setInheritDraft((v) => !v)}
-                    >
-                      {inheritDraft ? '✂️ Overerving doorbreken' : '🔗 Overerving herstellen'}
-                    </button>
-                  )}
-                  <button className="btn primary sm" onClick={() => persistAcl(false)}>
-                    💾 Opslaan
-                  </button>
-                  {acl?.nativeSyncSupported && (
-                    <button className="btn sm" onClick={() => persistAcl(true)}>
-                      🔄 Opslaan + FileNet CPE Sync
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Add role assignment form */}
-              <div
-                className="inline-form"
-                style={{
-                  background: 'var(--surface-muted)',
-                  padding: 8,
-                  borderRadius: 8,
-                  marginBottom: 10
-                }}
-              >
-                <select
-                  value={newGranteeType}
-                  onChange={(e) => setNewGranteeType(e.target.value as 'GROUP' | 'USER')}
-                >
-                  <option value="GROUP">AD/ISVD Groep</option>
-                  <option value="USER">Gebruiker</option>
-                </select>
-                <input
-                  type="text"
-                  value={newGrantee}
-                  onChange={(e) => setNewGrantee(e.target.value)}
-                  placeholder="CN=FN_Editors,OU=Groups,O=ISVD"
-                  style={{ minWidth: 230, flex: 1 }}
-                />
-                <select value={newRoleId} onChange={(e) => setNewRoleId(e.target.value)}>
-                  {roles.map((r) => (
-                    <option key={r.roleId} value={r.roleId}>
-                      {r.symbol} {r.label}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={newDenyCap}
-                  onChange={(e) => setNewDenyCap(e.target.value)}
-                  title="Optionele expliciete blokkade (Deny wint altijd)"
-                >
-                  <option value="">Geen expliciete Deny</option>
-                  <option value="CONTENT_DOWNLOAD">⛔ Geen Downloaden</option>
-                  <option value="DOC_REDACT">⛔ Geen Zwartlakken</option>
-                  <option value="NODE_TRASH_RESTORE">⛔ Geen Verwijderen</option>
-                  <option value="NODE_SHARE">⛔ Geen Delen</option>
-                </select>
-                <button className="btn primary sm" onClick={addAssignmentToDraft}>
-                  + Toekennen
-                </button>
-              </div>
-
-              <table className="compact-table">
-                <thead>
-                  <tr>
-                    <th>Groep / Gebruiker</th>
-                    <th>Rol (symbool &amp; kleur)</th>
-                    <th>Uitzonderingen</th>
-                    <th>Bron</th>
-                    <th style={{ width: 70 }}>Actie</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {inheritedAssignments.map((a, idx) => {
-                    const role = rolesById[a.roleId];
-                    return (
-                      <tr key={`inh-${idx}`} style={{ opacity: 0.78 }}>
-                        <td>
-                          {a.granteeType === 'GROUP' ? '👥' : '👤'} {a.grantee}
-                        </td>
-                        <td>
-                          <span
-                            className="role-pill"
-                            style={{ background: role?.color || '#64748b', cursor: 'pointer' }}
-                            onClick={() => setInspectedRoleId(a.roleId)}
-                          >
-                            {role?.symbol || '●'} {role?.label || a.roleId}
-                          </span>
-                        </td>
-                        <td>
-                          {a.explicitDeny.map((d) => (
-                            <span key={d} className="deny-pill">
-                              ⛔ {d}
-                            </span>
-                          ))}
-                        </td>
-                        <td className="muted">↓ Overgeërfd ({a.inheritedFrom})</td>
-                        <td className="muted">—</td>
-                      </tr>
-                    );
-                  })}
-                  {localDraft.map((a, idx) => {
-                    const role = rolesById[a.roleId];
-                    return (
-                      <tr key={`loc-${idx}`}>
-                        <td>
-                          {a.granteeType === 'GROUP' ? '👥' : '👤'} <strong>{a.grantee}</strong>
-                        </td>
-                        <td>
-                          <span
-                            className="role-pill"
-                            style={{ background: role?.color || '#64748b', cursor: 'pointer' }}
-                            onClick={() => setInspectedRoleId(a.roleId)}
-                          >
-                            {role?.symbol || '●'} {role?.label || a.roleId}
-                          </span>
-                        </td>
-                        <td>
-                          {a.explicitDeny.map((d) => (
-                            <span key={d} className="deny-pill">
-                              ⛔ {d}
-                            </span>
-                          ))}
-                        </td>
-                        <td>● Lokaal</td>
-                        <td>
-                          <button
-                            className="btn danger sm"
-                            onClick={() => removeDraftAssignment(idx)}
-                          >
-                            ✕
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {inheritedAssignments.length === 0 && localDraft.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="muted">
-                        Nog geen roltoewijzingen op deze map. Voeg hierboven een AD/ISVD-groep toe.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Action Matrix Card adapting to Compact / 5 Groepen / Alle 23 acties */}
-            {inspectedRole && (
-              <div className="card">
-                <div className="card-header">
-                  <div className="inline-form">
-                    <h3 className="card-title">Actie-overzicht voor:</h3>
-                    <select
-                      value={inspectedRole.roleId}
-                      onChange={(e) => setInspectedRoleId(e.target.value)}
-                    >
-                      {roles.map((r) => (
-                        <option key={r.roleId} value={r.roleId}>
-                          {r.symbol} {r.label}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="role-pill" style={{ background: inspectedRole.color }}>
-                      {inspectedRole.symbol} {inspectedRole.shortCode}
-                    </span>
-                  </div>
-
-                  {density === 'expert' && (
-                    <div className="segmented light">
-                      <button
-                        className={targetFilter === 'all' ? 'active' : ''}
-                        onClick={() => setTargetFilter('all')}
-                      >
-                        Alle
-                      </button>
-                      <button
-                        className={targetFilter === 'folder' ? 'active' : ''}
-                        onClick={() => setTargetFilter('folder')}
-                      >
-                        📁 Folder
-                      </button>
-                      <button
-                        className={targetFilter === 'document' ? 'active' : ''}
-                        onClick={() => setTargetFilter('document')}
-                      >
-                        📄 Document
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* MODE 1: COMPACT */}
-                {density === 'compact' && (
-                  <div className="role-cards-grid">
-                    {roles.map((r) => (
-                      <div
-                        key={r.roleId}
-                        className={`role-card ${r.roleId === inspectedRole.roleId ? 'active' : ''}`}
-                        style={{ borderColor: r.roleId === inspectedRole.roleId ? r.color : undefined }}
-                        onClick={() => setInspectedRoleId(r.roleId)}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                          <span className="role-pill" style={{ background: r.color }}>
-                            {r.symbol} {r.label}
-                          </span>
-                          <span className="muted">
-                            {Object.keys(r.capabilities).length} acties
-                          </span>
-                        </div>
-                        <div className="muted" style={{ marginBottom: 6 }}>
-                          {r.description}
-                        </div>
-                        <div style={{ fontSize: 11, fontWeight: 600 }}>
-                          📁 Folders: {r.hasFolderAccess ? '✅' : '❌'} &nbsp;|&nbsp; 📄 Inhoud:{' '}
-                          {r.hasDocumentContentAccess ? '✅' : '❌'} &nbsp;|&nbsp; ⬇️{' '}
-                          {r.contentDownloadRateLimitPerMin > 0
-                            ? `${r.contentDownloadRateLimitPerMin}/min`
-                            : '0/min'}
-                        </div>
-                        {r.boundGroups && r.boundGroups.length > 0 && (
-                          <div className="muted" style={{ fontSize: 10, marginTop: 4 }}>
-                            👥 {r.boundGroups.join(', ')}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* MODE 2: 5 GROEPEN */}
-                {density === 'groups' && (
-                  <div className="group-grid">
-                    {groups.map((g) => {
-                      const activeCaps = g.capabilities.filter(
-                        (c) => inspectedRole.capabilities[c.id] && inspectedRole.capabilities[c.id] !== 'NONE'
-                      );
-                      return (
-                        <div key={g.id} className="group-card">
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                            <strong>
-                              {g.icon} {g.label}
-                            </strong>
-                            <span className="muted">
-                              {activeCaps.length}/{g.capabilities.length}
-                            </span>
-                          </div>
-                          {g.capabilities.map((c) => {
-                            const scope = inspectedRole.capabilities[c.id] || 'NONE';
-                            return (
-                              <div
-                                key={c.id}
-                                style={{
-                                  display: 'flex',
-                                  justifyContent: 'space-between',
-                                  fontSize: 12,
-                                  padding: '2px 0'
-                                }}
-                              >
-                                <span style={{ opacity: scope === 'NONE' ? 0.45 : 1 }}>{c.label}</span>
-                                <span>{formatScopeBadge(scope)}</span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* MODE 3: ALLE 23 ACTIES (EXPERT) */}
-                {density === 'expert' && (
-                  <table className="compact-table">
-                    <thead>
-                      <tr>
-                        <th>Groep</th>
-                        <th>Actie</th>
-                        <th>📁 Folder</th>
-                        <th>📄 Document</th>
-                        <th>FileNet Mask</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {groups.flatMap((g) =>
-                        g.capabilities
-                          .filter((c) =>
-                            targetFilter === 'folder'
-                              ? c.appliesToFolder
-                              : targetFilter === 'document'
-                              ? c.appliesToDocument
-                              : true
-                          )
-                          .map((c) => {
-                            const scope = inspectedRole.capabilities[c.id] || 'NONE';
-                            const fAllowed = c.appliesToFolder && (scope === 'FOLDER_ONLY' || scope === 'BOTH');
-                            const dAllowed = c.appliesToDocument && (scope === 'DOCUMENT_ONLY' || scope === 'BOTH');
-                            return (
-                              <tr key={c.id}>
-                                <td className="muted">
-                                  {g.icon} {g.label}
-                                </td>
-                                <td>
-                                  <strong>{c.label}</strong>
-                                  <div className="muted">{c.description}</div>
-                                </td>
-                                <td>{!c.appliesToFolder ? '—' : fAllowed ? '✅' : '❌'}</td>
-                                <td>{!c.appliesToDocument ? '—' : dAllowed ? '✅' : '❌'}</td>
-                                <td className="muted">
-                                  <code>0x{c.fileNetAccessMask.toString(16)}</code>
-                                </td>
-                              </tr>
-                            );
-                          })
-                      )}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-            )}
-          </section>
-        </div>
+        <FolderAclTab
+          info={info}
+          tree={tree}
+          subtreeRoot={subtreeRoot}
+          activeScope={activeScope}
+          expandedPaths={expandedPaths}
+          loadingTreePaths={loadingTreePaths}
+          selectedPath={selectedPath}
+          highlightedGroup={highlightedGroup}
+          acl={acl}
+          inheritDraft={inheritDraft}
+          localDraft={localDraft}
+          hasUnsavedChanges={hasUnsavedChanges}
+          roles={roles}
+          rolesById={rolesById}
+          capabilityGroups={capabilityGroups}
+          directoryGroups={directoryGroupsRes?.groups || []}
+          newGrantee={newGrantee}
+          onNewGranteeChange={setNewGrantee}
+          onSelectFolder={selectFolder}
+          onFocusSubtree={focusSubtree}
+          onClearHighlight={() => setHighlightedGroup(null)}
+          onToggleExpand={toggleExpandTree}
+          onRefreshTree={() => refreshAll(selectedPath, subtreeRoot)}
+          onCreateFolder={handleCreateFolder}
+          onInheritDraftChange={setInheritDraft}
+          onLocalDraftChange={setLocalDraft}
+          onDiscardDraft={() => {
+            if (acl) {
+              setInheritDraft(acl.inheritFromParent);
+              setLocalDraft(acl.localAssignments);
+            }
+          }}
+          onPersistAcl={persistAcl}
+          onPinFavorite={handlePinFavorite}
+          onSubscribe={handleSubscribe}
+          onOpenRoleEditor={(roleId) => {
+            const found = rolesById[roleId];
+            if (found) setEditingRole(found);
+            setTab('roles');
+          }}
+          onOpenGovernance={() => setGovernanceModalOpen(true)}
+        />
       )}
 
-      {/* TAB 2: Configurable Role Catalog Editor */}
+      {/* TAB 3: Configurable Role Catalog Editor */}
       {tab === 'roles' && (
-        <div className="single-layout">
-          <div className="card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-title">🎭 Configureerbare Rollen-catalogus</h2>
-                <div className="muted">
-                  Hernoem rollen, pas symbool/kleur aan of verplaats acties tussen rollen zonder code-release.
-                </div>
-              </div>
-              <div className="inline-form">
-                <button className="btn" onClick={createBlankRole}>
-                  + Nieuwe rol
-                </button>
-                <button className="btn danger" onClick={handleResetRoles}>
-                  ↺ Herstel 8 standaardrollen
-                </button>
-              </div>
-            </div>
-
-            <div className="role-cards-grid">
-              {roles.map((r) => (
-                <div
-                  key={r.roleId}
-                  className={`role-card ${editingRole?.roleId === r.roleId ? 'active' : ''}`}
-                  style={{ borderColor: editingRole?.roleId === r.roleId ? r.color : undefined }}
-                  onClick={() => setEditingRole(r)}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                    <span className="role-pill" style={{ background: r.color }}>
-                      {r.symbol} {r.label}
-                    </span>
-                    <code className="muted">{r.roleId}</code>
-                  </div>
-                  <div className="muted">{r.description}</div>
-                  <div style={{ fontSize: 11, marginTop: 6, fontWeight: 600 }}>
-                    ⬇️ DLP Download-limiet:{' '}
-                    {r.contentDownloadRateLimitPerMin > 0
-                      ? `${r.contentDownloadRateLimitPerMin} docs/min`
-                      : '⛔ 0 (geen downloads)'}
-                  </div>
-                  {r.boundGroups && r.boundGroups.length > 0 && (
-                    <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>
-                      👥 ISVD/AD: {r.boundGroups.join(', ')}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-
-            {editingRole && (
-              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14 }}>
-                <div className="card-header">
-                  <h3 className="card-title">
-                    Bewerk rol: <code>{editingRole.roleId}</code>
-                  </h3>
-                  <button className="btn primary" onClick={handleSaveRole}>
-                    💾 Rol opslaan
-                  </button>
-                </div>
-
-                <div className="inline-form" style={{ marginBottom: 12 }}>
-                  <label>
-                    Naam:{' '}
-                    <input
-                      type="text"
-                      value={editingRole.label}
-                      onChange={(e) => setEditingRole({ ...editingRole, label: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    Code:{' '}
-                    <input
-                      type="text"
-                      value={editingRole.shortCode}
-                      style={{ width: 90 }}
-                      onChange={(e) => setEditingRole({ ...editingRole, shortCode: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    Symbool:{' '}
-                    <input
-                      type="text"
-                      value={editingRole.symbol}
-                      style={{ width: 60 }}
-                      onChange={(e) => setEditingRole({ ...editingRole, symbol: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    Kleur:{' '}
-                    <input
-                      type="color"
-                      value={editingRole.color}
-                      onChange={(e) => setEditingRole({ ...editingRole, color: e.target.value })}
-                    />
-                  </label>
-                  <label style={{ flex: 1, minWidth: 260 }}>
-                    Omschrijving:{' '}
-                    <input
-                      type="text"
-                      value={editingRole.description}
-                      style={{ width: '80%' }}
-                      onChange={(e) => setEditingRole({ ...editingRole, description: e.target.value })}
-                    />
-                  </label>
-                </div>
-
-                <div
-                  className="inline-form"
-                  style={{
-                    background: 'var(--surface-muted)',
-                    padding: 8,
-                    borderRadius: 8,
-                    marginBottom: 12
-                  }}
-                >
-                  <label style={{ flex: 1, minWidth: 320 }}>
-                    👥 Gekoppelde ISVD / AD / Keycloak groepen (komma-gescheiden):{' '}
-                    <input
-                      type="text"
-                      value={(editingRole.boundGroups || []).join(', ')}
-                      style={{ width: '100%', marginTop: 4 }}
-                      placeholder="CN=FN_Editors,OU=Groups,O=ISVD, fnp8-editor"
-                      onChange={(e) =>
-                        setEditingRole({
-                          ...editingRole,
-                          boundGroups: e.target.value
-                            .split(',')
-                            .map((s) => s.trim())
-                            .filter(Boolean)
-                        })
-                      }
-                    />
-                  </label>
-                  <label>
-                    ⬇️ Max. binaire downloads/min (DLP):{' '}
-                    <input
-                      type="number"
-                      min={0}
-                      max={10000}
-                      value={editingRole.contentDownloadRateLimitPerMin ?? 0}
-                      style={{ width: 95, marginTop: 4, display: 'block', padding: '5px 8px', border: '1px solid var(--border)', borderRadius: 6 }}
-                      onChange={(e) =>
-                        setEditingRole({
-                          ...editingRole,
-                          contentDownloadRateLimitPerMin: Math.max(0, parseInt(e.target.value || '0', 10) || 0)
-                        })
-                      }
-                    />
-                  </label>
-                </div>
-
-                <table className="compact-table">
-                  <thead>
-                    <tr>
-                      <th>Groep</th>
-                      <th>Actie (stabiele capability)</th>
-                      <th>Toekenning voor deze rol</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {groups.flatMap((g) =>
-                      g.capabilities.map((c) => {
-                        const current = editingRole.capabilities[c.id] || 'NONE';
-                        return (
-                          <tr key={c.id}>
-                            <td className="muted">
-                              {g.icon} {g.label}
-                            </td>
-                            <td>
-                              <strong>{c.label}</strong> <code className="muted">{c.id}</code>
-                            </td>
-                            <td>
-                              <select
-                                value={current}
-                                onChange={(e) =>
-                                  updateRoleCapability(c.id, e.target.value as CapabilityScope)
-                                }
-                              >
-                                <option value="NONE">❌ Niet toegestaan</option>
-                                {c.appliesToFolder && (
-                                  <option value="FOLDER_ONLY">📁 Alleen Folder</option>
-                                )}
-                                {c.appliesToDocument && (
-                                  <option value="DOCUMENT_ONLY">📄 Alleen Document</option>
-                                )}
-                                {c.appliesToFolder && c.appliesToDocument && (
-                                  <option value="BOTH">✅ Folder &amp; Document</option>
-                                )}
-                              </select>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
+        <RolesCatalogTab
+          roles={roles}
+          capabilityGroups={capabilityGroups}
+          scopeRootPath={activeScope?.rootPath || subtreeRoot || '/'}
+          scopePrefixes={activeScope?.groupPrefixes}
+          editingRole={editingRole}
+          onSelectRole={setEditingRole}
+          onChangeEditingRole={setEditingRole}
+          onSaveRole={handleSaveRole}
+          onResetRoles={handleResetRoles}
+          onCreateBlankRole={createBlankRole}
+        />
       )}
 
-      {/* TAB 3: User Favorites & Subscriptions (App State Store) */}
+      {/* TAB 4: User Favorites & Subscriptions */}
       {tab === 'userstate' && (
-        <div className="single-layout">
-          <div className="card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-title">
-                  ⭐ Persoonlijke Favorieten &amp; 🔔 Abonnementen ({info?.principal.userId})
-                </h2>
-                <div className="muted">
-                  Opgeslagen in de externe App State Store (<strong>{info?.stateBackend}</strong>) —
-                  schaalt naar 10.000+ gebruikers zonder IBM FileNet P8 te belasten.
-                </div>
-              </div>
-            </div>
-
-            <div className="group-grid">
-              <div className="group-card">
-                <h3 className="card-title" style={{ marginBottom: 8 }}>
-                  ⭐ Favorieten ({favorites.length})
-                </h3>
-                {favorites.length === 0 && (
-                  <p className="muted">Geen favorieten. Pin een map op het eerste tabblad.</p>
-                )}
-                {favorites.map((f) => (
-                  <div
-                    key={f.nodePath}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      padding: '4px 0',
-                      borderBottom: '1px solid var(--border)'
-                    }}
-                  >
-                    <span>
-                      {f.collection ? '📁' : '📄'} <strong>{f.label}</strong>{' '}
-                      <code className="muted">{f.nodePath}</code>
-                    </span>
-                    <button
-                      className="btn danger sm"
-                      onClick={async () => {
-                        await api.removeFavorite(f.nodePath);
-                        const r = await api.getFavorites();
-                        setFavorites(r.favorites);
-                      }}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <div className="group-card">
-                <h3 className="card-title" style={{ marginBottom: 8 }}>
-                  🔔 Abonnementen ({subscriptions.length})
-                </h3>
-                {subscriptions.length === 0 && (
-                  <p className="muted">Geen abonnementen actief.</p>
-                )}
-                {subscriptions.map((s) => (
-                  <div
-                    key={s.nodePath}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      padding: '4px 0',
-                      borderBottom: '1px solid var(--border)'
-                    }}
-                  >
-                    <span>
-                      🔔 <code>{s.nodePath}</code>{' '}
-                      <span className="muted">({s.eventTypes.join(', ')})</span>
-                    </span>
-                    <button
-                      className="btn danger sm"
-                      onClick={async () => {
-                        await api.removeSubscription(s.nodePath);
-                        const r = await api.getSubscriptions();
-                        setSubscriptions(r.subscriptions);
-                      }}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        <UserStateTab
+          info={info}
+          favorites={favorites}
+          subscriptions={subscriptions}
+          onRemoveFavorite={async (p) => {
+            await api.removeFavorite(p);
+            const r = await api.getFavorites();
+            setFavorites(r.favorites);
+          }}
+          onRemoveSubscription={async (p) => {
+            await api.removeSubscription(p);
+            const r = await api.getSubscriptions();
+            setSubscriptions(r.subscriptions);
+          }}
+          onOpenFolder={(p) => {
+            setTab('acl');
+            selectFolder(p);
+          }}
+        />
       )}
 
-      {/* WebDAV OIDC Token Modal (zero-password bridge for Windows Explorer) */}
+      {/* WebDAV OIDC Token Modal */}
       {webdavTokenInfo && (
         <div className="modal-backdrop" onClick={() => setWebdavTokenInfo(null)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <div className="card-header">
-              <h2 className="card-title">🔑 Persoonlijk WebDAV OIDC-token ({webdavTokenInfo.userId})</h2>
+              <h2 className="card-title">
+                🔑 Persoonlijk WebDAV OIDC-token ({webdavTokenInfo.userId})
+              </h2>
               <button className="btn sm" onClick={() => setWebdavTokenInfo(null)}>
                 ✕
               </button>
             </div>
             <p className="muted">
-              De gateway draait in <code>oidc-token</code> modus (gewone wachtwoorden worden geweigerd).
               Gebruik dit kortlevende Keycloak JWT in Windows Verkenner als wachtwoord voor{' '}
               <code>{webdavTokenInfo.webdavUnc}</code>:
             </p>
@@ -1304,7 +766,47 @@ export function App() {
         </div>
       )}
 
-      {/* Effective Permissions Simulator Modal ("Test rechten als...") */}
+      {/* Phase 2: Delegated Department Scopes Modal */}
+      {scopesModalOpen && (
+        <ScopesModal
+          scopes={scopes}
+          selectedPath={selectedPath}
+          onSave={async (scope) => {
+            await api.saveScope(scope);
+            setNotice(`Afdelings-scope '${scope.label}' opgeslagen.`);
+            await refreshAll(selectedPath, subtreeRoot);
+          }}
+          onDelete={async (scopeId) => {
+            await api.deleteScope(scopeId);
+            if (activeScopeId === scopeId) setActiveScopeId('');
+            setNotice(`Afdelings-scope '${scopeId}' verwijderd.`);
+            await refreshAll(selectedPath, subtreeRoot);
+          }}
+          onActivate={activateScope}
+          onClose={() => setScopesModalOpen(false)}
+        />
+      )}
+
+      {/* Phase 3: Governance / Bulk Copy / Replace Group / Audit Export Modal */}
+      {governanceModalOpen && (
+        <GovernanceModal
+          selectedPath={selectedPath}
+          subtreeRoot={activeScope?.rootPath || subtreeRoot || '/'}
+          scopePrefixes={activeScope?.groupPrefixes}
+          nativeSyncSupported={Boolean(acl?.nativeSyncSupported)}
+          onCompleted={async (msg) => {
+            setNotice(msg);
+            await refreshAll(selectedPath, subtreeRoot);
+          }}
+          onOpenFolder={(p) => {
+            setTab('acl');
+            selectFolder(p);
+          }}
+          onClose={() => setGovernanceModalOpen(false)}
+        />
+      )}
+
+      {/* Effective Permissions Simulator Modal (with live AD/ISVD User.get_MemberOfGroups!) */}
       {simOpen && (
         <div className="modal-backdrop" onClick={() => setSimOpen(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
@@ -1315,11 +817,21 @@ export function App() {
               </button>
             </div>
 
-            <div className="inline-form" style={{ marginBottom: 10 }}>
+            <div className="inline-form" style={{ marginBottom: 8 }}>
+              <AsyncDirectoryPicker
+                mode="USER"
+                value={simUserId}
+                onChange={setSimUserId}
+                placeholder="Zoek échte LDAP/ISVD gebruiker (bv. jdoe, ecm-bewerker)..."
+                style={{ minWidth: 240, flex: 1 }}
+              />
               {info?.devPersonas && (
-                <select onChange={(e) => applyPersonaToSimulator(e.target.value)} defaultValue="">
+                <select
+                  onChange={(e) => applyPersonaToSimulator(e.target.value)}
+                  defaultValue=""
+                >
                   <option value="" disabled>
-                    Kies voorbeeld-persona...
+                    Of dev-persona...
                   </option>
                   {info.devPersonas.map((p) => (
                     <option key={p.userId} value={p.userId}>
@@ -1328,26 +840,44 @@ export function App() {
                   ))}
                 </select>
               )}
-              <input
-                type="text"
-                value={simUserId}
-                onChange={(e) => setSimUserId(e.target.value)}
-                placeholder="userId"
-              />
-              <input
-                type="text"
-                value={simGroupsText}
-                onChange={(e) => setSimGroupsText(e.target.value)}
-                placeholder="AD/ISVD groepen (komma-gescheiden)"
-                style={{ flex: 1, minWidth: 240 }}
-              />
-              <button className="btn primary" onClick={runSimulation}>
+              <button className="btn primary" onClick={() => runSimulation()}>
                 ▶ Simuleer
               </button>
             </div>
 
+            <div className="inline-form" style={{ marginBottom: 10 }}>
+              <label className="inline-form" style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={simResolveDirectory}
+                  onChange={(e) => setSimResolveDirectory(e.target.checked)}
+                />
+                <span>
+                  🔄 Haal echte AD/ISVD-groepen van gebruiker automatisch op (
+                  <code>User.get_MemberOfGroups()</code>)
+                </span>
+              </label>
+              <input
+                type="text"
+                value={simGroupsText}
+                onChange={(e) => setSimGroupsText(e.target.value)}
+                placeholder="Optionele extra 'wat-als' groepen (komma-gescheiden)"
+                style={{ flex: 1, minWidth: 220 }}
+              />
+            </div>
+
             {simResult && (
               <div>
+                {simResult.resolvedDirectoryGroups && simResult.resolvedDirectoryGroups.length > 0 && (
+                  <div className="hint-banner" style={{ marginBottom: 8 }}>
+                    <strong>🟢 Live AD/ISVD-groepen opgehaald voor {simResult.userId}:</strong>{' '}
+                    {simResult.resolvedDirectoryGroups.map((g) => (
+                      <span key={g} className="source-chip ldap" style={{ marginLeft: 4 }}>
+                        👥 {g}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <div style={{ marginBottom: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {simResult.matchedRoleIds.length === 0 ? (
                     <span className="deny-pill">⛔ Geen matchende rollen (geen toegang)</span>
@@ -1392,7 +922,9 @@ export function App() {
                     </div>
                   </div>
                   <div className="group-card">
-                    <strong>📄 Toegestaan op Document ({simResult.documentCapabilities.length})</strong>
+                    <strong>
+                      📄 Toegestaan op Document ({simResult.documentCapabilities.length})
+                    </strong>
                     <div className="muted" style={{ marginTop: 4 }}>
                       {simResult.documentCapabilities.join(', ') || 'Geen'}
                     </div>
@@ -1407,15 +939,15 @@ export function App() {
   );
 }
 
-function formatScopeBadge(scope: CapabilityScope): string {
-  switch (scope) {
-    case 'BOTH':
-      return '📁✅ 📄✅';
-    case 'FOLDER_ONLY':
-      return '📁✅';
-    case 'DOCUMENT_ONLY':
-      return '📄✅';
-    default:
-      return '—';
+function mergeSubtree(root: TreeNode, replacement: TreeNode): TreeNode {
+  if (root.path === replacement.path) {
+    return replacement;
   }
+  if (!root.children || root.children.length === 0) {
+    return root;
+  }
+  return {
+    ...root,
+    children: root.children.map((child) => mergeSubtree(child, replacement))
+  };
 }

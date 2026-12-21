@@ -89,6 +89,8 @@ export interface EffectivePermissions {
   userId: string;
   aclConfiguredOnHierarchy: boolean;
   matchedRoleIds: string[];
+  resolvedDirectoryGroups?: string[];
+  effectiveGroups?: string[];
   folderCapabilities: string[];
   documentCapabilities: string[];
   deniedCapabilities: string[];
@@ -166,4 +168,128 @@ export interface SearchResult {
   totalHits: number;
   truncated: boolean;
   hits: SearchHit[];
+}
+
+export interface DirectoryGroupRole {
+  roleId: string;
+  label: string;
+  shortCode: string;
+  symbol: string;
+  color: string;
+  contentDownloadRateLimitPerMin: number;
+}
+
+export interface DirectoryGroupAclPath {
+  path: string;
+  inSubtree?: boolean;
+  roleId: string;
+  roleLabel: string;
+  roleSymbol: string;
+  roleColor: string;
+  explicitDeny: string[];
+}
+
+export interface DirectoryGroup {
+  shortName: string;
+  displayName: string;
+  distinguishedName?: string | null;
+  realm?: string | null;
+  inDirectory: boolean;
+  usedInSubtree?: boolean;
+  status: 'ACTIVE' | 'UNMAPPED' | 'CONFIG_ONLY';
+  sources: string[];
+  rawNames: string[];
+  boundRoles: DirectoryGroupRole[];
+  aclPaths: DirectoryGroupAclPath[];
+  effectiveDownloadLimitPerMin: number;
+}
+
+export interface DirectoryGroupsResponse {
+  backend: string;
+  stateBackend: string;
+  directoryConnected: boolean;
+  directoryRealm?: string | null;
+  rootPath?: string;
+  offset?: number;
+  limit?: number;
+  totalBeforePagination?: number;
+  hasMore?: boolean;
+  totalGroups: number;
+  activeGroups: number;
+  unmappedGroups: number;
+  configOnlyGroups: number;
+  subtreeUsedGroups?: number;
+  groups: DirectoryGroup[];
+}
+
+export interface DirectoryUser {
+  shortName: string;
+  displayName: string;
+  distinguishedName?: string | null;
+  email?: string | null;
+  realm?: string | null;
+  inDirectory: boolean;
+  sources: string[];
+  aclPaths: Array<{ path: string; roleId: string; roleLabel: string }>;
+}
+
+export interface DirectoryUsersResponse {
+  backend: string;
+  stateBackend: string;
+  directoryConnected: boolean;
+  directoryRealm?: string | null;
+  totalUsers: number;
+  users: DirectoryUser[];
+}
+
+export interface DepartmentScope {
+  scopeId: string;
+  label: string;
+  rootPath: string;
+  groupPrefixes: string[];
+  delegatedAdminGroups: string[];
+  description: string;
+  updatedAt?: string;
+}
+
+export interface DepartmentScopesResponse {
+  stateBackend: string;
+  totalScopes: number;
+  scopes: DepartmentScope[];
+}
+
+export interface CopyAclResponse {
+  ok: boolean;
+  dryRun: boolean;
+  sourcePath: string;
+  targetPath: string;
+  previousAssignmentCount: number;
+  newAssignmentCount: number;
+  acl: NodeAclResponse;
+}
+
+export interface ReplaceGroupResponse {
+  ok: boolean;
+  dryRun: boolean;
+  rootPath: string;
+  fromGroup: string;
+  toGroup: string;
+  affectedNodes: number;
+  replacedEntries: number;
+  nodes: Array<{ path: string; replacedCount: number }>;
+}
+
+export interface AclAuditResponse {
+  rootPath: string;
+  generatedAt: string;
+  totalNodesWithCustomAcl: number;
+  brokenInheritanceCount: number;
+  totalLocalAssignments: number;
+  nodes: Array<{
+    path: string;
+    inheritFromParent: boolean;
+    localAssignments: AclAssignment[];
+    updatedAt: string;
+    updatedBy: string;
+  }>;
 }

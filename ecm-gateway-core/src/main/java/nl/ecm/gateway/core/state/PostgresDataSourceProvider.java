@@ -126,6 +126,17 @@ public class PostgresDataSourceProvider {
                         updated_at TIMESTAMP NOT NULL
                     )
                     """
+            )),
+            new Migration(5, "Delegated department administration scopes for large subtrees", List.of(
+                    """
+                    CREATE TABLE IF NOT EXISTS ecm_department_scopes (
+                        scope_id VARCHAR(128) PRIMARY KEY,
+                        root_path VARCHAR(1024) NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        updated_at TIMESTAMP NOT NULL
+                    )
+                    """,
+                    "CREATE INDEX IF NOT EXISTS idx_ecm_scopes_root ON ecm_department_scopes (root_path)"
             ))
     );
 

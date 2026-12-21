@@ -35,6 +35,8 @@ import org.jboss.logging.Logger;
 public class WebDavRouterRegistrar {
 
     private static final Logger LOG = Logger.getLogger(WebDavRouterRegistrar.class);
+    public static final String CTX_SKIP_OPENSEARCH_INDEX = "gateway.opensearch.skipIndex";
+    public static final String CTX_DESTINATION_PATH = "gateway.webdav.destinationPath";
 
     @Inject
     GatewayConfig config;
@@ -185,10 +187,24 @@ public class WebDavRouterRegistrar {
                         ctx, path, principal, repo, config, wireTapFilter, bufferedBody, streamedBodyFile
                 );
                 handler.handle(davContext);
-                if (handler.isWriteOperation() && ctx.response().getStatusCode() < 400) {
+                if (handler.isWriteOperation()
+                        && ctx.response().getStatusCode() < 400
+                        && !Boolean.TRUE.equals(ctx.get(CTX_SKIP_OPENSEARCH_INDEX))) {
                     String m = handler.method().name();
                     if ("DELETE".equals(m)) {
                         openSearchIndexer.deleteNodeAsync(path);
+                    } else if ("MOVE".equals(m)) {
+                        DavPath dest = ctx.get(CTX_DESTINATION_PATH);
+                        if (dest != null) {
+                            openSearchIndexer.moveNodeAsync(principal, path, dest);
+                        } else {
+                            openSearchIndexer.deleteNodeAsync(path);
+                        }
+                    } else if ("COPY".equals(m)) {
+                        DavPath dest = ctx.get(CTX_DESTINATION_PATH);
+                        if (dest != null) {
+                            openSearchIndexer.indexTreeAsync(principal, dest);
+                        }
                     } else if ("PUT".equals(m) || "MKCOL".equals(m) || "PROPPATCH".equals(m)) {
                         openSearchIndexer.indexNodeAsync(principal, path);
                     }

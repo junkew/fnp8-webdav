@@ -1,9 +1,16 @@
 import type {
   AclAssignment,
+  AclAuditResponse,
   CapabilityGroupDef,
+  CopyAclResponse,
+  DepartmentScope,
+  DepartmentScopesResponse,
+  DirectoryGroupsResponse,
+  DirectoryUsersResponse,
   EffectivePermissions,
   GatewayInfo,
   NodeAclResponse,
+  ReplaceGroupResponse,
   RoleDefinition,
   SearchResult,
   TreeNode,
@@ -67,6 +74,94 @@ class GatewayApiClient {
     return this.request('/api/v1/capabilities');
   }
 
+  getDirectoryGroups(opts?: {
+    q?: string;
+    rootPath?: string;
+    prefixes?: string[];
+    status?: string;
+    onlySubtreeUsed?: boolean;
+    offset?: number;
+    limit?: number;
+  }): Promise<DirectoryGroupsResponse> {
+    const qs = new URLSearchParams();
+    if (opts?.q?.trim()) qs.set('q', opts.q.trim());
+    if (opts?.rootPath && opts.rootPath !== '/') qs.set('rootPath', opts.rootPath);
+    if (opts?.prefixes && opts.prefixes.length > 0) qs.set('prefix', opts.prefixes.join(','));
+    if (opts?.status && opts.status !== 'ALL') qs.set('status', opts.status);
+    if (opts?.onlySubtreeUsed) qs.set('onlySubtreeUsed', 'true');
+    if (typeof opts?.offset === 'number' && opts.offset > 0) qs.set('offset', String(opts.offset));
+    qs.set('limit', String(opts?.limit ?? 50));
+    return this.request(`/api/v1/directory/groups?${qs.toString()}`);
+  }
+
+  getDirectoryUsers(q = '', limit = 25): Promise<DirectoryUsersResponse> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (q.trim()) qs.set('q', q.trim());
+    return this.request(`/api/v1/directory/users?${qs.toString()}`);
+  }
+
+  resolveDirectoryUserGroups(user: string): Promise<{
+    user: string;
+    directoryConnected: boolean;
+    totalGroups: number;
+    groups: string[];
+  }> {
+    return this.request(`/api/v1/directory/users/groups?user=${encodeURIComponent(user)}`);
+  }
+
+  getScopes(): Promise<DepartmentScopesResponse> {
+    return this.request('/api/v1/scopes');
+  }
+
+  saveScope(scope: DepartmentScope): Promise<{ ok: boolean; scope: DepartmentScope }> {
+    return this.request(`/api/v1/scopes/${encodeURIComponent(scope.scopeId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(scope)
+    });
+  }
+
+  deleteScope(scopeId: string): Promise<{ ok: boolean; scopeId: string }> {
+    return this.request(`/api/v1/scopes/${encodeURIComponent(scopeId)}`, { method: 'DELETE' });
+  }
+
+  copyAcl(body: {
+    sourcePath: string;
+    targetPath: string;
+    copyInheritance: boolean;
+    merge: boolean;
+    dryRun: boolean;
+    syncNative: boolean;
+  }): Promise<CopyAclResponse> {
+    return this.request('/api/v1/acl/copy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  }
+
+  replaceGroupInSubtree(body: {
+    rootPath: string;
+    fromGroup: string;
+    toGroup: string;
+    dryRun: boolean;
+    syncNative: boolean;
+  }): Promise<ReplaceGroupResponse> {
+    return this.request('/api/v1/acl/replace-group', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  }
+
+  getAclAudit(rootPath: string): Promise<AclAuditResponse> {
+    return this.request(`/api/v1/acl/audit?rootPath=${encodeURIComponent(rootPath)}&format=json`);
+  }
+
+  getAclAuditCsvUrl(rootPath: string): string {
+    return `/api/v1/acl/audit?rootPath=${encodeURIComponent(rootPath)}&format=csv`;
+  }
+
   getRoles(): Promise<{ stateBackend: string; roles: RoleDefinition[] }> {
     return this.request('/api/v1/roles');
   }
@@ -127,6 +222,7 @@ class GatewayApiClient {
     userId: string;
     roles: string[];
     groups: string[];
+    resolveDirectoryGroups?: boolean;
   }): Promise<EffectivePermissions> {
     return this.request('/api/v1/acl/simulate', {
       method: 'POST',

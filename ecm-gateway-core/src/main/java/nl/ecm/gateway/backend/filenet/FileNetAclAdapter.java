@@ -1,19 +1,34 @@
 package nl.ecm.gateway.backend.filenet;
 
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.filenet.api.collection.AccessPermissionList;
+import com.filenet.api.collection.GroupSet;
+import com.filenet.api.collection.UserSet;
 import com.filenet.api.constants.AccessType;
 import com.filenet.api.constants.PermissionSource;
+import com.filenet.api.constants.PrincipalSearchAttribute;
+import com.filenet.api.constants.PrincipalSearchSortType;
+import com.filenet.api.constants.PrincipalSearchType;
+import com.filenet.api.constants.PropertyNames;
 import com.filenet.api.constants.RefreshMode;
 import com.filenet.api.core.Document;
+import com.filenet.api.core.EntireNetwork;
 import com.filenet.api.core.Factory;
 import com.filenet.api.core.Folder;
 import com.filenet.api.core.IndependentObject;
+import com.filenet.api.property.FilterElement;
+import com.filenet.api.property.PropertyFilter;
 import com.filenet.api.security.AccessPermission;
+import com.filenet.api.security.Group;
+import com.filenet.api.security.Realm;
+import com.filenet.api.security.User;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -25,6 +40,7 @@ import nl.ecm.gateway.core.rbac.AclAssignment;
 import nl.ecm.gateway.core.rbac.EcmCapability;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
+import org.jboss.logging.Logger;
 
 /**
  * Native IBM FileNet P8 5.7 CPE ACL adapter translating Gateway RBAC {@link NodeAcl} assignments
@@ -33,6 +49,8 @@ import nl.ecm.gateway.core.rbac.RoleDefinition;
  */
 @ApplicationScoped
 public class FileNetAclAdapter implements NativeAclSyncPort {
+
+    private static final Logger LOG = Logger.getLogger(FileNetAclAdapter.class);
 
     @Inject
     FileNetExecutionBridge bridge;
@@ -139,6 +157,184 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                     .put("syncedAllowEntries", syncedAllow)
                     .put("syncedDenyEntries", syncedDeny);
         });
+    }
+
+    @Override
+    public List<JsonObject> searchDirectoryGroups(GatewayPrincipal principal, String query, int limit) {
+        int maxResults = Math.max(1, Math.min(limit, 200));
+        String pattern = query == null ? "" : query.trim();
+        try {
+            return bridge.execute(principal, os -> {
+                EntireNetwork network = Factory.EntireNetwork.fetchInstance(os.getConnection(), null);
+                Realm realm = network.get_MyRealm();
+                if (realm == null) {
+                    return List.of();
+                }
+                String realmName = realm.get_Name();
+                String effectivePattern = pattern.isEmpty() ? null : pattern;
+                PrincipalSearchType searchType = pattern.isEmpty()
+                        ? PrincipalSearchType.NONE
+                        : PrincipalSearchType.CONTAINS;
+                GroupSet groupSet = realm.findGroups(
+                        effectivePattern,
+                        searchType,
+                        PrincipalSearchAttribute.SHORT_NAME,
+                        PrincipalSearchSortType.ASCENDING,
+                        maxResults,
+                        null
+                );
+                List<JsonObject> out = new ArrayList<>();
+                if (groupSet != null) {
+                    Iterator<?> it = groupSet.iterator();
+                    while (it.hasNext() && out.size() < maxResults) {
+                        Object item = it.next();
+                        if (item instanceof Group g) {
+                            String shortName = safeNonBlank(g.get_ShortName(), g.get_Name());
+                            String displayName = safeNonBlank(g.get_DisplayName(), shortName);
+                            String dn = g.get_DistinguishedName();
+                            String name = g.get_Name();
+                            out.add(new JsonObject()
+                                    .put("shortName", shortName)
+                                    .put("displayName", displayName)
+                                    .put("distinguishedName", dn)
+                                    .put("name", name)
+                                    .put("realm", realmName)
+                                    .put("source", "FILENET_ISVD"));
+                        }
+                    }
+                }
+                return out;
+            });
+        } catch (Exception e) {
+            LOG.warnf("FileNet realm group lookup failed (pattern='%s'): %s", pattern, e.getMessage());
+            return List.of();
+        }
+    }
+
+    @Override
+    public List<JsonObject> searchDirectoryUsers(GatewayPrincipal principal, String query, int limit) {
+        int maxResults = Math.max(1, Math.min(limit, 200));
+        String pattern = query == null ? "" : query.trim();
+        try {
+            return bridge.execute(principal, os -> {
+                EntireNetwork network = Factory.EntireNetwork.fetchInstance(os.getConnection(), null);
+                Realm realm = network.get_MyRealm();
+                if (realm == null) {
+                    return List.of();
+                }
+                String realmName = realm.get_Name();
+                String effectivePattern = pattern.isEmpty() ? null : pattern;
+                PrincipalSearchType searchType = pattern.isEmpty()
+                        ? PrincipalSearchType.NONE
+                        : PrincipalSearchType.CONTAINS;
+                UserSet userSet = realm.findUsers(
+                        effectivePattern,
+                        searchType,
+                        PrincipalSearchAttribute.SHORT_NAME,
+                        PrincipalSearchSortType.ASCENDING,
+                        maxResults,
+                        null
+                );
+                List<JsonObject> out = new ArrayList<>();
+                if (userSet != null) {
+                    Iterator<?> it = userSet.iterator();
+                    while (it.hasNext() && out.size() < maxResults) {
+                        Object item = it.next();
+                        if (item instanceof User u) {
+                            String shortName = safeNonBlank(u.get_ShortName(), u.get_Name());
+                            String displayName = safeNonBlank(u.get_DisplayName(), shortName);
+                            String dn = u.get_DistinguishedName();
+                            String email = u.get_Email();
+                            String name = u.get_Name();
+                            out.add(new JsonObject()
+                                    .put("shortName", shortName)
+                                    .put("displayName", displayName)
+                                    .put("distinguishedName", dn)
+                                    .put("email", email)
+                                    .put("name", name)
+                                    .put("realm", realmName)
+                                    .put("source", "FILENET_ISVD"));
+                        }
+                    }
+                }
+                return out;
+            });
+        } catch (Exception e) {
+            LOG.warnf("FileNet realm user lookup failed (pattern='%s'): %s", pattern, e.getMessage());
+            return List.of();
+        }
+    }
+
+    @Override
+    public List<String> resolveUserGroups(GatewayPrincipal principal, String userName) {
+        if (userName == null || userName.isBlank()) {
+            return List.of();
+        }
+        String target = userName.trim();
+        try {
+            return bridge.execute(principal, os -> {
+                PropertyFilter pf = new PropertyFilter();
+                pf.setMaxRecursion(2);
+                pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.SHORT_NAME, null));
+                pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.NAME, null));
+                pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.MEMBER_OF_GROUPS, null));
+
+                User user = null;
+                try {
+                    user = Factory.User.fetchInstance(os.getConnection(), target, pf);
+                } catch (Exception ignored) {
+                    // Fall back to realm EXACT search if shortName isn't directly resolvable
+                }
+                if (user == null) {
+                    EntireNetwork network = Factory.EntireNetwork.fetchInstance(os.getConnection(), null);
+                    Realm realm = network.get_MyRealm();
+                    if (realm != null) {
+                        UserSet us = realm.findUsers(
+                                target,
+                                PrincipalSearchType.EXACT,
+                                PrincipalSearchAttribute.SHORT_NAME,
+                                PrincipalSearchSortType.ASCENDING,
+                                1,
+                                pf
+                        );
+                        if (us != null) {
+                            Iterator<?> it = us.iterator();
+                            if (it.hasNext() && it.next() instanceof User found) {
+                                user = found;
+                            }
+                        }
+                    }
+                }
+                if (user == null) {
+                    return List.of();
+                }
+                Set<String> groups = new LinkedHashSet<>();
+                GroupSet memberOf = user.get_MemberOfGroups();
+                if (memberOf != null) {
+                    Iterator<?> it = memberOf.iterator();
+                    while (it.hasNext()) {
+                        Object item = it.next();
+                        if (item instanceof Group g) {
+                            String sn = safeNonBlank(g.get_ShortName(), g.get_Name());
+                            if (!sn.isEmpty()) {
+                                groups.add(sn);
+                            }
+                        }
+                    }
+                }
+                return List.copyOf(groups);
+            });
+        } catch (Exception e) {
+            LOG.warnf("FileNet user group-membership lookup failed (user='%s'): %s", target, e.getMessage());
+            return List.of();
+        }
+    }
+
+    private static String safeNonBlank(String primary, String fallback) {
+        if (primary != null && !primary.isBlank()) {
+            return primary.trim();
+        }
+        return fallback == null ? "" : fallback.trim();
     }
 
     private static AccessPermissionList extractPermissions(IndependentObject obj) {

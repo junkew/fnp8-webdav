@@ -72,4 +72,17 @@ public interface AppStateStore {
 
     default void deleteNodeMetadata(DavPath path) {
     }
+
+    // --- Delegated Department / Subtree Administration Scopes ---
+    default List<DepartmentScope> listDepartmentScopes() {
+        return List.of();
+    }
+
+    default DepartmentScope saveDepartmentScope(DepartmentScope scope) {
+        return scope;
+    }
+
+    default boolean deleteDepartmentScope(String scopeId) {
+        return false;
+    }
 }

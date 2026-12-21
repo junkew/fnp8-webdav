@@ -471,6 +471,62 @@ public class PostgresAppStateStore implements AppStateStore {
         }
     }
 
+    @Override
+    public List<DepartmentScope> listDepartmentScopes() {
+        ensureSchema();
+        List<DepartmentScope> result = new ArrayList<>();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT payload_json FROM ecm_department_scopes ORDER BY scope_id ASC");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                result.add(DepartmentScope.fromJson(new JsonObject(rs.getString(1))));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed listing department scopes from PostgreSQL", e);
+        }
+        return List.copyOf(result);
+    }
+
+    @Override
+    public DepartmentScope saveDepartmentScope(DepartmentScope scope) {
+        ensureSchema();
+        String sql = """
+                INSERT INTO ecm_department_scopes (scope_id, root_path, payload_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (scope_id) DO UPDATE
+                SET root_path = EXCLUDED.root_path,
+                    payload_json = EXCLUDED.payload_json,
+                    updated_at = EXCLUDED.updated_at
+                """;
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, scope.scopeId());
+            ps.setString(2, scope.rootPath());
+            ps.setString(3, scope.toJson().encode());
+            ps.setTimestamp(4, Timestamp.from(scope.updatedAt()));
+            ps.executeUpdate();
+            return scope;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed saving department scope " + scope.scopeId() + " to PostgreSQL", e);
+        }
+    }
+
+    @Override
+    public boolean deleteDepartmentScope(String scopeId) {
+        if (scopeId == null || scopeId.isBlank()) {
+            return false;
+        }
+        ensureSchema();
+        try (Connection conn = openConnection();
+             PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_department_scopes WHERE scope_id = ?")) {
+            ps.setString(1, scopeId.trim().toLowerCase());
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed deleting department scope " + scopeId + " from PostgreSQL", e);
+        }
+    }
+
     private void upsertRole(Connection conn, RoleDefinition role, int sortOrder) throws SQLException {
         String sql = """
                 INSERT INTO ecm_roles (role_id, payload_json, sort_order, updated_at)

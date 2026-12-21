@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -70,6 +71,7 @@ public class RepositoryRegistry {
     private final List<NamingConventionRule> namingRules = new ArrayList<>();
     private final List<MetadataEnricher> metadataEnrichers = new ArrayList<>();
     private final Map<String, DocumentMetadataValidator> validatorsByBackend = new LinkedHashMap<>();
+    private final ConcurrentHashMap<String, FilteringDavRepository.CachedFolder> sharedFolderCache = new ConcurrentHashMap<>();
 
     @PostConstruct
     void init() {
@@ -115,6 +117,8 @@ public class RepositoryRegistry {
                 && !"filesystem".equalsIgnoreCase(raw.backendName()))
                 ? stateStoreRegistry.active()
                 : null;
+        ConcurrentHashMap<String, FilteringDavRepository.CachedFolder> folderCache =
+                !"memory".equalsIgnoreCase(raw.backendName()) ? sharedFolderCache : null;
         return new FilteringDavRepository(
                 raw,
                 visibilityPolicies,
@@ -122,7 +126,8 @@ public class RepositoryRegistry {
                 namingRules,
                 metadataEnrichers,
                 aliasCache,
-                overlayStore
+                overlayStore,
+                folderCache
         );
     }
 
