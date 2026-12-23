@@ -122,7 +122,9 @@ public class WebDavRouterRegistrar {
                     ctx,
                     "ecm-webdav-put-",
                     tempFile -> runOnVirtualThread(ctx, handler, null, tempFile),
-                    err -> sendError(ctx, DavException.internalError("Failed streaming request body", err))
+                    err -> sendError(ctx, err instanceof DavException de
+                            ? de
+                            : DavException.internalError("Failed streaming request body", err))
             );
             return;
         }
@@ -138,6 +140,7 @@ public class WebDavRouterRegistrar {
                     }
                     if (acc.length() + chunk.length() > maxXmlBytes) {
                         overflowed.set(true);
+                        ctx.request().pause();
                         alertEmitter.emit(
                                 SecurityAlertEmitter.AlertType.XML_BODY_TOO_LARGE,
                                 SecurityAlertEmitter.Severity.MEDIUM,
@@ -182,7 +185,7 @@ public class WebDavRouterRegistrar {
                 DavPath path = DavPath.fromEncodedUriPath(ctx.request().path());
                 GatewayPrincipal principal = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL);
                 if (principal == null) {
-                    principal = GatewayPrincipal.serviceAccount("service-account");
+                    throw DavException.unauthorized("Authentication required");
                 }
                 rbacEnforcer.enforce(handler.method(), principal, path, repo);
                 DavContext davContext = new DavContext(
@@ -223,7 +226,7 @@ public class WebDavRouterRegistrar {
                 sendError(ctx, e);
             } catch (Exception e) {
                 LOG.error("Unhandled error processing {} {}", ctx.request().method(), ctx.request().uri(), e);
-                sendError(ctx, DavException.internalError(e.getMessage(), e));
+                sendError(ctx, DavException.internalError("Internal gateway error", e));
             } finally {
                 TempFileUploadStreamer.deleteQuietly(streamedBodyFile);
             }
@@ -254,6 +257,17 @@ public class WebDavRouterRegistrar {
 
     private void sendError(RoutingContext ctx, DavException ex) {
         if (ctx.response().ended()) {
+            return;
+        }
+        if (ctx.response().headWritten()) {
+            try {
+                ctx.response().reset();
+            } catch (Exception ignored) {
+                var conn = ctx.request().connection();
+                if (conn != null) {
+                    conn.close();
+                }
+            }
             return;
         }
         if (ex.statusCode() == 503) {

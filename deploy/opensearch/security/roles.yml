@@ -12,13 +12,13 @@ _meta:
 # 1. Content Readers / Editors / Case Managers: full-text search with Document-Level Security (DLS)
 ecm_search_reader:
   reserved: false
-  description: "Search ECM documents & full-text restricted by FileNet/Gateway ACLs (DLS)"
+  description: "Search ECM documents & full-text restricted by FileNet/Gateway ACLs (DLS, strict DENY wins)"
   cluster_permissions:
     - "cluster_composite_ops_ro"
   index_permissions:
     - index_patterns:
         - "ecm-documents*"
-      dls: '{"bool":{"should":[{"terms":{"allowed_principals":["user:${user.name}","#AUTHENTICATED-USERS"]}},{"terms":{"allowed_groups":${user.roles}}}]}}'
+      dls: '{"bool":{"should":[{"terms":{"allowed_principals":["user:${user.name}","#AUTHENTICATED-USERS"]}},{"terms":{"allowed_groups":${user.roles}}}],"minimum_should_match":1,"must_not":[{"terms":{"denied_principals":["user:${user.name}","#AUTHENTICATED-USERS"]}},{"terms":{"denied_groups":${user.roles}}}]}}'
       allowed_actions:
         - "read"
         - "search"
@@ -26,13 +26,13 @@ ecm_search_reader:
 # 2. Zoeker / Zien (GRP_KCC_Frontoffice): metadata search ONLY — FLS strips extracted document text!
 ecm_meta_viewer:
   reserved: false
-  description: "Metadata-only ECM search (Zien without Inzien: FLS excludes content_text)"
+  description: "Metadata-only ECM search (Zien without Inzien: FLS excludes content_text, strict DENY wins)"
   cluster_permissions:
     - "cluster_composite_ops_ro"
   index_permissions:
     - index_patterns:
         - "ecm-documents*"
-      dls: '{"bool":{"should":[{"terms":{"allowed_principals":["user:${user.name}","#AUTHENTICATED-USERS"]}},{"terms":{"allowed_groups":${user.roles}}}]}}'
+      dls: '{"bool":{"should":[{"terms":{"allowed_principals":["user:${user.name}","#AUTHENTICATED-USERS"]}},{"terms":{"allowed_groups":${user.roles}}}],"minimum_should_match":1,"must_not":[{"terms":{"denied_principals":["user:${user.name}","#AUTHENTICATED-USERS"]}},{"terms":{"denied_groups":${user.roles}}}]}}'
       fls:
         - "~content_text"
         - "~content_snippet"

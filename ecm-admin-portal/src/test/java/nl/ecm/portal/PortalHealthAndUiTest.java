@@ -12,6 +12,7 @@ import io.vertx.core.json.JsonObject;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -72,5 +73,24 @@ class PortalHealthAndUiTest {
         );
         assertEquals(200, ready.statusCode());
         assertTrue(ready.body().contains("\"UP\""));
+    }
+
+    @Test
+    void proxyUriCanonicalizationBlocksTraversalAndMatrixParameters() {
+        assertEquals("/api/v1/roles?active=true",
+                PortalGatewayProxy.validateAndCanonicalizeApiUri("/api/v1/roles?active=true"));
+        assertEquals("/api/v1/nodes/children?path=%2FDocs",
+                PortalGatewayProxy.validateAndCanonicalizeApiUri("/api/v1/nodes/children?path=%2FDocs"));
+
+        assertThrows(IllegalArgumentException.class,
+                () -> PortalGatewayProxy.validateAndCanonicalizeApiUri("/api/v1/%2e%2e/wopi/ui"));
+        assertThrows(IllegalArgumentException.class,
+                () -> PortalGatewayProxy.validateAndCanonicalizeApiUri("/api/v1/..;/secret"));
+        assertThrows(IllegalArgumentException.class,
+                () -> PortalGatewayProxy.validateAndCanonicalizeApiUri("/api/v1/roles#fragment"));
+        assertThrows(IllegalArgumentException.class,
+                () -> PortalGatewayProxy.validateAndCanonicalizeApiUri("/api/v1/roles\\evil"));
+        assertThrows(IllegalArgumentException.class,
+                () -> PortalGatewayProxy.validateAndCanonicalizeApiUri("/wopi/ui"));
     }
 }

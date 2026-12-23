@@ -1,11 +1,10 @@
 package nl.ecm.gateway.core.lock;
 
+import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Timestamp;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -24,19 +23,24 @@ import nl.ecm.gateway.core.state.PostgresDataSourceProvider;
 /**
  * Cluster-safe PostgreSQL {@link LockManager} for multi-pod OpenShift deployments.
  *
- * <p>Uses pooled connections from {@link PostgresDataSourceProvider} and serializes conflicting
- * lock acquisitions across pods via a PostgreSQL transaction-scoped advisory lock
- * ({@code pg_advisory_xact_lock}) so a WebDAV/WOPI {@code LOCK} acquired on Pod A is immediately
- * enforced on Pod B.
+ * <p>Uses PostgreSQL server-side {@code NOW()} timestamps (eliminating pod clock skew), targeted
+ * ancestor/descendant lock queries instead of full-table scans, atomic {@code RETURNING} updates/deletes
+ * for {@link #refresh}, {@link #unlock}, and {@link #relock}, and per-subtree advisory locking.
  */
 @ApplicationScoped
 @Typed(PostgresLockManager.class)
 public class PostgresLockManager implements LockManager {
 
-    private static final long ADVISORY_LOCK_KEY = 71029384712L;
+    private static final long MIN_TIMEOUT_SECONDS = 1L;
+    private static final long MAX_TIMEOUT_SECONDS = 86_400L;
+    private static final long ROOT_ADVISORY_KEY = 71029384712L;
 
     @Inject
     PostgresDataSourceProvider dataSourceProvider;
+
+    private static long clampTimeout(long timeoutSeconds) {
+        return Math.max(MIN_TIMEOUT_SECONDS, Math.min(timeoutSeconds, MAX_TIMEOUT_SECONDS));
+    }
 
     @Override
     public DavLock acquire(
@@ -61,74 +65,68 @@ public class PostgresLockManager implements LockManager {
             long timeoutSeconds,
             String actor
     ) {
+        long safeTimeout = clampTimeout(timeoutSeconds);
+        boolean infinity = "infinity".equalsIgnoreCase(depth);
         try (Connection conn = dataSourceProvider.getConnection()) {
             boolean prevAuto = conn.getAutoCommit();
             conn.setAutoCommit(false);
             try {
-                acquireClusterMutationGuard(conn);
-                pruneExpired(conn);
+                acquireSubtreeGuard(conn, path, infinity);
+                pruneExpiredForTargets(conn, path);
 
-                List<DavLock> active = loadAllActive(conn);
-                for (DavLock existing : active) {
-                    if (existing.token().equals(explicitToken) && existing.covers(path)) {
-                        Instant newExpiry = Instant.now().plusSeconds(timeoutSeconds);
-                        String effOwner = owner != null && !owner.isBlank() ? owner : existing.owner();
-                        try (PreparedStatement ps = conn.prepareStatement(
-                                "UPDATE ecm_webdav_locks SET lock_owner = ?, timeout_seconds = ?, expires_at = ? "
-                                        + "WHERE lock_token = ?")) {
-                            ps.setString(1, effOwner);
-                            ps.setLong(2, timeoutSeconds);
-                            ps.setTimestamp(3, Timestamp.from(newExpiry));
-                            ps.setString(4, explicitToken);
-                            ps.executeUpdate();
-                        }
-                        conn.commit();
-                        return new DavLock(
-                                existing.token(), existing.path(), existing.scope(), existing.type(),
-                                existing.depth(), effOwner, timeoutSeconds, newExpiry,
-                                existing.createdBy(), existing.modified()
-                        );
+                Optional<DavLock> existingByToken = findByToken(conn, explicitToken);
+                if (existingByToken.isPresent()) {
+                    DavLock existing = existingByToken.get();
+                    if (!existing.covers(path)) {
+                        conn.rollback();
+                        throw DavException.conflict("Lock token is already active on another resource: " + existing.path());
                     }
+                    String effOwner = owner != null && !owner.isBlank() ? owner : existing.owner();
+                    DavLock refreshed = updateLockExpiry(conn, explicitToken, effOwner, safeTimeout);
+                    conn.commit();
+                    return refreshed;
                 }
 
-                for (DavLock existing : active) {
-                    boolean overlaps = existing.covers(path)
-                            || ("infinity".equalsIgnoreCase(depth) && path.isAncestorOf(existing.path()));
+                List<DavLock> conflicting = loadOverlappingLocks(conn, path, infinity);
+                for (DavLock existing : conflicting) {
+                    boolean overlaps = existing.covers(path) || (infinity && path.isAncestorOf(existing.path()));
                     if (overlaps && ("exclusive".equalsIgnoreCase(existing.scope()) || "exclusive".equalsIgnoreCase(scope))) {
                         conn.rollback();
                         throw DavException.locked("Resource is already exclusively locked: " + existing.path());
                     }
                 }
 
-                Instant expires = Instant.now().plusSeconds(timeoutSeconds);
-                DavLock lock = new DavLock(explicitToken, path, scope, "write", depth, owner, timeoutSeconds, expires, actor, false);
+                DavLock inserted;
                 try (PreparedStatement ps = conn.prepareStatement("""
                         INSERT INTO ecm_webdav_locks
                         (lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
                          timeout_seconds, expires_at, created_by, modified)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, 'write', ?, ?, ?, NOW() + (? * INTERVAL '1 second'), ?, FALSE)
+                        RETURNING lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
+                                  timeout_seconds, expires_at, created_by, modified
                         """)) {
-                    ps.setString(1, lock.token());
-                    ps.setString(2, lock.path().value());
-                    ps.setString(3, lock.scope());
-                    ps.setString(4, lock.type());
-                    ps.setString(5, lock.depth());
-                    ps.setString(6, lock.owner());
-                    ps.setLong(7, lock.timeoutSeconds());
-                    ps.setTimestamp(8, Timestamp.from(lock.expiresAt()));
-                    ps.setString(9, lock.createdBy());
-                    ps.setBoolean(10, lock.modified());
-                    ps.executeUpdate();
+                    ps.setString(1, explicitToken);
+                    ps.setString(2, path.value());
+                    ps.setString(3, scope);
+                    ps.setString(4, depth);
+                    ps.setString(5, owner);
+                    ps.setLong(6, safeTimeout);
+                    ps.setLong(7, safeTimeout);
+                    ps.setString(8, actor);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new SQLException("INSERT INTO ecm_webdav_locks returned no row");
+                        }
+                        inserted = mapRow(rs);
+                    }
                 }
                 conn.commit();
-                return lock;
+                return inserted;
             } catch (DavException de) {
+                rollbackQuietly(conn);
                 throw de;
             } catch (Exception e) {
-                try {
-                    conn.rollback();
-                } catch (SQLException ignored) {
-                }
+                rollbackQuietly(conn);
                 throw new IllegalStateException("Failed acquiring cluster WebDAV lock in PostgreSQL", e);
             } finally {
                 conn.setAutoCommit(prevAuto);
@@ -140,43 +138,130 @@ public class PostgresLockManager implements LockManager {
 
     @Override
     public DavLock refresh(DavPath path, String token, long timeoutSeconds) {
-        try (Connection conn = dataSourceProvider.getConnection()) {
-            pruneExpired(conn);
-            Optional<DavLock> existing = findByToken(conn, token);
-            if (existing.isEmpty() || !existing.get().covers(path)) {
-                throw DavException.preconditionFailed("Lock token not found or expired: " + token, "lock-token-matches-request-uri");
+        long safeTimeout = clampTimeout(timeoutSeconds);
+        try (Connection conn = dataSourceProvider.getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                     UPDATE ecm_webdav_locks
+                     SET timeout_seconds = ?,
+                         expires_at = NOW() + (? * INTERVAL '1 second')
+                     WHERE lock_token = ?
+                       AND expires_at > NOW()
+                     RETURNING lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
+                               timeout_seconds, expires_at, created_by, modified
+                     """)) {
+            ps.setLong(1, safeTimeout);
+            ps.setLong(2, safeTimeout);
+            ps.setString(3, token);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw DavException.preconditionFailed("Lock token not found or expired: " + token, "lock-token-matches-request-uri");
+                }
+                DavLock refreshed = mapRow(rs);
+                if (!refreshed.covers(path)) {
+                    throw DavException.preconditionFailed("Lock token does not cover path: " + path, "lock-token-matches-request-uri");
+                }
+                return refreshed;
             }
-            Instant newExpiry = Instant.now().plusSeconds(timeoutSeconds);
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "UPDATE ecm_webdav_locks SET timeout_seconds = ?, expires_at = ? WHERE lock_token = ?")) {
-                ps.setLong(1, timeoutSeconds);
-                ps.setTimestamp(2, Timestamp.from(newExpiry));
-                ps.setString(3, token);
-                ps.executeUpdate();
-            }
-            DavLock prev = existing.get();
-            return new DavLock(
-                    prev.token(), prev.path(), prev.scope(), prev.type(), prev.depth(),
-                    prev.owner(), timeoutSeconds, newExpiry, prev.createdBy(), prev.modified()
-            );
         } catch (SQLException e) {
             throw new IllegalStateException("Failed refreshing cluster WebDAV lock in PostgreSQL", e);
         }
     }
 
     @Override
+    public DavLock relock(
+            DavPath path,
+            String oldToken,
+            String newToken,
+            String owner,
+            long timeoutSeconds,
+            String actor
+    ) {
+        long safeTimeout = clampTimeout(timeoutSeconds);
+        try (Connection conn = dataSourceProvider.getConnection()) {
+            boolean prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                acquireSubtreeGuard(conn, path, false);
+                Optional<DavLock> existingOpt = findByToken(conn, oldToken);
+                if (existingOpt.isEmpty() || !existingOpt.get().covers(path)) {
+                    conn.rollback();
+                    throw DavException.conflict("Active lock does not match expected old token");
+                }
+                DavLock existing = existingOpt.get();
+                if (!oldToken.equals(newToken) && findByToken(conn, newToken).isPresent()) {
+                    conn.rollback();
+                    throw DavException.conflict("New lock token is already active on another resource");
+                }
+                String effOwner = owner != null && !owner.isBlank() ? owner : existing.owner();
+                String effActor = actor != null && !actor.isBlank() ? actor : existing.createdBy();
+                DavLock updated;
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        UPDATE ecm_webdav_locks
+                        SET lock_token = ?,
+                            lock_owner = ?,
+                            timeout_seconds = ?,
+                            expires_at = NOW() + (? * INTERVAL '1 second'),
+                            created_by = ?
+                        WHERE lock_token = ?
+                          AND expires_at > NOW()
+                        RETURNING lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
+                                  timeout_seconds, expires_at, created_by, modified
+                        """)) {
+                    ps.setString(1, newToken);
+                    ps.setString(2, effOwner);
+                    ps.setLong(3, safeTimeout);
+                    ps.setLong(4, safeTimeout);
+                    ps.setString(5, effActor);
+                    ps.setString(6, oldToken);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            conn.rollback();
+                            throw DavException.conflict("Lock expired concurrently during relock");
+                        }
+                        updated = mapRow(rs);
+                    }
+                }
+                conn.commit();
+                return updated;
+            } catch (DavException de) {
+                rollbackQuietly(conn);
+                throw de;
+            } catch (Exception e) {
+                rollbackQuietly(conn);
+                throw new IllegalStateException("Failed atomically relocking in PostgreSQL", e);
+            } finally {
+                conn.setAutoCommit(prevAuto);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed connecting to PostgreSQL for atomic relock", e);
+        }
+    }
+
+    @Override
     public Optional<DavLock> unlock(DavPath path, String token) {
         try (Connection conn = dataSourceProvider.getConnection()) {
-            pruneExpired(conn);
-            Optional<DavLock> existing = findByToken(conn, token);
-            if (existing.isEmpty() || !existing.get().covers(path)) {
-                return Optional.empty();
-            }
-            try (PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_webdav_locks WHERE lock_token = ?")) {
+            String[] ancestors = ancestorPaths(path);
+            Array pathArray = conn.createArrayOf("text", ancestors);
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    DELETE FROM ecm_webdav_locks
+                    WHERE lock_token = ?
+                      AND expires_at > NOW()
+                      AND (node_path = ? OR (LOWER(lock_depth) = 'infinity' AND node_path = ANY(?)))
+                    RETURNING lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
+                              timeout_seconds, expires_at, created_by, modified
+                    """)) {
                 ps.setString(1, token);
-                ps.executeUpdate();
+                ps.setString(2, path.value());
+                ps.setArray(3, pathArray);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return Optional.of(mapRow(rs));
+                    }
+                    return Optional.empty();
+                }
+            } finally {
+                pathArray.free();
             }
-            return existing;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed unlocking cluster WebDAV lock in PostgreSQL", e);
         }
@@ -225,7 +310,7 @@ public class PostgresLockManager implements LockManager {
                 if (lock.covers(path)
                         && (submittedTokens == null || submittedTokens.isEmpty() || submittedTokens.contains(lock.token()))) {
                     try (PreparedStatement ps = conn.prepareStatement(
-                            "UPDATE ecm_webdav_locks SET modified = TRUE WHERE lock_token = ?")) {
+                            "UPDATE ecm_webdav_locks SET modified = TRUE WHERE lock_token = ? AND expires_at > NOW()")) {
                         ps.setString(1, lock.token());
                         ps.executeUpdate();
                     }
@@ -236,27 +321,77 @@ public class PostgresLockManager implements LockManager {
         }
     }
 
-    private static void acquireClusterMutationGuard(Connection conn) throws SQLException {
+    private static void acquireSubtreeGuard(Connection conn, DavPath path, boolean infinity) throws SQLException {
+        long key = (infinity || path.isRoot())
+                ? ROOT_ADVISORY_KEY
+                : (ROOT_ADVISORY_KEY ^ topSegment(path).hashCode());
         try (PreparedStatement ps = conn.prepareStatement("SELECT pg_advisory_xact_lock(?)")) {
-            ps.setLong(1, ADVISORY_LOCK_KEY);
+            ps.setLong(1, key);
             ps.execute();
+        }
+        if (key != ROOT_ADVISORY_KEY) {
+            // Also take shared root lock so root infinity locks serialize cleanly without blocking sibling subtrees
+            try (PreparedStatement ps = conn.prepareStatement("SELECT pg_advisory_xact_lock_shared(?)")) {
+                ps.setLong(1, ROOT_ADVISORY_KEY);
+                ps.execute();
+            }
         }
     }
 
-    private static void pruneExpired(Connection conn) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_webdav_locks WHERE expires_at <= ?")) {
-            ps.setTimestamp(1, Timestamp.from(Instant.now()));
+    private static String topSegment(DavPath path) {
+        String v = path.value();
+        int slash = v.indexOf('/', 1);
+        return slash > 0 ? v.substring(0, slash) : v;
+    }
+
+    private static void pruneExpiredForTargets(Connection conn, DavPath path) throws SQLException {
+        String[] ancestors = ancestorPaths(path);
+        Array arr = conn.createArrayOf("text", ancestors);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "DELETE FROM ecm_webdav_locks WHERE expires_at <= NOW() AND node_path = ANY(?)")) {
+            ps.setArray(1, arr);
             ps.executeUpdate();
+        } finally {
+            arr.free();
+        }
+    }
+
+    private static DavLock updateLockExpiry(
+            Connection conn,
+            String token,
+            String owner,
+            long safeTimeout
+    ) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("""
+                UPDATE ecm_webdav_locks
+                SET lock_owner = ?,
+                    timeout_seconds = ?,
+                    expires_at = NOW() + (? * INTERVAL '1 second')
+                WHERE lock_token = ?
+                RETURNING lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
+                          timeout_seconds, expires_at, created_by, modified
+                """)) {
+            ps.setString(1, owner);
+            ps.setLong(2, safeTimeout);
+            ps.setLong(3, safeTimeout);
+            ps.setString(4, token);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw new SQLException("Lock vanished during refresh");
+                }
+                return mapRow(rs);
+            }
         }
     }
 
     private static Optional<DavLock> findByToken(Connection conn, String token) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner, "
-                        + "timeout_seconds, expires_at, created_by, modified "
-                        + "FROM ecm_webdav_locks WHERE lock_token = ? AND expires_at > ?")) {
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
+                       timeout_seconds, expires_at, created_by, modified
+                FROM ecm_webdav_locks
+                WHERE lock_token = ? AND expires_at > NOW()
+                """)) {
             ps.setString(1, token);
-            ps.setTimestamp(2, Timestamp.from(Instant.now()));
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     return Optional.of(mapRow(rs));
@@ -266,13 +401,19 @@ public class PostgresLockManager implements LockManager {
         return Optional.empty();
     }
 
-    private static List<DavLock> loadAllActive(Connection conn) throws SQLException {
-        List<DavLock> out = new ArrayList<>();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner, "
-                        + "timeout_seconds, expires_at, created_by, modified "
-                        + "FROM ecm_webdav_locks WHERE expires_at > ?")) {
-            ps.setTimestamp(1, Timestamp.from(Instant.now()));
+    private static List<DavLock> loadOverlappingLocks(Connection conn, DavPath path, boolean infinity) throws SQLException {
+        List<DavLock> out = loadCandidateLocks(conn, path);
+        if (!infinity) {
+            return out;
+        }
+        String prefix = path.isRoot() ? "/%" : escapeLike(path.value()) + "/%";
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
+                       timeout_seconds, expires_at, created_by, modified
+                FROM ecm_webdav_locks
+                WHERE expires_at > NOW() AND node_path LIKE ? ESCAPE '\\'
+                """)) {
+            ps.setString(1, prefix);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     out.add(mapRow(rs));
@@ -283,22 +424,52 @@ public class PostgresLockManager implements LockManager {
     }
 
     private static List<DavLock> loadCandidateLocks(Connection conn, DavPath path) throws SQLException {
-        // Match exact path or any ancestor path that may hold an infinity depth lock
         List<DavLock> out = new ArrayList<>();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner, "
-                        + "timeout_seconds, expires_at, created_by, modified "
-                        + "FROM ecm_webdav_locks "
-                        + "WHERE expires_at > ? AND (node_path = ? OR LOWER(lock_depth) = 'infinity')")) {
-            ps.setTimestamp(1, Timestamp.from(Instant.now()));
-            ps.setString(2, path.value());
+        String[] ancestors = ancestorPaths(path);
+        Array pathArray = conn.createArrayOf("text", ancestors);
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT lock_token, node_path, lock_scope, lock_type, lock_depth, lock_owner,
+                       timeout_seconds, expires_at, created_by, modified
+                FROM ecm_webdav_locks
+                WHERE expires_at > NOW()
+                  AND (node_path = ? OR (LOWER(lock_depth) = 'infinity' AND node_path = ANY(?)))
+                """)) {
+            ps.setString(1, path.value());
+            ps.setArray(2, pathArray);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     out.add(mapRow(rs));
                 }
             }
+        } finally {
+            pathArray.free();
         }
         return out;
+    }
+
+    private static String[] ancestorPaths(DavPath path) {
+        List<String> list = new ArrayList<>();
+        DavPath cursor = path == null ? DavPath.ROOT : path;
+        int guard = 0;
+        while (cursor != null && guard++ < 64) {
+            list.add(cursor.value());
+            if (cursor.isRoot()) {
+                break;
+            }
+            cursor = cursor.parent();
+        }
+        return list.toArray(String[]::new);
+    }
+
+    private static String escapeLike(String raw) {
+        return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
+    private static void rollbackQuietly(Connection conn) {
+        try {
+            conn.rollback();
+        } catch (SQLException ignored) {
+        }
     }
 
     private static DavLock mapRow(ResultSet rs) throws SQLException {

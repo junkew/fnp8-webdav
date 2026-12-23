@@ -6,12 +6,14 @@ import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import com.filenet.api.constants.AccessRight;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -27,10 +29,13 @@ import nl.ecm.gateway.core.domain.FolderWritePolicy;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.port.NativeAclSyncPort;
 import nl.ecm.gateway.core.rbac.AclAssignment;
+import nl.ecm.gateway.core.rbac.EcmCapability;
 import nl.ecm.gateway.core.rbac.NodeAcl;
+import nl.ecm.gateway.core.rbac.RoleDefinition;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
+import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -229,6 +234,7 @@ public class EcmOpenSearchIndexer {
         Set<String> allowedPrincipals = new LinkedHashSet<>();
         Set<String> allowedGroups = new LinkedHashSet<>();
         Set<String> deniedPrincipals = new LinkedHashSet<>();
+        Set<String> deniedGroups = new LinkedHashSet<>();
 
         // 1. Extract native IBM FileNet P8 AccessPermissions (ALLOW/DENY) when available
         boolean hadNativeAcl = false;
@@ -246,32 +252,65 @@ public class EcmOpenSearchIndexer {
                     String granteeType = p.getString("granteeType", "");
                     String accessType = p.getString("accessType", "");
                     int mask = p.getInteger("accessMask", 0);
-                    // FileNet AccessRight.READ (131073) or VIEW_CONTENT (1) or READ_ACL (131072)
-                    boolean hasRead = (mask & 1) != 0 || (mask & 2) != 0 || mask > 0;
+                    // Require actual FileNet READ (0x1) or VIEW_CONTENT (0x80) bit; never treat arbitrary non-zero masks as read!
+                    int readBits = AccessRight.READ_AS_INT | AccessRight.VIEW_CONTENT_AS_INT;
+                    boolean hasRead = (mask & readBits) != 0;
                     if (!hasRead || grantee.isBlank()) {
                         continue;
                     }
                     boolean isDeny = accessType.toUpperCase(Locale.ROOT).contains("DENY");
-                    classifyGrantee(grantee, granteeType, isDeny, allowedPrincipals, allowedGroups, deniedPrincipals);
+                    classifyGrantee(grantee, granteeType, isDeny, allowedPrincipals, allowedGroups, deniedPrincipals, deniedGroups);
                 }
             } catch (Exception e) {
-                LOG.debug("Could not inspect native FileNet ACL for {}: {}", node.path(), e.getMessage());
+                // Fail-closed: NEVER fall back to #AUTHENTICATED-USERS when native FileNet ACL inspection fails!
+                LOG.warn("Skipping OpenSearch index for {} because native FileNet ACL inspection failed: {}",
+                        node.path(), e.getMessage());
+                return false;
             }
         }
 
-        // 2. Also include Gateway AppStateStore RBAC ACL assignments on this path/ancestors
+        // 2. Also include Gateway AppStateStore RBAC ACL assignments (respecting expiry, depth, capabilities & explicitDeny)
+        boolean hadGatewayAcl = false;
         if (stateStoreRegistry != null) {
+            AppStateStore state = stateStoreRegistry.active();
+            Map<String, RoleDefinition> roleIndex = new LinkedHashMap<>();
+            for (RoleDefinition r : state.listRoles()) {
+                roleIndex.put(r.roleId(), r);
+            }
+            Instant now = Instant.now();
             DavPath cursor = node.path();
-            int guard = 0;
-            while (cursor != null && guard++ < 16) {
-                Optional<NodeAcl> aclOpt = stateStoreRegistry.active().findNodeAcl(cursor);
+            int hops = 0;
+            while (cursor != null && hops < 64) {
+                Optional<NodeAcl> aclOpt = state.findNodeAcl(cursor);
                 if (aclOpt.isPresent()) {
+                    hadGatewayAcl = true;
                     for (AclAssignment a : aclOpt.get().localAssignments()) {
-                        if (a.granteeType() == AclAssignment.GranteeType.GROUP) {
-                            addGroupVariants(a.grantee(), allowedGroups);
-                        } else {
-                            allowedPrincipals.add("user:" + extractShortName(a.grantee()));
+                        if (a.isExpired(now) || !appliesAtDistance(a.inheritableDepth(), hops)) {
+                            continue;
                         }
+                        boolean deniesRead = a.explicitDeny().contains(EcmCapability.NODE_VIEW_META)
+                                || (!node.isCollection() && a.explicitDeny().contains(EcmCapability.CONTENT_READ));
+                        if (deniesRead) {
+                            classifyGrantee(
+                                    a.grantee(), a.granteeType().name(), true,
+                                    allowedPrincipals, allowedGroups, deniedPrincipals, deniedGroups
+                            );
+                            continue;
+                        }
+                        RoleDefinition role = roleIndex.get(a.roleId());
+                        boolean grantsMetaOrContent = a.extraAllow().contains(EcmCapability.NODE_VIEW_META)
+                                || a.extraAllow().contains(EcmCapability.CONTENT_READ)
+                                || (role != null && (node.isCollection()
+                                        ? role.grantsFolder(EcmCapability.NODE_VIEW_META)
+                                        : (role.grantsDocument(EcmCapability.NODE_VIEW_META)
+                                                || role.grantsDocument(EcmCapability.CONTENT_READ))));
+                        if (!grantsMetaOrContent) {
+                            continue;
+                        }
+                        classifyGrantee(
+                                a.grantee(), a.granteeType().name(), false,
+                                allowedPrincipals, allowedGroups, deniedPrincipals, deniedGroups
+                        );
                     }
                     if (!aclOpt.get().inheritFromParent()) {
                         break;
@@ -281,11 +320,13 @@ public class EcmOpenSearchIndexer {
                     break;
                 }
                 cursor = cursor.parent();
+                hops++;
             }
         }
 
-        // Fallback when no explicit ACL was retrieved (e.g. filesystem sandbox): allow authenticated users
-        if (!hadNativeAcl && allowedPrincipals.isEmpty() && allowedGroups.isEmpty()) {
+        // Fallback ONLY for non-native backends (e.g. local sandbox) with zero configured ACLs
+        if (nativeAclPort.isEmpty() && !hadNativeAcl && !hadGatewayAcl
+                && allowedPrincipals.isEmpty() && allowedGroups.isEmpty()) {
             allowedPrincipals.add("#AUTHENTICATED-USERS");
         }
 
@@ -322,7 +363,8 @@ public class EcmOpenSearchIndexer {
                 .put("lastModifiedAt", (node.lastModifiedAt() == null ? Instant.now() : node.lastModifiedAt()).toString())
                 .put("allowed_principals", toJsonArray(allowedPrincipals))
                 .put("allowed_groups", toJsonArray(allowedGroups))
-                .put("denied_principals", toJsonArray(deniedPrincipals));
+                .put("denied_principals", toJsonArray(deniedPrincipals))
+                .put("denied_groups", toJsonArray(deniedGroups));
 
         if (node instanceof DavDocument doc) {
             docJson.put("contentType", doc.contentType())
@@ -349,17 +391,33 @@ public class EcmOpenSearchIndexer {
         return openSearch.indexDocument(docId, docJson);
     }
 
+    private static boolean appliesAtDistance(Integer inheritableDepth, int hops) {
+        if (hops <= 0 || inheritableDepth == null) {
+            return true;
+        }
+        if (inheritableDepth == 0) {
+            return false;
+        }
+        return inheritableDepth < 0 || hops <= inheritableDepth;
+    }
+
     private static void classifyGrantee(
             String grantee,
             String granteeType,
             boolean isDeny,
             Set<String> allowedPrincipals,
             Set<String> allowedGroups,
-            Set<String> deniedPrincipals
+            Set<String> deniedPrincipals,
+            Set<String> deniedGroups
     ) {
         String trimmed = grantee.trim();
-        if (trimmed.equalsIgnoreCase("#AUTHENTICATED-USERS") || trimmed.toUpperCase(Locale.ROOT).startsWith("#REALM-USERS")) {
-            if (!isDeny) {
+        if (trimmed.equalsIgnoreCase("#AUTHENTICATED-USERS")
+                || trimmed.toUpperCase(Locale.ROOT).startsWith("#REALM-USERS")
+                || "*".equals(trimmed)
+                || "everyone".equalsIgnoreCase(trimmed)) {
+            if (isDeny) {
+                deniedPrincipals.add("#AUTHENTICATED-USERS");
+            } else {
                 allowedPrincipals.add("#AUTHENTICATED-USERS");
             }
             return;
@@ -373,11 +431,19 @@ public class EcmOpenSearchIndexer {
             isGroup = true;
         }
         if (isDeny) {
-            deniedPrincipals.add((isGroup ? "group:" : "user:") + shortName);
+            if (isGroup) {
+                deniedPrincipals.add("group:" + shortName);
+                deniedPrincipals.add("group:" + shortName.toLowerCase(Locale.ROOT));
+                addGroupVariants(shortName, deniedGroups);
+            } else {
+                deniedPrincipals.add("user:" + shortName);
+                deniedPrincipals.add("user:" + shortName.toLowerCase(Locale.ROOT));
+            }
         } else if (isGroup) {
             addGroupVariants(shortName, allowedGroups);
         } else {
             allowedPrincipals.add("user:" + shortName);
+            allowedPrincipals.add("user:" + shortName.toLowerCase(Locale.ROOT));
         }
     }
 

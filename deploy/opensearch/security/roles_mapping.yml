@@ -9,14 +9,8 @@ _meta:
 
 all_access:
   reserved: false
-  backend_roles:
-    - "admin"
-    - "p8admins"
-    - "/p8admins"
-    - "GRP_PlatformAdmins"
-    - "/GRP_PlatformAdmins"
-    - "GRP_TechBeheer"
-    - "/GRP_TechBeheer"
+  # Zero-Trust Separation of Duties: GRP_PlatformAdmins and GRP_TechBeheer intentionally excluded
+  # so technical administrators cannot read confidential content_text in ecm-documents.
   users:
     - "admin"
 

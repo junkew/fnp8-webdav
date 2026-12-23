@@ -7,24 +7,30 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
-import nl.ecm.gateway.core.config.RuntimeMode;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.config.WopiConfig;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.security.RedirectUrlValidator;
@@ -32,8 +38,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Keycloak / OpenID Connect Authorization Code Flow client delegating cryptographic JWT
- * verification to {@link JwksJwtVerifier} and session storage to {@link OidcSessionStore}.
+ * Keycloak / OpenID Connect Authorization Code Flow + PKCE (RFC 7636 S256) + {@code nonce} +
+ * browser-state binding client delegating cryptographic JWT verification to {@link JwksJwtVerifier}
+ * and session storage to {@link OidcSessionStore}.
  */
 @ApplicationScoped
 public class KeycloakOidcClient {
@@ -41,6 +48,7 @@ public class KeycloakOidcClient {
     public static final String SESSION_COOKIE = "FNP8_WOPI_SID";
     private static final Logger LOG = LoggerFactory.getLogger(KeycloakOidcClient.class);
     private static final Duration DISCOVERY_TTL = Duration.ofMinutes(10);
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     @Inject
     WopiConfig config;
@@ -51,6 +59,8 @@ public class KeycloakOidcClient {
     @Inject
     OidcSessionStore sessionStore;
 
+    private final ReentrantLock clientLock = new ReentrantLock();
+    private final ReentrantLock discoveryLock = new ReentrantLock();
     private volatile HttpClient httpClient;
     private volatile OidcDiscovery cachedDiscovery;
     private volatile Instant discoveryFetchedAt = Instant.EPOCH;
@@ -63,42 +73,77 @@ public class KeycloakOidcClient {
     }
 
     public String createLoginRedirectUrl() {
+        return createLoginRedirectUrl(null);
+    }
+
+    public String createLoginRedirectUrl(String browserBindingToken) {
         RedirectUrlValidator.validateOidcRedirectConfigUri(config.oidcRedirectUri(), "wopi.oidc-redirect-uri");
         OidcDiscovery disc = fetchDiscovery();
         String issuer = config.oidcIssuer().orElseThrow();
         String authEndpoint = RedirectUrlValidator.requireTrustedExternalUrl(
                 disc.authorizationEndpoint(), issuer, "OIDC authorization_endpoint"
         );
-        String state = sessionStore.createState();
+        String codeVerifier = generateRandomToken(32);
+        String codeChallenge = sha256Base64Url(codeVerifier);
+        String nonce = generateRandomToken(24);
+        String bindingHash = browserBindingToken != null && !browserBindingToken.isBlank()
+                ? sha256Hex(browserBindingToken)
+                : null;
+        String state = sessionStore.createState(codeVerifier, nonce, bindingHash);
         return authEndpoint
                 + "?client_id=" + enc(config.oidcClientId().orElseThrow())
                 + "&redirect_uri=" + enc(config.oidcRedirectUri())
                 + "&response_type=code"
                 + "&scope=" + enc("openid profile email")
-                + "&state=" + enc(state);
+                + "&state=" + enc(state)
+                + "&nonce=" + enc(nonce)
+                + "&code_challenge=" + enc(codeChallenge)
+                + "&code_challenge_method=S256";
     }
 
     public OidcSessionStore.OidcSession completeCallback(String code, String state) {
+        return completeCallback(code, state, null);
+    }
+
+    public OidcSessionStore.OidcSession completeCallback(String code, String state, String browserBindingToken) {
         if (code == null || code.isBlank()) {
             throw new IllegalArgumentException("Missing authorization code from OIDC provider");
         }
-        if (!sessionStore.consumeState(state)) {
-            throw new IllegalArgumentException("Invalid or expired OIDC state parameter");
+        OidcSessionStore.OidcStateEntry stateEntry = sessionStore.consumeStateEntry(state)
+                .orElseThrow(() -> new IllegalArgumentException("Invalid or expired OIDC state parameter"));
+
+        if (stateEntry.bindingHash() != null && !stateEntry.bindingHash().isBlank()) {
+            String actualHash = (browserBindingToken == null || browserBindingToken.isBlank())
+                    ? ""
+                    : sha256Hex(browserBindingToken);
+            if (!MessageDigest.isEqual(
+                    stateEntry.bindingHash().getBytes(StandardCharsets.UTF_8),
+                    actualHash.getBytes(StandardCharsets.UTF_8))) {
+                throw new IllegalArgumentException("OIDC login state browser binding mismatch (possible Login CSRF)");
+            }
         }
 
         OidcDiscovery disc = fetchDiscovery();
+        String issuer = config.oidcIssuer().orElseThrow();
+        String trustedTokenEndpoint = RedirectUrlValidator.requireTrustedExternalUrl(
+                disc.tokenEndpoint(), issuer, "OIDC token_endpoint"
+        );
+
         StringBuilder form = new StringBuilder();
         form.append("grant_type=authorization_code");
         form.append("&code=").append(enc(code));
         form.append("&redirect_uri=").append(enc(config.oidcRedirectUri()));
         form.append("&client_id=").append(enc(config.oidcClientId().orElseThrow()));
+        if (stateEntry.codeVerifier() != null && !stateEntry.codeVerifier().isBlank()) {
+            form.append("&code_verifier=").append(enc(stateEntry.codeVerifier()));
+        }
         if (config.oidcClientSecret().isPresent() && !config.oidcClientSecret().get().isBlank()) {
             form.append("&client_secret=").append(enc(config.oidcClientSecret().get()));
         }
 
         try {
             HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(disc.tokenEndpoint()))
+                    .uri(URI.create(trustedTokenEndpoint))
                     .timeout(Duration.ofSeconds(10))
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .POST(HttpRequest.BodyPublishers.ofString(form.toString(), StandardCharsets.UTF_8))
@@ -106,7 +151,8 @@ public class KeycloakOidcClient {
 
             HttpResponse<String> res = httpClient().send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (res.statusCode() < 200 || res.statusCode() >= 300) {
-                throw new IllegalStateException("OIDC token exchange failed (" + res.statusCode() + "): " + res.body());
+                LOG.warn("OIDC token exchange failed with HTTP {}", res.statusCode());
+                throw new IllegalStateException("OIDC token exchange failed (HTTP " + res.statusCode() + ")");
             }
 
             JsonObject tokenJson = new JsonObject(res.body());
@@ -116,12 +162,27 @@ public class KeycloakOidcClient {
 
             JsonObject accessClaims = verifyJwt(accessToken)
                     .orElseThrow(() -> new IllegalStateException("OIDC access_token failed JWKS verification"));
-            JsonObject idClaims = (idToken != null && !idToken.isBlank())
-                    ? verifyJwt(idToken).orElse(new JsonObject())
-                    : new JsonObject();
+
+            // Fail-closed: if an id_token is present, it MUST pass cryptographic verification + nonce check
+            JsonObject idClaims = new JsonObject();
+            if (idToken != null && !idToken.isBlank()) {
+                idClaims = verifyJwt(idToken)
+                        .orElseThrow(() -> new IllegalStateException("OIDC id_token failed JWKS verification"));
+                if (stateEntry.nonce() != null && !stateEntry.nonce().isBlank()) {
+                    String tokenNonce = idClaims.getString("nonce", "");
+                    if (!stateEntry.nonce().equals(tokenNonce)) {
+                        throw new IllegalStateException("OIDC id_token nonce mismatch");
+                    }
+                }
+            }
 
             GatewayPrincipal principal = buildPrincipal(accessClaims, idClaims, accessToken);
-            Instant expiresAt = Instant.now().plusSeconds(Math.max(60L, expiresIn));
+            Instant now = Instant.now();
+            Instant fromExpiresIn = now.plusSeconds(Math.max(60L, expiresIn));
+            Long jwtExpSec = accessClaims.getLong("exp");
+            Instant fromJwtExp = (jwtExpSec != null && jwtExpSec > 0) ? Instant.ofEpochSecond(jwtExpSec) : fromExpiresIn;
+            Instant expiresAt = fromJwtExp.isBefore(fromExpiresIn) ? fromJwtExp : fromExpiresIn;
+
             OidcSessionStore.OidcSession session = sessionStore.putSession(
                     principal, accessToken, idToken, expiresAt, accessClaims
             );
@@ -132,7 +193,7 @@ public class KeycloakOidcClient {
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
-            throw new IllegalStateException("OIDC token exchange error: " + e.getMessage(), e);
+            throw new IllegalStateException("OIDC token exchange error", e);
         }
     }
 
@@ -178,10 +239,17 @@ public class KeycloakOidcClient {
 
     public Optional<JsonObject> verifyJwt(String jwt) {
         String expectedIssuer = config.oidcIssuer().orElse(null);
+        String expectedAudience = config.oidcClientId().filter(s -> !s.isBlank()).orElse(null);
         return jwtVerifier.verify(
                 jwt,
                 expectedIssuer,
-                isConfigured() ? () -> fetchDiscovery().jwksUri() : null,
+                expectedAudience,
+                isConfigured() ? () -> {
+                    OidcDiscovery disc = fetchDiscovery();
+                    return RedirectUrlValidator.requireTrustedExternalUrl(
+                            disc.jwksUri(), config.oidcIssuer().orElse(""), "OIDC jwks_uri"
+                    );
+                } : null,
                 httpClient()
         );
     }
@@ -221,10 +289,10 @@ public class KeycloakOidcClient {
         if (existing != null) {
             return existing;
         }
-        synchronized (this) {
+        clientLock.lock();
+        try {
             if (httpClient == null) {
                 HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5));
-                // Strictly refuse trust-all TLS in LaunchMode.NORMAL even if misconfigured
                 if (config.oidcDisableSslVerification() && !RuntimeMode.current().isProduction()) {
                     builder.sslContext(createNonProdTrustAllSslContext());
                     SSLParameters params = new SSLParameters();
@@ -234,6 +302,17 @@ public class KeycloakOidcClient {
                 httpClient = builder.build();
             }
             return httpClient;
+        } finally {
+            clientLock.unlock();
+        }
+    }
+
+    @PreDestroy
+    void closeClient() {
+        HttpClient existing = httpClient;
+        httpClient = null;
+        if (existing != null) {
+            existing.close();
         }
     }
 
@@ -242,7 +321,8 @@ public class KeycloakOidcClient {
         if (current != null && Duration.between(discoveryFetchedAt, Instant.now()).compareTo(DISCOVERY_TTL) < 0) {
             return current;
         }
-        synchronized (this) {
+        discoveryLock.lock();
+        try {
             if (cachedDiscovery != null && Duration.between(discoveryFetchedAt, Instant.now()).compareTo(DISCOVERY_TTL) < 0) {
                 return cachedDiscovery;
             }
@@ -274,6 +354,8 @@ public class KeycloakOidcClient {
             } catch (Exception e) {
                 throw new IllegalStateException("Failed loading OIDC discovery from " + url + ": " + e.getMessage(), e);
             }
+        } finally {
+            discoveryLock.unlock();
         }
     }
 
@@ -293,6 +375,30 @@ public class KeycloakOidcClient {
             }
         }
         addStrings(claims.getJsonArray("roles"), out);
+    }
+
+    public static String generateRandomToken(int numBytes) {
+        byte[] bytes = new byte[numBytes];
+        SECURE_RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    private static String sha256Base64Url(String input) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.US_ASCII));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     private static SSLContext createNonProdTrustAllSslContext() {

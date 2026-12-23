@@ -11,6 +11,7 @@ import java.security.KeyPairGenerator;
 import java.security.Signature;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Set;
 
 import io.quarkus.test.common.http.TestHTTPResource;
 import io.quarkus.test.junit.QuarkusTest;
@@ -18,10 +19,16 @@ import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.backend.memory.InMemoryDavRepository;
+import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.domain.VersioningPolicy;
 import nl.ecm.gateway.core.lock.InMemoryLockManager;
+import nl.ecm.gateway.protocol.wopi.WopiDiscoveryClient;
+import nl.ecm.gateway.protocol.wopi.WopiFileIdCodec;
 import nl.ecm.gateway.protocol.wopi.WopiSessionCoordinator;
+import nl.ecm.gateway.protocol.wopi.WopiTokenService;
 import nl.ecm.gateway.security.oidc.JwksJwtVerifier;
+import nl.ecm.gateway.security.oidc.OidcSessionStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -46,6 +53,15 @@ class WopiProtocolTest {
 
     @Inject
     JwksJwtVerifier jwtVerifier;
+
+    @Inject
+    WopiDiscoveryClient discoveryClient;
+
+    @Inject
+    WopiTokenService tokenService;
+
+    @Inject
+    OidcSessionStore oidcSessionStore;
 
     private final HttpClient http = HttpClient.newHttpClient();
 
@@ -208,6 +224,73 @@ class WopiProtocolTest {
         assertEquals(200, ui.statusCode());
         assertTrue(ui.body().contains("shared.docx"));
         assertTrue(ui.body().contains("WOPI sessie"));
+    }
+
+    @Test
+    void wopiMetadataValidateRequiresAuthProofKeyAndOidcSidRevocationWork() throws Exception {
+        assertEquals(201, send("PUT", "/docs/check.docx", "doc-bytes").statusCode());
+
+        // 1. /wopi/metadata/validate MUST enforce authentication (reject invalid Bearer JWT with 401)
+        String badJwt = buildUnsignedJwt("attacker", new JsonArray().add("admin"));
+        assertEquals(401, send("GET", "/wopi/metadata/validate?path=/docs/check.docx", null,
+                "Authorization", "Bearer " + badJwt).statusCode());
+        assertEquals(200, send("GET", "/wopi/metadata/validate?path=/docs/check.docx&user=elwin", null).statusCode());
+
+        // 2. MS-WOPI §3.3.5.1.1 RSA proof-key verification
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        discoveryClient.setProofKeysForTest(kp.getPublic(), null);
+        try {
+            String accessToken = "tok-12345";
+            String fullUrl = "https://gateway.example.com/wopi/files/L2RvY3MvY2hlY2suZG9jeA?access_token=tok-12345";
+            long nowTicks = (System.currentTimeMillis() * 10_000L) + 621_355_968_000_000_000L;
+            byte[] expectedBytes = buildWopiProofBytes(accessToken, fullUrl, nowTicks);
+            Signature sig = Signature.getInstance("SHA256withRSA");
+            sig.initSign(kp.getPrivate());
+            sig.update(expectedBytes);
+            String proofB64 = Base64.getEncoder().encodeToString(sig.sign());
+
+            assertTrue(discoveryClient.verifyWopiProof(accessToken, fullUrl, String.valueOf(nowTicks), proofB64, null));
+            assertFalse(discoveryClient.verifyWopiProof("wrong-token", fullUrl, String.valueOf(nowTicks), proofB64, null));
+            assertFalse(discoveryClient.verifyWopiProof(accessToken, fullUrl, "0", proofB64, null));
+        } finally {
+            discoveryClient.setProofKeysForTest(null, null);
+        }
+
+        // 3. OIDC sid-bound WOPI tokens rehydrate live bearerToken and revoke immediately on logout
+        GatewayPrincipal oidcUser = GatewayPrincipal.oidc(
+                "jan", "Jan Jansen", Set.of("fnp8-editor"), Set.of("GRP_Editors"), "live-oidc-bearer-jwt"
+        );
+        OidcSessionStore.OidcSession session = oidcSessionStore.putSession(
+                oidcUser, "live-oidc-bearer-jwt", "id-token-1", Instant.now().plusSeconds(300), new JsonObject()
+        );
+        DavPath docPath = DavPath.of("/docs/check.docx");
+        String fid = WopiFileIdCodec.encode(docPath);
+        WopiTokenService.IssuedToken issued = tokenService.issue(oidcUser, true, docPath, session.sessionId());
+
+        var verified = tokenService.verify(issued.accessToken(), fid);
+        assertTrue(verified.isPresent());
+        assertEquals("live-oidc-bearer-jwt", verified.get().principal().bearerToken());
+
+        oidcSessionStore.remove(session.sessionId());
+        assertTrue(tokenService.verify(issued.accessToken(), fid).isEmpty(),
+                "WOPI token bound to OIDC session must be immediately revoked upon logout");
+    }
+
+    private static byte[] buildWopiProofBytes(String token, String url, long ticks) throws Exception {
+        byte[] tb = token.getBytes(StandardCharsets.UTF_8);
+        byte[] ub = url.toUpperCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream dos = new java.io.DataOutputStream(bos);
+        dos.writeInt(tb.length);
+        dos.write(tb);
+        dos.writeInt(ub.length);
+        dos.write(ub);
+        dos.writeInt(8);
+        dos.writeLong(ticks);
+        dos.flush();
+        return bos.toByteArray();
     }
 
     private JsonObject mintToken(String path, String devUser, String authHeader) throws Exception {

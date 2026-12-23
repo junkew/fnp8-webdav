@@ -136,11 +136,16 @@ public class WindowsDesktopIniPolicy implements NodeWritePolicy {
                 || hasNonBlank(props, BuiltInFolderNamingConventionRule.PROP_ZAAK_NUMMER);
     }
 
+    private static final java.util.regex.Pattern SAFE_ICON_RESOURCE = java.util.regex.Pattern.compile(
+            "^%SystemRoot%\\\\System32\\\\(shell32|imageres|ddores)\\.dll,-?[0-9]{1,5}$",
+            java.util.regex.Pattern.CASE_INSENSITIVE
+    );
+
     public static String resolveIconResource(DavNode folder) {
         Map<DavPropertyName, String> props = folder.customProperties();
         if (props != null) {
-            String explicit = props.get(PROP_ICON_RESOURCE);
-            if (explicit != null && !explicit.isBlank()) {
+            String explicit = findPropertyValue(props, PROP_ICON_RESOURCE);
+            if (explicit != null && !explicit.isBlank() && SAFE_ICON_RESOURCE.matcher(explicit.trim()).matches()) {
                 return explicit.trim();
             }
         }
@@ -170,9 +175,11 @@ public class WindowsDesktopIniPolicy implements NodeWritePolicy {
             return singleLine(policy.reason());
         }
         Map<DavPropertyName, String> props = folder.customProperties();
-        if (props != null && hasNonBlank(props, BuiltInFolderNamingConventionRule.PROP_ZAAK_NUMMER)) {
-            String zaak = props.get(BuiltInFolderNamingConventionRule.PROP_ZAAK_NUMMER).trim();
-            return "Zaakmap " + zaak + " (documenten erven dit zaaknummer automatisch over)";
+        if (props != null) {
+            String zaak = findPropertyValue(props, BuiltInFolderNamingConventionRule.PROP_ZAAK_NUMMER);
+            if (zaak != null && !zaak.isBlank()) {
+                return singleLine("Zaakmap " + zaak.trim() + " (documenten erven dit zaaknummer automatisch over)");
+            }
         }
         if (!policy.allowFiles() && !policy.allowSubfolders()) {
             return "Archiefmap (alleen-lezen): geen nieuwe bestanden of submappen toegestaan.";
@@ -187,11 +194,27 @@ public class WindowsDesktopIniPolicy implements NodeWritePolicy {
     }
 
     public static String renderDesktopIniText(DavNode folder) {
-        String icon = resolveIconResource(folder);
-        String tip = resolveInfoTip(folder);
+        String icon = singleLine(resolveIconResource(folder));
+        String tip = singleLine(resolveInfoTip(folder));
         return "[.ShellClassInfo]\r\n"
                 + "IconResource=" + icon + "\r\n"
                 + "InfoTip=" + tip + "\r\n";
+    }
+
+    private static String findPropertyValue(Map<DavPropertyName, String> props, DavPropertyName key) {
+        String direct = props.get(key);
+        if (direct != null && !direct.isBlank()) {
+            return direct;
+        }
+        for (Map.Entry<DavPropertyName, String> e : props.entrySet()) {
+            if (e.getKey() != null
+                    && key.localName().equalsIgnoreCase(e.getKey().localName())
+                    && e.getValue() != null
+                    && !e.getValue().isBlank()) {
+                return e.getValue();
+            }
+        }
+        return null;
     }
 
     /**

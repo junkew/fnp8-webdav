@@ -19,6 +19,7 @@ import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavNode;
 import nl.ecm.gateway.core.domain.DavPath;
@@ -176,6 +177,7 @@ public class RestRbacAdminApiHandler {
      * active caller's OIDC/JWT groups into one canonical overview with status &amp; DLP limits.
      */
     public void listDirectoryGroups(RoutingContext ctx, GatewayPrincipal principal) {
+        requireAnyAdmin(principal, "Alleen ECM- of afdelingsbeheerders mogen de groepsdirectory raadplegen.");
         String q = ctx.request().getParam("q");
         String query = q == null ? "" : q.trim();
         String queryLower = query.toLowerCase(Locale.ROOT);
@@ -438,6 +440,7 @@ public class RestRbacAdminApiHandler {
      * </ol>
      */
     public void listDirectoryUsers(RoutingContext ctx, GatewayPrincipal principal) {
+        requireAnyAdmin(principal, "Alleen ECM- of afdelingsbeheerders mogen de gebruikersdirectory raadplegen.");
         String query = Optional.ofNullable(ctx.request().getParam("q")).orElse("").trim();
         String queryLower = query.toLowerCase(Locale.ROOT);
         int limit = RestContentApiHandler.parseIntParam(ctx, "limit", 200, 1, 500);
@@ -772,6 +775,7 @@ public class RestRbacAdminApiHandler {
         String actor = Optional.ofNullable(ctx.request().getParam("actor")).orElse("").trim();
         int limit = RestContentApiHandler.parseIntParam(ctx, "limit", 100, 1, 500);
         AdminContext adminCtx = resolveAdminContext(principal);
+        requireAnyAdmin(adminCtx, "Alleen ECM- of afdelingsbeheerders mogen de ACL audit-log inzien.");
 
         List<AclAuditEntry> rawEntries = stateRegistry.active().listAclAudit(pathPrefix, actor, limit);
         JsonArray out = new JsonArray();
@@ -860,6 +864,7 @@ public class RestRbacAdminApiHandler {
 
     public void saveNodeAcl(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
         DavPath path = RestContentApiHandler.parsePathParam(ctx, body.getString("path", "/"));
+        enforceScopeAccess(resolveAdminContext(principal), path);
         boolean inherit = body.getBoolean("inheritFromParent", !path.isRoot());
         List<AclAssignment> localAssignments = new ArrayList<>();
         JsonArray arr = body.getJsonArray("localAssignments");
@@ -898,6 +903,7 @@ public class RestRbacAdminApiHandler {
 
     public void deleteNodeAcl(RoutingContext ctx, GatewayPrincipal principal) {
         DavPath path = RestContentApiHandler.parsePathParam(ctx, "/");
+        enforceScopeAccess(resolveAdminContext(principal), path);
         stateRegistry.active().deleteNodeAcl(path);
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
@@ -905,6 +911,7 @@ public class RestRbacAdminApiHandler {
     }
 
     public void resolveDirectoryUserGroups(RoutingContext ctx, GatewayPrincipal principal) {
+        requireAnyAdmin(principal, "Alleen ECM- of afdelingsbeheerders mogen groepslidmaatschappen opvragen.");
         String user = Optional.ofNullable(ctx.request().getParam("user")).orElse("").trim();
         if (user.isEmpty()) {
             throw DavException.badRequest("Query parameter 'user' is required");
@@ -923,6 +930,7 @@ public class RestRbacAdminApiHandler {
     }
 
     public void simulate(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
+        requireAnyAdmin(principal, "Alleen ECM- of afdelingsbeheerders mogen de rechtensimulator gebruiken.");
         DavPath path = DavPath.of(body.getString("path", "/"));
         String testUserId = body.getString("userId", principal.userId());
         Set<String> testRoles = parseStringSet(body.getJsonArray("roles"));
@@ -992,8 +1000,12 @@ public class RestRbacAdminApiHandler {
     // --- Phase 2: Delegated Department / Subtree Administration Scopes ---
 
     public void listScopes(RoutingContext ctx, GatewayPrincipal principal) {
+        AdminContext adminCtx = resolveAdminContext(principal);
+        requireAnyAdmin(adminCtx, "Alleen ECM- of afdelingsbeheerders mogen afdelings-scopes inzien.");
         AppStateStore state = stateRegistry.active();
-        List<DepartmentScope> scopes = state.listDepartmentScopes();
+        List<DepartmentScope> scopes = adminCtx.isCentralAdmin()
+                ? state.listDepartmentScopes()
+                : adminCtx.allowedScopes();
         JsonArray arr = new JsonArray();
         for (DepartmentScope s : scopes) {
             arr.add(s.toJson());
@@ -1049,11 +1061,13 @@ public class RestRbacAdminApiHandler {
         boolean syncNative = Boolean.TRUE.equals(body.getBoolean("syncNative", false));
         String reason = Optional.ofNullable(body.getString("reason")).orElse("").trim();
 
+        AdminContext adminCtx = resolveAdminContext(principal);
+        DepartmentScope targetScope = enforceScopeAccess(adminCtx, dstPath);
+        enforceScopeAccess(adminCtx, srcPath);
+
         Optional<NativeAclSyncPort> nativePortOpt = findActiveNativeAclPort();
         if (nativePortOpt.isPresent()) {
             NativeAclSyncPort nativePort = nativePortOpt.get();
-            AdminContext adminCtx = resolveAdminContext(principal);
-            DepartmentScope targetScope = enforceScopeAccess(adminCtx, dstPath);
             JsonObject srcNative = nativePort.inspectNativeAcl(principal, srcPath);
             JsonObject dstNative = nativePort.inspectNativeAcl(principal, dstPath);
             if (!dryRun) {
@@ -1189,11 +1203,12 @@ public class RestRbacAdminApiHandler {
         boolean syncNative = Boolean.TRUE.equals(body.getBoolean("syncNative", false));
         String reason = Optional.ofNullable(body.getString("reason")).orElse("").trim();
 
+        AdminContext adminCtx = resolveAdminContext(principal);
+        DepartmentScope scope = enforceScopeAccess(adminCtx, rootPath);
+
         Optional<NativeAclSyncPort> nativePortOpt = findActiveNativeAclPort();
         if (nativePortOpt.isPresent()) {
             NativeAclSyncPort nativePort = nativePortOpt.get();
-            AdminContext adminCtx = resolveAdminContext(principal);
-            DepartmentScope scope = enforceScopeAccess(adminCtx, rootPath);
             if (!adminCtx.isCentralAdmin() && scope != null) {
                 if (FileNetAccessMaskDecoder.isSystemPrincipal(fromGroup)
                         || FileNetAccessMaskDecoder.isSystemPrincipal(toGroup)
@@ -1344,6 +1359,7 @@ public class RestRbacAdminApiHandler {
     public void auditSubtreeAcls(RoutingContext ctx, GatewayPrincipal principal) {
         String rawRoot = ctx.request().getParam("rootPath");
         DavPath rootPath = DavPath.of(rawRoot == null || rawRoot.isBlank() ? "/" : rawRoot);
+        enforceScopeAccess(resolveAdminContext(principal), rootPath);
         String format = Optional.ofNullable(ctx.request().getParam("format")).orElse("json").trim().toLowerCase(Locale.ROOT);
 
         Optional<NativeAclSyncPort> nativePortOpt = findActiveNativeAclPort();
@@ -1599,14 +1615,14 @@ public class RestRbacAdminApiHandler {
             }
         }
 
-        boolean isCentral = principal.authType() == GatewayPrincipal.AuthType.DEV_PERSONA
-                || principal.authType() == GatewayPrincipal.AuthType.SERVICE_ACCOUNT;
-        if (!isCentral) {
-            String normUser = FileNetAccessMaskDecoder.normalizePrincipal(principal.userId());
-            if (CENTRAL_ADMIN_TOKENS.contains(normUser)) {
-                isCentral = true;
-            }
-        }
+        // Never grant central admin via DEV_PERSONA/SERVICE_ACCOUNT in PRODUCTION.
+        // In local dev/test, only explicit dev-admin personas ("elwin", "admin") or SERVICE_ACCOUNT get central admin
+        // so non-admin personas ("lezer", "zoeker", "collega") are strictly tested as unprivileged users.
+        boolean isCentral = !RuntimeMode.current().isProduction()
+                && (principal.authType() == GatewayPrincipal.AuthType.SERVICE_ACCOUNT
+                        || (principal.authType() == GatewayPrincipal.AuthType.DEV_PERSONA
+                                && ("elwin".equalsIgnoreCase(principal.userId())
+                                        || "admin".equalsIgnoreCase(principal.userId()))));
         if (!isCentral) {
             for (String g : effectiveGroups) {
                 if (CENTRAL_ADMIN_TOKENS.contains(FileNetAccessMaskDecoder.normalizePrincipal(g))) {
@@ -1635,8 +1651,18 @@ public class RestRbacAdminApiHandler {
         return new AdminContext(isCentral, isDelegated, Set.copyOf(effectiveGroups), allowedScopes, nativePort.isPresent());
     }
 
-    private void requireCentralAdmin(GatewayPrincipal principal, String message) {
+    public void requireCentralAdmin(GatewayPrincipal principal, String message) {
         if (!resolveAdminContext(principal).isCentralAdmin()) {
+            throw DavException.forbidden(message);
+        }
+    }
+
+    private void requireAnyAdmin(GatewayPrincipal principal, String message) {
+        requireAnyAdmin(resolveAdminContext(principal), message);
+    }
+
+    private static void requireAnyAdmin(AdminContext adminCtx, String message) {
+        if (!adminCtx.isCentralAdmin() && !adminCtx.isDelegatedAdmin()) {
             throw DavException.forbidden(message);
         }
     }
@@ -1934,8 +1960,11 @@ public class RestRbacAdminApiHandler {
 
     private static String csvCell(String raw) {
         String s = raw == null ? "" : raw;
-        if (!s.isEmpty() && (s.startsWith("=") || s.startsWith("+") || s.startsWith("-") || s.startsWith("@"))) {
-            s = "'" + s;
+        if (!s.isEmpty()) {
+            char first = s.charAt(0);
+            if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r') {
+                s = "'" + s;
+            }
         }
         if (s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")) {
             return "\"" + s.replace("\"", "\"\"") + "\"";

@@ -19,10 +19,15 @@ import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.WopiConfig;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.security.oidc.OidcSessionStore;
 
 /**
  * Issues and verifies short-lived HMAC-SHA256 signed WOPI {@code access_token} values scoped
- * to {@code (principal, fileId, canWrite, expiry)}.
+ * to {@code (principal, fileId, canWrite, expiry, optional oidcSessionId)}.
+ *
+ * <p>When bound to an {@link OidcSessionStore} session ({@code sid} claim), verification
+ * re-hydrates the user's live OIDC {@code bearerToken} for passwordless IBM FileNet P8
+ * {@code OpenTokenCredentials} propagation AND immediately revokes the WOPI token upon logout.
  */
 @ApplicationScoped
 public class WopiTokenService {
@@ -32,7 +37,19 @@ public class WopiTokenService {
     @Inject
     WopiConfig config;
 
+    @Inject
+    OidcSessionStore oidcSessionStore;
+
     public IssuedToken issue(GatewayPrincipal principal, boolean canWrite, DavPath documentPath) {
+        return issue(principal, canWrite, documentPath, null);
+    }
+
+    public IssuedToken issue(
+            GatewayPrincipal principal,
+            boolean canWrite,
+            DavPath documentPath,
+            String oidcSessionId
+    ) {
         long expiresAtEpochMillis = Instant.now().plusSeconds(config.tokenTtlSeconds()).toEpochMilli();
         String fileId = WopiFileIdCodec.encode(documentPath);
 
@@ -45,6 +62,9 @@ public class WopiTokenService {
                 .put("roles", new JsonArray(principal.roles().stream().toList()))
                 .put("groups", new JsonArray(principal.groups().stream().toList()))
                 .put("exp", expiresAtEpochMillis);
+        if (oidcSessionId != null && !oidcSessionId.isBlank()) {
+            payload.put("sid", oidcSessionId);
+        }
 
         String payloadB64 = Base64.getUrlEncoder()
                 .withoutPadding()
@@ -54,7 +74,7 @@ public class WopiTokenService {
     }
 
     public Optional<VerifiedToken> verify(String token, String expectedFileId) {
-        if (token == null || token.isBlank()) {
+        if (token == null || token.isBlank() || expectedFileId == null || expectedFileId.isBlank()) {
             return Optional.empty();
         }
         int dot = token.indexOf('.');
@@ -79,13 +99,28 @@ public class WopiTokenService {
                 return Optional.empty();
             }
             String fid = obj.getString("fid");
-            if (expectedFileId != null && !expectedFileId.equals(fid)) {
+            if (!expectedFileId.equals(fid)) {
                 return Optional.empty();
+            }
+
+            GatewayPrincipal.AuthType authType = parseAuthType(obj.getString("auth"));
+            if (authType == null) {
+                return Optional.empty();
+            }
+
+            boolean canWrite = Boolean.TRUE.equals(obj.getBoolean("w", false));
+            String sid = obj.getString("sid");
+            if (sid != null && !sid.isBlank() && oidcSessionStore != null) {
+                // Re-hydrate live OIDC session (revokes WOPI token immediately on logout + restores bearerToken for FileNet CPE!)
+                Optional<OidcSessionStore.OidcSession> activeSession = oidcSessionStore.find(sid);
+                if (activeSession.isEmpty()) {
+                    return Optional.empty();
+                }
+                return Optional.of(new VerifiedToken(activeSession.get().principal(), canWrite, fid, exp));
             }
 
             Set<String> roles = readStringSet(obj.getJsonArray("roles"));
             Set<String> groups = readStringSet(obj.getJsonArray("groups"));
-            GatewayPrincipal.AuthType authType = parseAuthType(obj.getString("auth"));
             GatewayPrincipal principal = new GatewayPrincipal(
                     obj.getString("sub", "unknown"),
                     obj.getString("name", obj.getString("sub", "unknown")),
@@ -95,7 +130,6 @@ public class WopiTokenService {
                     null,
                     null
             );
-            boolean canWrite = Boolean.TRUE.equals(obj.getBoolean("w", false));
             return Optional.of(new VerifiedToken(principal, canWrite, fid, exp));
         } catch (Exception e) {
             return Optional.empty();
@@ -118,13 +152,13 @@ public class WopiTokenService {
     }
 
     private static GatewayPrincipal.AuthType parseAuthType(String raw) {
-        if (raw == null) {
-            return GatewayPrincipal.AuthType.DEV_PERSONA;
+        if (raw == null || raw.isBlank()) {
+            return null;
         }
         try {
             return GatewayPrincipal.AuthType.valueOf(raw);
         } catch (IllegalArgumentException e) {
-            return GatewayPrincipal.AuthType.DEV_PERSONA;
+            return null;
         }
     }
 
@@ -144,6 +178,6 @@ public class WopiTokenService {
     public record IssuedToken(String accessToken, long accessTokenTtlMillis, String fileId) {
     }
 
-    public record VerifiedToken(GatewayPrincipal principal, boolean canWrite, String fileId, long expiresAtEpochMillis) {
+    public record VerifiedToken(GatewayPrincipal principal, boolean canWrite, String fileId, long expiresAtMillis) {
     }
 }

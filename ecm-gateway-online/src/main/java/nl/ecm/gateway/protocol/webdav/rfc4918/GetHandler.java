@@ -61,7 +61,17 @@ public class GetHandler implements WebDavMethodHandler {
 
         boolean virtualInfo = isVirtualSystemFile(node);
         if (!virtualInfo) {
-            contentDownloadRateLimiter.enforce(ctx.routingContext(), ctx.principal(), node.path());
+            if (!node.path().isRoot()) {
+                nl.ecm.gateway.core.domain.FolderWritePolicy parentPolicy = ctx.repository()
+                        .find(ctx.principal(), node.path().parent())
+                        .map(nl.ecm.gateway.core.domain.FolderWritePolicy::fromNode)
+                        .orElse(nl.ecm.gateway.core.domain.FolderWritePolicy.UNRESTRICTED);
+                if (parentPolicy.blockDownload()) {
+                    throw DavException.forbidden(parentPolicy.reason().isEmpty()
+                            ? "Downloaden/exporteren is geblokkeerd door DLP-beleid op map '" + node.path().parent().value() + "'."
+                            : parentPolicy.reason());
+                }
+            }
         }
 
         if (matchesIfNoneMatch(ctx.header("If-None-Match"), node.etag())) {
@@ -71,6 +81,10 @@ public class GetHandler implements WebDavMethodHandler {
                     .putHeader("Last-Modified", DavContext.formatHttpDate(node.lastModifiedAt()))
                     .end();
             return;
+        }
+
+        if (!virtualInfo) {
+            contentDownloadRateLimiter.enforce(ctx.routingContext(), ctx.principal(), node.path());
         }
 
         try (DavContentStream content = ctx.repository().openContent(ctx.principal(), node.path())) {

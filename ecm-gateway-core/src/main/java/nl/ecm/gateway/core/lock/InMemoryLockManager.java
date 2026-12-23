@@ -53,6 +53,13 @@ public class InMemoryLockManager implements LockManager {
         return acquireWithToken(path, token, scope, depth, owner, timeoutSeconds, actor);
     }
 
+    private static final long MIN_TIMEOUT_SECONDS = 1L;
+    private static final long MAX_TIMEOUT_SECONDS = 86_400L;
+
+    private static long clampTimeout(long timeoutSeconds) {
+        return Math.max(MIN_TIMEOUT_SECONDS, Math.min(timeoutSeconds, MAX_TIMEOUT_SECONDS));
+    }
+
     @Override
     public DavLock acquireWithToken(
             DavPath path,
@@ -63,25 +70,29 @@ public class InMemoryLockManager implements LockManager {
             long timeoutSeconds,
             String actor
     ) {
+        long safeTimeout = clampTimeout(timeoutSeconds);
         rwLock.writeLock().lock();
         try {
             pruneExpiredLocked();
             DavLock sameToken = locksByToken.get(explicitToken);
-            if (sameToken != null && sameToken.covers(path)) {
-                DavLock refreshed = new DavLock(
-                        sameToken.token(),
-                        sameToken.path(),
-                        sameToken.scope(),
-                        sameToken.type(),
-                        sameToken.depth(),
-                        owner != null && !owner.isBlank() ? owner : sameToken.owner(),
-                        timeoutSeconds,
-                        Instant.now().plusSeconds(timeoutSeconds),
-                        sameToken.createdBy(),
-                        sameToken.modified()
-                );
-                locksByToken.put(explicitToken, refreshed);
-                return refreshed;
+            if (sameToken != null) {
+                if (sameToken.covers(path)) {
+                    DavLock refreshed = new DavLock(
+                            sameToken.token(),
+                            sameToken.path(),
+                            sameToken.scope(),
+                            sameToken.type(),
+                            sameToken.depth(),
+                            owner != null && !owner.isBlank() ? owner : sameToken.owner(),
+                            safeTimeout,
+                            Instant.now().plusSeconds(safeTimeout),
+                            sameToken.createdBy(),
+                            sameToken.modified()
+                    );
+                    locksByToken.put(explicitToken, refreshed);
+                    return refreshed;
+                }
+                throw DavException.conflict("Lock token is already in use on another resource: " + sameToken.path());
             }
             for (DavLock existing : locksByToken.values()) {
                 boolean overlaps = existing.covers(path)
@@ -91,8 +102,8 @@ public class InMemoryLockManager implements LockManager {
                 }
             }
 
-            Instant expires = Instant.now().plusSeconds(timeoutSeconds);
-            DavLock lock = new DavLock(explicitToken, path, scope, "write", depth, owner, timeoutSeconds, expires, actor, false);
+            Instant expires = Instant.now().plusSeconds(safeTimeout);
+            DavLock lock = new DavLock(explicitToken, path, scope, "write", depth, owner, safeTimeout, expires, actor, false);
             locksByToken.put(explicitToken, lock);
             return lock;
         } finally {
@@ -102,6 +113,7 @@ public class InMemoryLockManager implements LockManager {
 
     @Override
     public DavLock refresh(DavPath path, String token, long timeoutSeconds) {
+        long safeTimeout = clampTimeout(timeoutSeconds);
         rwLock.writeLock().lock();
         try {
             pruneExpiredLocked();
@@ -116,13 +128,53 @@ public class InMemoryLockManager implements LockManager {
                     existing.type(),
                     existing.depth(),
                     existing.owner(),
-                    timeoutSeconds,
-                    Instant.now().plusSeconds(timeoutSeconds),
+                    safeTimeout,
+                    Instant.now().plusSeconds(safeTimeout),
                     existing.createdBy(),
                     existing.modified()
             );
             locksByToken.put(token, refreshed);
             return refreshed;
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public DavLock relock(
+            DavPath path,
+            String oldToken,
+            String newToken,
+            String owner,
+            long timeoutSeconds,
+            String actor
+    ) {
+        long safeTimeout = clampTimeout(timeoutSeconds);
+        rwLock.writeLock().lock();
+        try {
+            pruneExpiredLocked();
+            DavLock existing = locksByToken.get(oldToken);
+            if (existing == null || !existing.covers(path)) {
+                throw DavException.conflict("Active lock does not match expected old token");
+            }
+            if (!oldToken.equals(newToken) && locksByToken.containsKey(newToken)) {
+                throw DavException.conflict("New lock token is already active on another resource");
+            }
+            locksByToken.remove(oldToken);
+            DavLock next = new DavLock(
+                    newToken,
+                    existing.path(),
+                    existing.scope(),
+                    existing.type(),
+                    existing.depth(),
+                    owner != null && !owner.isBlank() ? owner : existing.owner(),
+                    safeTimeout,
+                    Instant.now().plusSeconds(safeTimeout),
+                    actor != null && !actor.isBlank() ? actor : existing.createdBy(),
+                    existing.modified()
+            );
+            locksByToken.put(newToken, next);
+            return next;
         } finally {
             rwLock.writeLock().unlock();
         }

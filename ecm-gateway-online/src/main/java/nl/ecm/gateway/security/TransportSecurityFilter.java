@@ -38,7 +38,7 @@ public class TransportSecurityFilter {
 
     public void handle(RoutingContext ctx) {
         String path = ctx.request().path();
-        if (path != null && ("/q".equals(path) || path.startsWith("/q/"))) {
+        if (path != null && ("/q/health".equals(path) || path.startsWith("/q/health/"))) {
             ctx.next();
             return;
         }
@@ -90,7 +90,8 @@ public class TransportSecurityFilter {
     }
 
     public static boolean isSecureRequest(RoutingContext ctx) {
-        return isSecureRequest(ctx, true);
+        // Fail-safe: never trust X-Forwarded-Proto unless explicitly opted-in via overload
+        return isSecureRequest(ctx, false);
     }
 
     public static boolean isSecureRequest(RoutingContext ctx, boolean trustForwardedHeaders) {

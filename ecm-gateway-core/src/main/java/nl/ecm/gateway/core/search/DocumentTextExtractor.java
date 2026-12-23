@@ -21,6 +21,9 @@ import java.util.zip.ZipInputStream;
 public final class DocumentTextExtractor {
 
     private static final int MAX_EXTRACTED_CHARS = 100_000;
+    private static final int MAX_ZIP_ENTRIES = 200;
+    private static final long MAX_ZIP_ENTRY_BYTES = 2 * 1024 * 1024L;
+    private static final long MAX_TOTAL_DECOMPRESSED_BYTES = 10 * 1024 * 1024L;
     private static final Pattern XML_TAG = Pattern.compile("<[^>]+>");
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private static final Pattern PDF_TEXT_LITERAL = Pattern.compile("\\(([^()\\\\]{3,200})\\)\\s*Tj");
@@ -78,9 +81,17 @@ public final class DocumentTextExtractor {
 
     private static String extractOoxmlText(byte[] zipBytes) throws IOException {
         StringBuilder out = new StringBuilder();
+        int entryCount = 0;
+        long totalDecompressed = 0L;
         try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null && out.length() < MAX_EXTRACTED_CHARS) {
+                if (++entryCount > MAX_ZIP_ENTRIES) {
+                    break;
+                }
+                if (entry.isDirectory()) {
+                    continue;
+                }
                 String entryName = entry.getName().toLowerCase(Locale.ROOT);
                 boolean interesting = entryName.equals("word/document.xml")
                         || entryName.equals("word/header1.xml")
@@ -91,7 +102,13 @@ public final class DocumentTextExtractor {
                 if (!interesting) {
                     continue;
                 }
-                byte[] xmlBytes = readCapped(zis, 2 * 1024 * 1024L);
+                long remainingArchiveBudget = MAX_TOTAL_DECOMPRESSED_BYTES - totalDecompressed;
+                if (remainingArchiveBudget <= 0) {
+                    break;
+                }
+                long cap = Math.min(MAX_ZIP_ENTRY_BYTES, remainingArchiveBudget);
+                byte[] xmlBytes = readCapped(zis, cap);
+                totalDecompressed += xmlBytes.length;
                 String text = stripXmlTags(new String(xmlBytes, StandardCharsets.UTF_8));
                 if (!text.isEmpty()) {
                     if (out.length() > 0) {

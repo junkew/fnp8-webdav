@@ -3,16 +3,20 @@ package nl.ecm.gateway.core.domain;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
- * Immutable, normalized ECM resource path (always starts with '/', never ends with '/' except root "/").
+ * Immutable, NFC-normalized ECM resource path (always starts with '/', never ends with '/' except root "/").
  */
 public final class DavPath implements Comparable<DavPath> {
 
     public static final DavPath ROOT = new DavPath("/");
+    public static final int MAX_PATH_LENGTH = 1024;
+    public static final int MAX_SEGMENTS = 32;
 
     private final String value;
 
@@ -24,15 +28,21 @@ public final class DavPath implements Comparable<DavPath> {
         if (rawPath == null || rawPath.isBlank() || "/".equals(rawPath.trim())) {
             return ROOT;
         }
-        if (rawPath.indexOf('\0') >= 0) {
-            throw DavException.badRequest("Null byte is not allowed in path");
+        for (int i = 0; i < rawPath.length(); i++) {
+            char c = rawPath.charAt(i);
+            if (c == '\0') {
+                throw DavException.badRequest("Null byte is not allowed in path");
+            }
+            if (c < 0x20 || c == 0x7F) {
+                throw DavException.badRequest("Control character is not allowed in path");
+            }
         }
-        String p = rawPath.trim().replace('\\', '/');
-        if (!p.startsWith("/")) {
-            p = "/" + p;
+        String normalized = Normalizer.normalize(rawPath.trim(), Normalizer.Form.NFC).replace('\\', '/');
+        if (!normalized.startsWith("/")) {
+            normalized = "/" + normalized;
         }
         List<String> segments = new ArrayList<>();
-        for (String seg : p.split("/")) {
+        for (String seg : normalized.split("/")) {
             if (seg.isEmpty() || ".".equals(seg)) {
                 continue;
             }
@@ -40,11 +50,18 @@ public final class DavPath implements Comparable<DavPath> {
                 throw DavException.badRequest("Path traversal segment '..' is not allowed: " + rawPath);
             }
             segments.add(seg);
+            if (segments.size() > MAX_SEGMENTS) {
+                throw DavException.badRequest("Path exceeds maximum segment depth of " + MAX_SEGMENTS);
+            }
         }
         if (segments.isEmpty()) {
             return ROOT;
         }
-        return new DavPath("/" + String.join("/", segments));
+        String joined = "/" + String.join("/", segments);
+        if (joined.length() > MAX_PATH_LENGTH) {
+            throw DavException.badRequest("Path exceeds maximum length of " + MAX_PATH_LENGTH + " characters");
+        }
+        return new DavPath(joined);
     }
 
     public static DavPath fromEncodedUriPath(String encodedPath) {
@@ -54,14 +71,19 @@ public final class DavPath implements Comparable<DavPath> {
         if (encodedPath.indexOf('#') >= 0) {
             throw DavException.badRequest("URL fragment (#...) is not allowed in path");
         }
-        if (encodedPath.indexOf('\0') >= 0 || encodedPath.toLowerCase(java.util.Locale.ROOT).contains("%00")) {
+        if (encodedPath.indexOf('\0') >= 0 || encodedPath.toLowerCase(Locale.ROOT).contains("%00")) {
             throw DavException.badRequest("Null byte is not allowed in path");
         }
         String withoutQuery = encodedPath.contains("?")
                 ? encodedPath.substring(0, encodedPath.indexOf('?'))
                 : encodedPath;
         String safe = withoutQuery.replace("+", "%2B");
-        String decoded = URLDecoder.decode(safe, StandardCharsets.UTF_8);
+        String decoded;
+        try {
+            decoded = URLDecoder.decode(safe, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            throw DavException.badRequest("Malformed URL-encoded path");
+        }
         return of(decoded);
     }
 

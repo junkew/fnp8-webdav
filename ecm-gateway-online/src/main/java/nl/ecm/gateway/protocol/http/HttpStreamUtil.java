@@ -25,7 +25,13 @@ public final class HttpStreamUtil {
             "image/svg+xml",
             "text/javascript",
             "application/javascript",
-            "application/ecmascript"
+            "application/ecmascript",
+            "text/xml",
+            "application/xml",
+            "application/xslt+xml",
+            "text/xsl",
+            "multipart/related",
+            "message/rfc822"
     );
 
     private HttpStreamUtil() {
@@ -96,9 +102,11 @@ public final class HttpStreamUtil {
         }
         if (fileName != null) {
             String lower = fileName.toLowerCase(Locale.ROOT);
-            return lower.endsWith(".html") || lower.endsWith(".htm")
+            return lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".shtml")
                     || lower.endsWith(".xhtml") || lower.endsWith(".svg")
-                    || lower.endsWith(".js") || lower.endsWith(".mjs");
+                    || lower.endsWith(".js") || lower.endsWith(".mjs")
+                    || lower.endsWith(".xml") || lower.endsWith(".xsl") || lower.endsWith(".xslt")
+                    || lower.endsWith(".mht") || lower.endsWith(".mhtml");
         }
         return false;
     }

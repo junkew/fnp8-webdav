@@ -92,11 +92,18 @@ public final class RedirectUrlValidator {
      * state-changing {@code POST} endpoints to prevent Cross-Site Request Forgery (CSRF).
      */
     public static boolean isSameOriginBrowserRequest(RoutingContext ctx) {
+        return isSameOriginBrowserRequest(ctx, false);
+    }
+
+    public static boolean isSameOriginBrowserRequest(RoutingContext ctx, boolean trustForwardedHeaders) {
         String hostHeader = resolveRequestAuthority(ctx);
         if (hostHeader == null || hostHeader.isBlank()) {
             return false;
         }
-        String expectedAuthority = normalizeAuthority(hostHeader, TransportSecurityFilter.isSecureRequest(ctx));
+        String expectedAuthority = normalizeAuthority(
+                hostHeader,
+                TransportSecurityFilter.isSecureRequest(ctx, trustForwardedHeaders)
+        );
 
         String origin = ctx.request().getHeader("Origin");
         if (origin != null && !origin.isBlank()) {

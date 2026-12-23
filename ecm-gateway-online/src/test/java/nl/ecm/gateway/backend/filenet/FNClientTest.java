@@ -75,7 +75,7 @@ class FNClientTest {
         assertEquals(0, nav.getMaxRecursion());
         assertEquals(3, nav.getIncludeProperties().length);
         assertEquals(1, del.getMaxRecursion());
-        assertEquals(2, del.getIncludeProperties().length);
+        assertEquals(3, del.getIncludeProperties().length);
         assertEquals(0, title.getMaxRecursion());
         assertEquals(2, title.getIncludeProperties().length);
         assertEquals(1, rcr.getMaxRecursion());
@@ -166,5 +166,37 @@ class FNClientTest {
         client.invalidatePath(folderPath, "/docs");
         assertTrue(client.getCachedFolderId(alice, "/docs").isEmpty());
         assertTrue(client.getCachedNode(alice, docPath).isEmpty(), "Invalidating parent folder must clear child nodes");
+    }
+
+    @Test
+    void cachesIsolateDifferentBasicPasswordsAndRootInvalidationClearsAll() {
+        FNClient client = new FNClient();
+        GatewayPrincipal aliceGood = GatewayPrincipal.basic("alice", "correct-password");
+        GatewayPrincipal aliceWrong = GatewayPrincipal.basic("alice", "wrong-password");
+        Id folderId = Id.createId();
+        DavPath docPath = DavPath.of("/docs/secret.txt");
+        DavDocument doc = new DavDocument(
+                docPath, Id.createId().toString(), "secret.txt", "text/plain", 6L,
+                Instant.now(), Instant.now(), "\"etag\"", "1.0", false, Map.of()
+        );
+
+        client.putCachedFolderId(aliceGood, "/docs", folderId);
+        client.putCachedNode(aliceGood, docPath, doc);
+
+        assertTrue(client.getCachedFolderId(aliceGood, "/docs").isPresent());
+        assertTrue(client.getCachedNode(aliceGood, docPath).isPresent());
+        assertTrue(client.getCachedFolderId(aliceWrong, "/docs").isEmpty(),
+                "Basic-passthrough cache must never serve another password's cached folderId");
+        assertTrue(client.getCachedNode(aliceWrong, docPath).isEmpty(),
+                "Basic-passthrough cache must never serve another password's cached node");
+
+        // Invalidating ROOT must clear all cached subpaths
+        client.invalidatePath(DavPath.ROOT, "/");
+        assertTrue(client.getCachedFolderId(aliceGood, "/docs").isEmpty());
+        assertTrue(client.getCachedNode(aliceGood, docPath).isEmpty());
+
+        // Path mapping round-trip
+        assertEquals("/docs/secret.txt", client.toFileNetPath(docPath));
+        assertEquals(docPath, client.fromFileNetPath("/docs/secret.txt").orElseThrow());
     }
 }

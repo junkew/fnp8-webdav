@@ -1,7 +1,6 @@
 package nl.ecm.gateway.protocol.rest;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.Set;
@@ -17,13 +16,18 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
 import nl.ecm.gateway.observability.GatewayMetrics;
 import nl.ecm.gateway.protocol.http.TempFileUploadStreamer;
 import nl.ecm.gateway.protocol.wopi.WopiIdentityResolver;
+import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
+import nl.ecm.gateway.security.RedirectUrlValidator;
+import nl.ecm.gateway.security.SecurityAlertEmitter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
+import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,6 +72,9 @@ public class RestApiRouterRegistrar {
 
     @Inject
     RestRbacAdminApiHandler rbacApi;
+
+    @Inject
+    SecurityAlertEmitter alertEmitter;
 
     void registerRoutes(@Observes Router router) {
         router.route("/api/v1/*").order(-700).handler(this::applyCorsAndHeaders);
@@ -145,19 +152,63 @@ public class RestApiRouterRegistrar {
                 (System.nanoTime() - startNanos) / 1_000_000L
         ));
         String origin = ctx.request().getHeader("Origin");
-        if (origin != null && ALLOWED_DEV_ORIGINS.contains(origin.trim())) {
+        if (!RuntimeMode.current().isProduction()
+                && origin != null
+                && ALLOWED_DEV_ORIGINS.contains(origin.trim())) {
             ctx.response()
                     .putHeader("Access-Control-Allow-Origin", origin.trim())
                     .putHeader("Vary", "Origin")
                     .putHeader("Access-Control-Allow-Credentials", "true")
                     .putHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-                    .putHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Wopi-Dev-User");
+                    .putHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Wopi-Dev-User, X-Requested-With");
         }
         if (ctx.request().method() == HttpMethod.OPTIONS) {
             ctx.response().setStatusCode(204).end();
             return;
         }
+        if (isMutatingMethod(ctx.request().method()) && !isCsrfSafe(ctx)) {
+            alertEmitter.emit(
+                    SecurityAlertEmitter.AlertType.CSRF_ORIGIN_MISMATCH,
+                    SecurityAlertEmitter.Severity.HIGH,
+                    ctx.get(RateLimitAndAbuseFilter.CTX_REMOTE_IP),
+                    ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
+                    ctx.request().method().name(),
+                    ctx.request().path(),
+                    "Blocked cross-origin CSRF mutation on REST API (Origin=" + origin + ")"
+            );
+            sendError(ctx, DavException.forbidden("CSRF protection: cross-origin state-changing request rejected"));
+            return;
+        }
         ctx.next();
+    }
+
+    private boolean isCsrfSafe(RoutingContext ctx) {
+        String origin = ctx.request().getHeader("Origin");
+        String referer = ctx.request().getHeader("Referer");
+        boolean hasOriginOrReferer = (origin != null && !origin.isBlank()) || (referer != null && !referer.isBlank());
+        if (hasOriginOrReferer) {
+            if (!RuntimeMode.current().isProduction() && origin != null && ALLOWED_DEV_ORIGINS.contains(origin.trim())) {
+                return true;
+            }
+            return RedirectUrlValidator.isSameOriginBrowserRequest(ctx, config.security().trustForwardedHeaders());
+        }
+        // In production, if authenticating via browser session cookie without explicit Bearer token,
+        // require either Origin/Referer (checked above) or an explicit custom anti-CSRF header.
+        if (RuntimeMode.current().isProduction()) {
+            String auth = ctx.request().getHeader("Authorization");
+            boolean hasBearer = auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7);
+            boolean hasSessionCookie = ctx.request().getCookie(KeycloakOidcClient.SESSION_COOKIE) != null;
+            if (hasSessionCookie && !hasBearer) {
+                String xrw = ctx.request().getHeader("X-Requested-With");
+                return xrw != null && !xrw.isBlank();
+            }
+        }
+        return true;
+    }
+
+    private static boolean isMutatingMethod(HttpMethod method) {
+        return method == HttpMethod.POST || method == HttpMethod.PUT
+                || method == HttpMethod.DELETE || method == HttpMethod.PATCH;
     }
 
     private void runAuth(RoutingContext ctx, AuthEndpoint action) {
@@ -169,21 +220,13 @@ public class RestApiRouterRegistrar {
             }
             ctx.put(WebDavAuthFilter.CTX_PRINCIPAL, principal.get());
             ctx.put(WebDavAuthFilter.CTX_PRINCIPAL_NAME, principal.get().userId());
-            try {
-                action.handle(ctx, principal.get());
-            } catch (DavException e) {
-                sendError(ctx, e);
-            } catch (IllegalArgumentException e) {
-                sendError(ctx, DavException.badRequest(e.getMessage()));
-            } catch (Exception e) {
-                LOG.error("Unhandled REST API error on {} {}", ctx.request().method(), ctx.request().path(), e);
-                sendError(ctx, DavException.internalError(e.getMessage(), e));
-            }
+            executeSafely(ctx, () -> action.handle(ctx, principal.get()));
         }, () -> sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly.")));
     }
 
     private void runAuthWithBody(RoutingContext ctx, AuthJsonEndpoint action) {
-        readBody(ctx, buf -> {
+        // Authenticate BEFORE buffering request body to prevent pre-auth memory DoS
+        authenticateBeforeBody(ctx, principal -> readBody(ctx, buf -> {
             String raw = buf.toString(StandardCharsets.UTF_8).trim();
             JsonObject body;
             try {
@@ -192,26 +235,64 @@ public class RestApiRouterRegistrar {
                 sendError(ctx, DavException.badRequest("Invalid JSON payload: " + e.getMessage()));
                 return;
             }
-            runAuth(ctx, (c, p) -> action.handle(c, p, body));
-        });
+            virtualThreads.execute(
+                    () -> executeSafely(ctx, () -> action.handle(ctx, principal, body)),
+                    () -> sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly."))
+            );
+        }));
     }
 
     private void runAuthWithStreamedBody(RoutingContext ctx, AuthFileEndpoint action) {
-        uploadStreamer.streamToTempFile(
+        // Authenticate BEFORE streaming up to 500 MB to /tmp to prevent unauthenticated disk-fill DoS
+        authenticateBeforeBody(ctx, principal -> uploadStreamer.streamToTempFile(
                 ctx,
                 "ecm-rest-put-",
-                tempFile -> runAuth(ctx, (c, p) -> {
+                tempFile -> virtualThreads.execute(() -> {
                     try {
-                        action.handle(c, p, tempFile);
+                        executeSafely(ctx, () -> action.handle(ctx, principal, tempFile));
                     } finally {
-                        try {
-                            Files.deleteIfExists(tempFile);
-                        } catch (Exception ignored) {
-                        }
+                        TempFileUploadStreamer.deleteQuietly(tempFile);
                     }
+                }, () -> {
+                    TempFileUploadStreamer.deleteQuietly(tempFile);
+                    sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly."));
                 }),
-                err -> sendError(ctx, DavException.internalError("Failed streaming upload body", err))
-        );
+                err -> sendError(ctx, err instanceof DavException de
+                        ? de
+                        : DavException.internalError("Failed streaming upload body", err))
+        ));
+    }
+
+    private void authenticateBeforeBody(RoutingContext ctx, Consumer<GatewayPrincipal> onAuthenticated) {
+        if (!ctx.request().isEnded()) {
+            ctx.request().pause();
+        }
+        virtualThreads.execute(() -> {
+            Optional<GatewayPrincipal> principal = identityResolver.resolve(ctx);
+            ctx.vertx().runOnContext(v -> {
+                if (principal.isEmpty()) {
+                    sendError(ctx, DavException.unauthorized("Authentication required (Bearer JWT or OIDC session)"));
+                    return;
+                }
+                ctx.put(WebDavAuthFilter.CTX_PRINCIPAL, principal.get());
+                ctx.put(WebDavAuthFilter.CTX_PRINCIPAL_NAME, principal.get().userId());
+                onAuthenticated.accept(principal.get());
+            });
+        }, () -> ctx.vertx().runOnContext(v ->
+                sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly."))));
+    }
+
+    private void executeSafely(RoutingContext ctx, CheckedAction action) {
+        try {
+            action.run();
+        } catch (DavException e) {
+            sendError(ctx, e);
+        } catch (IllegalArgumentException e) {
+            sendError(ctx, DavException.badRequest(e.getMessage()));
+        } catch (Exception e) {
+            LOG.error("Unhandled REST API error on {} {}", ctx.request().method(), ctx.request().path(), e);
+            sendError(ctx, DavException.internalError("Internal gateway error", e));
+        }
     }
 
     private void readBody(RoutingContext ctx, Consumer<Buffer> onComplete) {
@@ -229,6 +310,7 @@ public class RestApiRouterRegistrar {
                     }
                     if (acc.length() + chunk.length() > MAX_JSON_BODY_BYTES) {
                         overflowed.set(true);
+                        ctx.request().pause();
                         sendError(ctx, new DavException(413, "JSON payload exceeds limit of " + MAX_JSON_BODY_BYTES + " bytes"));
                         return;
                     }
@@ -246,6 +328,17 @@ public class RestApiRouterRegistrar {
         if (ctx.response().ended()) {
             return;
         }
+        if (ctx.response().headWritten()) {
+            try {
+                ctx.response().reset();
+            } catch (Exception ignored) {
+                var conn = ctx.request().connection();
+                if (conn != null) {
+                    conn.close();
+                }
+            }
+            return;
+        }
         byte[] bytes = body.encode().getBytes(StandardCharsets.UTF_8);
         var resp = ctx.response()
                 .setStatusCode(status)
@@ -261,6 +354,20 @@ public class RestApiRouterRegistrar {
     }
 
     static void sendError(RoutingContext ctx, DavException ex) {
+        if (ctx.response().ended()) {
+            return;
+        }
+        if (ctx.response().headWritten()) {
+            try {
+                ctx.response().reset();
+            } catch (Exception ignored) {
+                var conn = ctx.request().connection();
+                if (conn != null) {
+                    conn.close();
+                }
+            }
+            return;
+        }
         JsonObject err = new JsonObject()
                 .put("ok", false)
                 .put("status", ex.statusCode())
@@ -268,10 +375,15 @@ public class RestApiRouterRegistrar {
         if (ex.preconditionElement() != null) {
             err.put("code", ex.preconditionElement());
         }
-        if (ex.statusCode() == 503 && !ctx.response().ended()) {
+        if (ex.statusCode() == 503) {
             ctx.response().putHeader("Retry-After", "2");
         }
         sendJson(ctx, ex.statusCode(), err);
+    }
+
+    @FunctionalInterface
+    private interface CheckedAction {
+        void run() throws Exception;
     }
 
     @FunctionalInterface

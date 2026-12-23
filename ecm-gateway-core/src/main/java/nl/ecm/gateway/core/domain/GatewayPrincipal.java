@@ -21,6 +21,7 @@ public record GatewayPrincipal(
 ) {
 
     public enum AuthType {
+        ANONYMOUS,
         SERVICE_ACCOUNT,
         BASIC_PASSTHROUGH,
         KEYCLOAK_OIDC,
@@ -28,11 +29,12 @@ public record GatewayPrincipal(
     }
 
     public GatewayPrincipal {
-        userId = (userId == null || userId.isBlank()) ? "anonymous" : userId;
-        displayName = (displayName == null || displayName.isBlank()) ? userId : displayName;
+        userId = (userId == null || userId.isBlank()) ? "anonymous" : userId.trim();
+        displayName = (displayName == null || displayName.isBlank()) ? userId : displayName.trim();
         roles = roles == null ? Set.of() : Set.copyOf(roles);
         groups = groups == null ? Set.of() : Set.copyOf(groups);
-        authType = authType == null ? AuthType.SERVICE_ACCOUNT : authType;
+        // Fail-closed: never silently upgrade a missing authType to SERVICE_ACCOUNT
+        authType = authType == null ? AuthType.ANONYMOUS : authType;
     }
 
     public static GatewayPrincipal serviceAccount(String label) {
@@ -100,11 +102,22 @@ public record GatewayPrincipal(
             return false;
         }
         String normActual = normalizeGroupToken(actual);
+        if (normActual.isEmpty() || normTarget.isEmpty()) {
+            return false;
+        }
         if (normActual.equals(normTarget)) {
             return true;
         }
+        // Prevent cross-OU / cross-domain CN collisions when BOTH identifiers are full LDAP DNs
+        boolean actualIsDn = normActual.startsWith("cn=") && normActual.contains(",");
+        boolean targetIsDn = normTarget.startsWith("cn=") && normTarget.contains(",");
+        if (actualIsDn && targetIsDn) {
+            return false;
+        }
         String actualCn = extractCn(actual);
-        return actualCn != null && targetCn != null && actualCn.equals(targetCn);
+        return actualCn != null && !actualCn.isEmpty()
+                && targetCn != null && !targetCn.isEmpty()
+                && actualCn.equals(targetCn);
     }
 
     private static String normalizeGroupToken(String raw) {
@@ -119,13 +132,15 @@ public record GatewayPrincipal(
         String s = normalizeGroupToken(raw);
         if (s.startsWith("cn=")) {
             int comma = s.indexOf(',');
-            return comma > 3 ? s.substring(3, comma).trim() : s.substring(3).trim();
+            String cn = comma > 3 ? s.substring(3, comma).trim() : s.substring(3).trim();
+            return cn.isEmpty() ? null : cn;
         }
         if (s.contains("/")) {
             int lastSlash = s.lastIndexOf('/');
-            return s.substring(lastSlash + 1).trim();
+            String leaf = s.substring(lastSlash + 1).trim();
+            return leaf.isEmpty() ? null : leaf;
         }
-        return s;
+        return s.isEmpty() ? null : s;
     }
 
     @Override

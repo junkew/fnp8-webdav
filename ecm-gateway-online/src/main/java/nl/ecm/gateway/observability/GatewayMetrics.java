@@ -5,6 +5,7 @@ import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.metrics.DoubleHistogram;
 import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.Meter;
+import io.opentelemetry.api.metrics.ObservableLongCounter;
 import io.opentelemetry.api.metrics.ObservableLongGauge;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -32,7 +33,7 @@ public class GatewayMetrics {
     private DoubleHistogram requestDurationMs;
     private LongCounter contentDownloadBytes;
     private ObservableLongGauge bulkheadActiveGauge;
-    private ObservableLongGauge bulkheadRejectedGauge;
+    private ObservableLongCounter bulkheadRejectedCounter;
 
     @PostConstruct
     void init() {
@@ -56,9 +57,8 @@ public class GatewayMetrics {
                 .ofLongs()
                 .buildWithCallback(m -> m.record(virtualThreads.activeCount()));
 
-        bulkheadRejectedGauge = meter.gaugeBuilder("ecm.gateway.bulkhead.rejected")
+        bulkheadRejectedCounter = meter.counterBuilder("ecm.gateway.bulkhead.rejected")
                 .setDescription("Total backend requests rejected due to bulkhead saturation")
-                .ofLongs()
                 .buildWithCallback(m -> m.record(virtualThreads.rejectedCount()));
     }
 
@@ -90,8 +90,8 @@ public class GatewayMetrics {
         if (bulkheadActiveGauge != null) {
             bulkheadActiveGauge.close();
         }
-        if (bulkheadRejectedGauge != null) {
-            bulkheadRejectedGauge.close();
+        if (bulkheadRejectedCounter != null) {
+            bulkheadRejectedCounter.close();
         }
     }
 }

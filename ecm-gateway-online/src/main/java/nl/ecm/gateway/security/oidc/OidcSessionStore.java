@@ -9,12 +9,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -25,17 +25,18 @@ import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.state.PostgresDataSourceProvider;
 
 /**
- * Bounded, expiry-pruned server-side OIDC browser session and CSRF state store.
+ * Bounded, expiry-pruned server-side OIDC browser session and PKCE/nonce/CSRF state store.
  *
- * <p>Automatically switches between fast in-memory storage (single-pod / local dev / test) and
- * shared PostgreSQL persistence ({@code ecm_oidc_sessions} / {@code ecm_oidc_states}) when running
- * multi-pod in OpenShift so login callbacks and browser sessions work seamlessly across replicas
- * without requiring sticky sessions.
+ * <p>Uses bounded Caffeine caches locally (preventing unbounded heap growth or state-wipe DoS) and
+ * automatically switches to PostgreSQL ({@code ecm_oidc_sessions} / {@code ecm_oidc_states}) using
+ * database {@code NOW()} timestamps when running multi-pod in OpenShift.
  */
 @ApplicationScoped
 public class OidcSessionStore {
 
     private static final Duration STATE_TTL = Duration.ofMinutes(10);
+    private static final int MAX_LOCAL_SESSIONS = 4096;
+    private static final int MAX_LOCAL_STATES = 4096;
 
     @Inject
     WopiConfig config;
@@ -46,8 +47,15 @@ public class OidcSessionStore {
     @Inject
     PostgresDataSourceProvider postgresProvider;
 
-    private final Map<String, OidcSession> sessions = new ConcurrentHashMap<>();
-    private final Map<String, Instant> pendingStates = new ConcurrentHashMap<>();
+    private final Cache<String, OidcSession> sessions = Caffeine.newBuilder()
+            .maximumSize(MAX_LOCAL_SESSIONS)
+            .expireAfterWrite(Duration.ofHours(12))
+            .build();
+
+    private final Cache<String, OidcStateEntry> pendingStates = Caffeine.newBuilder()
+            .maximumSize(MAX_LOCAL_STATES)
+            .expireAfterWrite(STATE_TTL)
+            .build();
 
     public boolean isClusterPostgresBacked() {
         String configured = gatewayConfig != null && gatewayConfig.cluster() != null
@@ -64,50 +72,70 @@ public class OidcSessionStore {
     }
 
     public String createState() {
+        return createState(null, null, null);
+    }
+
+    public String createState(String codeVerifier, String nonce, String bindingHash) {
         String state = UUID.randomUUID().toString();
         Instant expiresAt = Instant.now().plus(STATE_TTL);
         if (isClusterPostgresBacked()) {
-            try (Connection conn = postgresProvider.getConnection()) {
-                prunePostgresStates(conn);
-                try (PreparedStatement ps = conn.prepareStatement(
-                        "INSERT INTO ecm_oidc_states (state_token, expires_at) VALUES (?, ?)")) {
-                    ps.setString(1, state);
-                    ps.setTimestamp(2, Timestamp.from(expiresAt));
-                    ps.executeUpdate();
-                }
+            try (Connection conn = postgresProvider.getConnection();
+                 PreparedStatement ps = conn.prepareStatement("""
+                         INSERT INTO ecm_oidc_states (state_token, expires_at, code_verifier, nonce, binding_hash)
+                         VALUES (?, NOW() + (? * INTERVAL '1 second'), ?, ?, ?)
+                         """)) {
+                ps.setString(1, state);
+                ps.setLong(2, STATE_TTL.toSeconds());
+                ps.setString(3, codeVerifier);
+                ps.setString(4, nonce);
+                ps.setString(5, bindingHash);
+                ps.executeUpdate();
                 return state;
             } catch (SQLException e) {
-                throw new IllegalStateException("Failed persisting OIDC CSRF state in PostgreSQL", e);
+                throw new IllegalStateException("Failed persisting OIDC CSRF/PKCE state in PostgreSQL", e);
             }
         }
-        pruneStates();
-        if (pendingStates.size() >= Math.max(100, config.maxOidcSessions())) {
-            pendingStates.clear();
-        }
-        pendingStates.put(state, expiresAt);
+        pendingStates.put(state, new OidcStateEntry(state, codeVerifier, nonce, bindingHash, expiresAt));
         return state;
     }
 
     public boolean consumeState(String state) {
+        return consumeStateEntry(state).isPresent();
+    }
+
+    public Optional<OidcStateEntry> consumeStateEntry(String state) {
         if (state == null || state.isBlank()) {
-            return false;
+            return Optional.empty();
         }
         if (isClusterPostgresBacked()) {
-            try (Connection conn = postgresProvider.getConnection()) {
-                prunePostgresStates(conn);
-                try (PreparedStatement ps = conn.prepareStatement(
-                        "DELETE FROM ecm_oidc_states WHERE state_token = ? AND expires_at >= ?")) {
-                    ps.setString(1, state);
-                    ps.setTimestamp(2, Timestamp.from(Instant.now()));
-                    return ps.executeUpdate() > 0;
+            try (Connection conn = postgresProvider.getConnection();
+                 PreparedStatement ps = conn.prepareStatement("""
+                         DELETE FROM ecm_oidc_states
+                         WHERE state_token = ? AND expires_at >= NOW()
+                         RETURNING state_token, code_verifier, nonce, binding_hash, expires_at
+                         """)) {
+                ps.setString(1, state);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return Optional.of(new OidcStateEntry(
+                                rs.getString(1),
+                                rs.getString(2),
+                                rs.getString(3),
+                                rs.getString(4),
+                                rs.getTimestamp(5).toInstant()
+                        ));
+                    }
+                    return Optional.empty();
                 }
             } catch (SQLException e) {
-                throw new IllegalStateException("Failed consuming OIDC CSRF state from PostgreSQL", e);
+                throw new IllegalStateException("Failed consuming OIDC CSRF/PKCE state from PostgreSQL", e);
             }
         }
-        pruneStates();
-        Instant expiry = pendingStates.remove(state);
-        return expiry != null && !expiry.isBefore(Instant.now());
+        OidcStateEntry entry = pendingStates.asMap().remove(state);
+        if (entry == null || entry.expiresAt().isBefore(Instant.now())) {
+            return Optional.empty();
+        }
+        return Optional.of(entry);
     }
 
     public OidcSession putSession(
@@ -121,35 +149,28 @@ public class OidcSessionStore {
         JsonObject safeClaims = rawClaims == null ? new JsonObject() : rawClaims;
         OidcSession session = new OidcSession(sessionId, principal, accessToken, idToken, expiresAt, safeClaims);
         if (isClusterPostgresBacked()) {
-            try (Connection conn = postgresProvider.getConnection()) {
-                prunePostgresSessions(conn);
-                try (PreparedStatement ps = conn.prepareStatement("""
-                        INSERT INTO ecm_oidc_sessions
-                        (session_id, user_id, display_name, auth_type, roles_json, groups_json,
-                         access_token, id_token, expires_at, raw_claims_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """)) {
-                    ps.setString(1, sessionId);
-                    ps.setString(2, principal.userId());
-                    ps.setString(3, principal.displayName());
-                    ps.setString(4, principal.authType().name());
-                    ps.setString(5, toJsonArray(principal.roles()).encode());
-                    ps.setString(6, toJsonArray(principal.groups()).encode());
-                    ps.setString(7, accessToken);
-                    ps.setString(8, idToken);
-                    ps.setTimestamp(9, Timestamp.from(expiresAt));
-                    ps.setString(10, safeClaims.encode());
-                    ps.executeUpdate();
-                }
+            try (Connection conn = postgresProvider.getConnection();
+                 PreparedStatement ps = conn.prepareStatement("""
+                         INSERT INTO ecm_oidc_sessions
+                         (session_id, user_id, display_name, auth_type, roles_json, groups_json,
+                          access_token, id_token, expires_at, raw_claims_json)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         """)) {
+                ps.setString(1, sessionId);
+                ps.setString(2, principal.userId());
+                ps.setString(3, principal.displayName());
+                ps.setString(4, principal.authType().name());
+                ps.setString(5, toJsonArray(principal.roles()).encode());
+                ps.setString(6, toJsonArray(principal.groups()).encode());
+                ps.setString(7, accessToken);
+                ps.setString(8, idToken);
+                ps.setTimestamp(9, Timestamp.from(expiresAt));
+                ps.setString(10, safeClaims.encode());
+                ps.executeUpdate();
                 return session;
             } catch (SQLException e) {
                 throw new IllegalStateException("Failed persisting OIDC session in PostgreSQL", e);
             }
-        }
-        pruneSessions();
-        int max = Math.max(10, config.maxOidcSessions());
-        if (sessions.size() >= max) {
-            evictOldestSession();
         }
         sessions.put(sessionId, session);
         return session;
@@ -165,30 +186,25 @@ public class OidcSessionStore {
                          SELECT session_id, user_id, display_name, auth_type, roles_json, groups_json,
                                 access_token, id_token, expires_at, raw_claims_json
                          FROM ecm_oidc_sessions
-                         WHERE session_id = ?
+                         WHERE session_id = ? AND expires_at > NOW()
                          """)) {
                 ps.setString(1, sessionId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
                         return Optional.empty();
                     }
-                    Instant exp = rs.getTimestamp(9).toInstant();
-                    if (exp.isBefore(Instant.now())) {
-                        deletePostgresSession(conn, sessionId);
-                        return Optional.empty();
-                    }
-                    return Optional.of(mapSession(rs, exp));
+                    return Optional.of(mapSession(rs, rs.getTimestamp(9).toInstant()));
                 }
             } catch (SQLException e) {
                 throw new IllegalStateException("Failed loading OIDC session from PostgreSQL", e);
             }
         }
-        OidcSession session = sessions.get(sessionId);
+        OidcSession session = sessions.getIfPresent(sessionId);
         if (session == null) {
             return Optional.empty();
         }
         if (session.expiresAt().isBefore(Instant.now())) {
-            sessions.remove(sessionId);
+            sessions.invalidate(sessionId);
             return Optional.empty();
         }
         return Optional.of(session);
@@ -199,41 +215,30 @@ public class OidcSessionStore {
             return null;
         }
         if (isClusterPostgresBacked()) {
-            Optional<OidcSession> existing = find(sessionId);
-            try (Connection conn = postgresProvider.getConnection()) {
-                deletePostgresSession(conn, sessionId);
+            try (Connection conn = postgresProvider.getConnection();
+                 PreparedStatement ps = conn.prepareStatement("""
+                         DELETE FROM ecm_oidc_sessions
+                         WHERE session_id = ?
+                         RETURNING session_id, user_id, display_name, auth_type, roles_json, groups_json,
+                                   access_token, id_token, expires_at, raw_claims_json
+                         """)) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return mapSession(rs, rs.getTimestamp(9).toInstant());
+                    }
+                    return null;
+                }
             } catch (SQLException e) {
                 throw new IllegalStateException("Failed deleting OIDC session from PostgreSQL", e);
             }
-            return existing.orElse(null);
         }
-        return sessions.remove(sessionId);
+        return sessions.asMap().remove(sessionId);
     }
 
     public void clear() {
-        sessions.clear();
-        pendingStates.clear();
-    }
-
-    private static void deletePostgresSession(Connection conn, String sessionId) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_oidc_sessions WHERE session_id = ?")) {
-            ps.setString(1, sessionId);
-            ps.executeUpdate();
-        }
-    }
-
-    private static void prunePostgresSessions(Connection conn) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_oidc_sessions WHERE expires_at < ?")) {
-            ps.setTimestamp(1, Timestamp.from(Instant.now()));
-            ps.executeUpdate();
-        }
-    }
-
-    private static void prunePostgresStates(Connection conn) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_oidc_states WHERE expires_at < ?")) {
-            ps.setTimestamp(1, Timestamp.from(Instant.now()));
-            ps.executeUpdate();
-        }
+        sessions.invalidateAll();
+        pendingStates.invalidateAll();
     }
 
     private static OidcSession mapSession(ResultSet rs, Instant expiresAt) throws SQLException {
@@ -274,28 +279,13 @@ public class OidcSessionStore {
         return Set.copyOf(out);
     }
 
-    private void pruneSessions() {
-        Instant now = Instant.now();
-        sessions.entrySet().removeIf(e -> e.getValue().expiresAt().isBefore(now));
-    }
-
-    private void pruneStates() {
-        Instant now = Instant.now();
-        pendingStates.entrySet().removeIf(e -> e.getValue().isBefore(now));
-    }
-
-    private void evictOldestSession() {
-        String oldestKey = null;
-        Instant oldestExpiry = Instant.MAX;
-        for (Map.Entry<String, OidcSession> e : sessions.entrySet()) {
-            if (e.getValue().expiresAt().isBefore(oldestExpiry)) {
-                oldestExpiry = e.getValue().expiresAt();
-                oldestKey = e.getKey();
-            }
-        }
-        if (oldestKey != null) {
-            sessions.remove(oldestKey);
-        }
+    public record OidcStateEntry(
+            String stateToken,
+            String codeVerifier,
+            String nonce,
+            String bindingHash,
+            Instant expiresAt
+    ) {
     }
 
     public record OidcSession(

@@ -20,13 +20,15 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Handles the WOPI browser OIDC Authorization Code Flow endpoints ({@code /wopi/oidc/login},
- * {@code /callback}, {@code /logout}) with automatic {@code Secure} cookie enforcement over HTTPS.
+ * {@code /callback}, {@code /logout}) with PKCE, browser-bound state cookies (preventing Login CSRF),
+ * and Same-Origin Logout CSRF validation.
  */
 @ApplicationScoped
 public class WopiOidcHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(WopiOidcHandler.class);
     private static final String RETURN_TO_COOKIE = "FNP8_OIDC_RETURN";
+    private static final String STATE_BINDING_COOKIE = "FNP8_OIDC_STATE";
 
     @Inject
     KeycloakOidcClient oidcClient;
@@ -50,10 +52,17 @@ public class WopiOidcHandler {
         }
         String returnTo = ctx.request().getParam("returnTo");
         boolean secure = TransportSecurityFilter.isSecureRequest(ctx, gatewayConfig.security().trustForwardedHeaders());
+        String browserBinding = KeycloakOidcClient.generateRandomToken(24);
         virtualThreads.execute(() -> {
             try {
-                String redirectUrl = oidcClient.createLoginRedirectUrl();
+                String redirectUrl = oidcClient.createLoginRedirectUrl(browserBinding);
                 var resp = ctx.response();
+                resp.addCookie(Cookie.cookie(STATE_BINDING_COOKIE, browserBinding)
+                        .setPath("/wopi/oidc")
+                        .setMaxAge(600)
+                        .setHttpOnly(true)
+                        .setSameSite(CookieSameSite.LAX)
+                        .setSecure(secure));
                 if ("portal".equalsIgnoreCase(returnTo)) {
                     resp.addCookie(Cookie.cookie(RETURN_TO_COOKIE, "portal")
                             .setPath("/")
@@ -67,16 +76,16 @@ public class WopiOidcHandler {
                         .end();
             } catch (Exception e) {
                 LOG.error("Failed starting OIDC login", e);
-                WopiFileHandler.sendText(ctx, 502, "Cannot reach OIDC provider: " + e.getMessage());
+                WopiFileHandler.sendText(ctx, 502, "Cannot reach OIDC provider");
             }
-        });
+        }, () -> sendBusy(ctx));
     }
 
     public void callback(RoutingContext ctx) {
         String error = ctx.request().getParam("error");
         if (error != null && !error.isBlank()) {
-            String desc = ctx.request().getParam("error_description");
-            WopiFileHandler.sendText(ctx, 401, "OIDC login denied: " + error + (desc != null ? " (" + desc + ")" : ""));
+            LOG.warn("OIDC login denied by IdP: error={}", error);
+            WopiFileHandler.sendText(ctx, 401, "OIDC login denied by identity provider");
             return;
         }
         String code = ctx.request().getParam("code");
@@ -84,10 +93,12 @@ public class WopiOidcHandler {
         boolean secure = TransportSecurityFilter.isSecureRequest(ctx, gatewayConfig.security().trustForwardedHeaders());
         Cookie returnCookie = ctx.request().getCookie(RETURN_TO_COOKIE);
         boolean returnToPortal = returnCookie != null && "portal".equalsIgnoreCase(returnCookie.getValue());
+        Cookie bindingCookie = ctx.request().getCookie(STATE_BINDING_COOKIE);
+        String bindingToken = bindingCookie != null ? bindingCookie.getValue() : null;
 
         virtualThreads.execute(() -> {
             try {
-                OidcSessionStore.OidcSession session = oidcClient.completeCallback(code, state);
+                OidcSessionStore.OidcSession session = oidcClient.completeCallback(code, state, bindingToken);
                 ctx.put(WebDavAuthFilter.CTX_PRINCIPAL_NAME, session.principal().userId());
                 Cookie cookie = Cookie.cookie(KeycloakOidcClient.SESSION_COOKIE, session.sessionId())
                         .setPath("/")
@@ -102,7 +113,14 @@ public class WopiOidcHandler {
                             wopiConfig.oidcPostLogoutRedirectUri()
                     );
                 }
-                var resp = ctx.response().addCookie(cookie);
+                var resp = ctx.response()
+                        .addCookie(cookie)
+                        .addCookie(Cookie.cookie(STATE_BINDING_COOKIE, "")
+                                .setPath("/wopi/oidc")
+                                .setMaxAge(0)
+                                .setHttpOnly(true)
+                                .setSameSite(CookieSameSite.LAX)
+                                .setSecure(secure));
                 if (returnCookie != null) {
                     resp.addCookie(Cookie.cookie(RETURN_TO_COOKIE, "")
                             .setPath("/")
@@ -115,13 +133,47 @@ public class WopiOidcHandler {
                         .putHeader("Location", targetLocation)
                         .end();
             } catch (Exception e) {
-                LOG.error("OIDC callback failed", e);
-                WopiFileHandler.sendText(ctx, 401, "OIDC callback failed: " + e.getMessage());
+                LOG.warn("OIDC callback failed: {}", e.getMessage());
+                WopiFileHandler.sendText(ctx, 401, "OIDC authentication failed");
             }
-        });
+        }, () -> sendBusy(ctx));
     }
 
     public void logout(RoutingContext ctx) {
+        // Guard against cross-site Logout CSRF (<img src=".../wopi/oidc/logout">)
+        String origin = ctx.request().getHeader("Origin");
+        String referer = ctx.request().getHeader("Referer");
+        boolean hasOriginOrRef = (origin != null && !origin.isBlank()) || (referer != null && !referer.isBlank());
+        if (hasOriginOrRef) {
+            boolean trusted = RedirectUrlValidator.isSameOriginBrowserRequest(
+                    ctx, gatewayConfig.security().trustForwardedHeaders()
+            );
+            if (!trusted) {
+                // Also allow logout initiated from the trusted post-logout portal origin
+                String candidate = origin != null && !origin.isBlank() ? origin : referer;
+                try {
+                    RedirectUrlValidator.requireTrustedExternalUrl(
+                            candidate, wopiConfig.oidcPostLogoutRedirectUri(), "OIDC logout origin"
+                    );
+                    trusted = true;
+                } catch (Exception ignored) {
+                }
+            }
+            if (!trusted) {
+                alertEmitter.emit(
+                        SecurityAlertEmitter.AlertType.CSRF_ORIGIN_MISMATCH,
+                        SecurityAlertEmitter.Severity.MEDIUM,
+                        ctx.get(RateLimitAndAbuseFilter.CTX_REMOTE_IP),
+                        ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
+                        ctx.request().method().name(),
+                        "/wopi/oidc/logout",
+                        "Blocked cross-origin logout CSRF attempt"
+                );
+                WopiFileHandler.sendText(ctx, 403, "Cross-origin logout request rejected");
+                return;
+            }
+        }
+
         Cookie existing = ctx.request().getCookie(KeycloakOidcClient.SESSION_COOKIE);
         String sid = existing != null ? existing.getValue() : null;
         boolean secure = TransportSecurityFilter.isSecureRequest(ctx, gatewayConfig.security().trustForwardedHeaders());
@@ -146,12 +198,19 @@ public class WopiOidcHandler {
                         SecurityAlertEmitter.Severity.HIGH,
                         ctx.get(RateLimitAndAbuseFilter.CTX_REMOTE_IP),
                         ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
-                        "GET",
+                        ctx.request().method().name(),
                         "/wopi/oidc/logout",
                         e.getMessage()
                 );
-                WopiFileHandler.sendText(ctx, 400, "Blocked unsafe logout redirect: " + e.getMessage());
+                WopiFileHandler.sendText(ctx, 400, "Blocked unsafe logout redirect");
             }
-        });
+        }, () -> sendBusy(ctx));
+    }
+
+    private static void sendBusy(RoutingContext ctx) {
+        if (!ctx.response().ended() && !ctx.response().headWritten()) {
+            ctx.response().putHeader("Retry-After", "2");
+            WopiFileHandler.sendText(ctx, 503, "Gateway busy: retry shortly");
+        }
     }
 }

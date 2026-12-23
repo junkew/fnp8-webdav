@@ -101,10 +101,48 @@ public class PostgresAppStateStore implements AppStateStore {
             throw new IllegalStateException("Failed listing roles from PostgreSQL", e);
         }
         if (result.isEmpty()) {
-            resetDefaultRoles();
+            seedDefaultRolesIfEmpty();
             return DefaultRoleCatalog.defaults();
         }
         return List.copyOf(result);
+    }
+
+    private void seedDefaultRolesIfEmpty() {
+        String sql = """
+                INSERT INTO ecm_roles (role_id, payload_json, sort_order, updated_at)
+                VALUES (?, ?, ?, NOW())
+                ON CONFLICT (role_id) DO NOTHING
+                """;
+        try (Connection conn = openConnection()) {
+            boolean prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement lock = conn.prepareStatement("SELECT pg_advisory_xact_lock(8811223344)")) {
+                    lock.execute();
+                }
+                int idx = 1;
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    for (RoleDefinition def : DefaultRoleCatalog.defaults()) {
+                        ps.setString(1, def.roleId());
+                        ps.setString(2, def.toJson().encode());
+                        ps.setInt(3, idx++);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+                conn.commit();
+            } catch (SQLException e) {
+                try {
+                    conn.rollback();
+                } catch (SQLException ignored) {
+                }
+                throw e;
+            } finally {
+                conn.setAutoCommit(prevAuto);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed seeding default roles in PostgreSQL", e);
+        }
     }
 
     @Override
@@ -157,12 +195,28 @@ public class PostgresAppStateStore implements AppStateStore {
     public void resetDefaultRoles() {
         ensureSchema();
         try (Connection conn = openConnection()) {
-            try (Statement st = conn.createStatement()) {
-                st.executeUpdate("DELETE FROM ecm_roles");
-            }
-            int idx = 1;
-            for (RoleDefinition def : DefaultRoleCatalog.defaults()) {
-                upsertRole(conn, def, idx++);
+            boolean prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement lock = conn.prepareStatement("SELECT pg_advisory_xact_lock(8811223344)")) {
+                    lock.execute();
+                }
+                try (Statement st = conn.createStatement()) {
+                    st.executeUpdate("DELETE FROM ecm_roles");
+                }
+                int idx = 1;
+                for (RoleDefinition def : DefaultRoleCatalog.defaults()) {
+                    upsertRole(conn, def, idx++);
+                }
+                conn.commit();
+            } catch (SQLException e) {
+                try {
+                    conn.rollback();
+                } catch (SQLException ignored) {
+                }
+                throw e;
+            } finally {
+                conn.setAutoCommit(prevAuto);
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Failed resetting default roles in PostgreSQL", e);
@@ -462,9 +516,9 @@ public class PostgresAppStateStore implements AppStateStore {
         ensureSchema();
         try (Connection conn = openConnection();
              PreparedStatement ps = conn.prepareStatement(
-                     "DELETE FROM ecm_node_metadata WHERE node_path = ? OR node_path LIKE ?")) {
+                     "DELETE FROM ecm_node_metadata WHERE node_path = ? OR node_path LIKE ? ESCAPE '\\'")) {
             ps.setString(1, path.value());
-            ps.setString(2, "/".equals(path.value()) ? "/%" : path.value() + "/%");
+            ps.setString(2, "/".equals(path.value()) ? "/%" : escapeLikeLiteral(path.value()) + "/%");
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("Failed deleting node metadata from PostgreSQL", e);
@@ -520,7 +574,7 @@ public class PostgresAppStateStore implements AppStateStore {
         ensureSchema();
         try (Connection conn = openConnection();
              PreparedStatement ps = conn.prepareStatement("DELETE FROM ecm_department_scopes WHERE scope_id = ?")) {
-            ps.setString(1, scopeId.trim().toLowerCase());
+            ps.setString(1, scopeId.trim().toLowerCase(java.util.Locale.ROOT));
             return ps.executeUpdate() > 0;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed deleting department scope " + scopeId + " from PostgreSQL", e);
@@ -559,17 +613,17 @@ public class PostgresAppStateStore implements AppStateStore {
         ensureSchema();
         int max = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 500));
         String normPath = pathPrefix == null ? "" : pathPrefix.trim();
-        String normActor = actor == null ? "" : actor.trim().toLowerCase();
+        String normActor = actor == null ? "" : actor.trim().toLowerCase(java.util.Locale.ROOT);
         StringBuilder sql = new StringBuilder("SELECT payload_json FROM ecm_acl_audit_log WHERE 1=1");
         List<Object> params = new ArrayList<>();
         if (!normPath.isEmpty() && !"/".equals(normPath)) {
-            sql.append(" AND (node_path = ? OR node_path LIKE ?)");
+            sql.append(" AND (node_path = ? OR node_path LIKE ? ESCAPE '\\')");
             params.add(normPath);
-            params.add(normPath + "/%");
+            params.add(escapeLikeLiteral(normPath) + "/%");
         }
         if (!normActor.isEmpty()) {
-            sql.append(" AND LOWER(actor) LIKE ?");
-            params.add("%" + normActor + "%");
+            sql.append(" AND LOWER(actor) LIKE ? ESCAPE '\\'");
+            params.add("%" + escapeLikeLiteral(normActor) + "%");
         }
         sql.append(" ORDER BY created_at DESC LIMIT ?");
         params.add(max);
@@ -712,5 +766,9 @@ public class PostgresAppStateStore implements AppStateStore {
 
     private Connection openConnection() throws SQLException {
         return dataSourceProvider.getConnection();
+    }
+
+    private static String escapeLikeLiteral(String raw) {
+        return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 }

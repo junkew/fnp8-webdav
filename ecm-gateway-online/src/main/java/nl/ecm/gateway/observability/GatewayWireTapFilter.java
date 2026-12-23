@@ -64,10 +64,6 @@ public class GatewayWireTapFilter {
     GatewayMetrics metrics;
 
     public void handleWebDav(RoutingContext ctx) {
-        if (!config.audit().enabled()) {
-            ctx.next();
-            return;
-        }
         long startNanos = System.nanoTime();
         String client = ClientDetector.detect(ctx.request().getHeader("User-Agent"));
         tagSpan(ctx, "WEBDAV", client);
@@ -76,10 +72,6 @@ public class GatewayWireTapFilter {
     }
 
     public void handleWopi(RoutingContext ctx) {
-        if (!config.audit().enabled()) {
-            ctx.next();
-            return;
-        }
         long startNanos = System.nanoTime();
         tagSpan(ctx, "WOPI", "WOPI-Collabora");
         ctx.addBodyEndHandler(v -> logWopiExchange(ctx, startNanos));
@@ -115,15 +107,17 @@ public class GatewayWireTapFilter {
         Map<String, String> reqHeaders = collectSanitizedHeaders(ctx.request().headers());
 
         metrics.recordRequest("WEBDAV", method, status, durationMs);
-        emitLog("WEBDAV", client, method, uri, status, durationMs, resBytes, remoteIp, user, reqHeaders,
-                ctx.get(CTX_ERROR), ctx.get(CTX_REQ_XML), ctx.get(CTX_RES_XML));
+        if (config.audit().enabled()) {
+            emitLog("WEBDAV", client, method, uri, status, durationMs, resBytes, remoteIp, user, reqHeaders,
+                    ctx.get(CTX_ERROR), ctx.get(CTX_REQ_XML), ctx.get(CTX_RES_XML));
+        }
     }
 
     private void logWopiExchange(RoutingContext ctx, long startNanos) {
         long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
         String method = ctx.request().method().name();
         String override = ctx.request().getHeader("X-WOPI-Override");
-        String label = override != null ? method + "/" + override : method;
+        String label = override != null ? method + "/" + sanitizeWopiOverride(override) : method;
         String path = ctx.request().path(); // omit query string so access_token is never logged
         int status = ctx.response().getStatusCode();
         long resBytes = ctx.response().bytesWritten();
@@ -131,8 +125,22 @@ public class GatewayWireTapFilter {
         String remoteIp = resolveRemoteIp(ctx);
 
         metrics.recordRequest("WOPI", label, status, durationMs);
-        emitLog("WOPI", "WOPI-Collabora", label, path, status, durationMs, resBytes, remoteIp, user,
-                Map.of(), ctx.get(CTX_ERROR), null, null);
+        if (config.audit().enabled()) {
+            emitLog("WOPI", "WOPI-Collabora", label, path, status, durationMs, resBytes, remoteIp, user,
+                    Map.of(), ctx.get(CTX_ERROR), null, null);
+        }
+    }
+
+    private static String sanitizeWopiOverride(String raw) {
+        if (raw == null) {
+            return "OTHER";
+        }
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        return switch (upper) {
+            case "LOCK", "GET_LOCK", "REFRESH_LOCK", "UNLOCK", "PUT", "PUT_RELATIVE",
+                    "RENAME_FILE", "DELETE", "READ_SECURE_STORE" -> upper;
+            default -> "OTHER";
+        };
     }
 
     private String resolveRemoteIp(RoutingContext ctx) {
@@ -178,27 +186,28 @@ public class GatewayWireTapFilter {
         }
 
         try {
+            String safePath = singleLine(path == null ? "" : path);
             StringBuilder msg = new StringBuilder();
             msg.append(protocol).append(' ')
-                    .append(method).append(' ').append(path)
+                    .append(method).append(' ').append(safePath)
                     .append(" -> ").append(status)
                     .append(" (").append(durationMs).append("ms, ").append(resBytes).append("B)")
-                    .append(" ip=").append(remoteIp)
+                    .append(" ip=").append(singleLine(remoteIp))
                     .append(" client=").append(client);
             if (user != null) {
-                msg.append(" user=").append(user);
+                msg.append(" user=").append(singleLine(user));
             }
             if (!headers.isEmpty()) {
                 msg.append(" headers=").append(headers);
             }
             if (errMsg != null) {
-                msg.append(" error=\"").append(errMsg).append('"');
+                msg.append(" error=\"").append(singleLine(errMsg).replace('"', '\'')).append('"');
             }
             if (reqXml != null) {
-                msg.append("\n  >> REQ-XML: ").append(singleLine(reqXml));
+                msg.append("\n  >> REQ-XML: ").append(redactXmlSecrets(singleLine(reqXml)));
             }
             if (resXml != null) {
-                msg.append("\n  << RES-XML: ").append(singleLine(resXml));
+                msg.append("\n  << RES-XML: ").append(redactXmlSecrets(singleLine(resXml)));
             }
 
             if (status >= 500) {
@@ -237,25 +246,28 @@ public class GatewayWireTapFilter {
         for (String name : INTERESTING_HEADERS) {
             String val = headers.get(name);
             if (val != null) {
-                map.put(name, val);
+                map.put(name, singleLine(val));
             }
         }
+        // Strict allowlist only: redact sensitive headers and never dump arbitrary X-* headers
         for (Map.Entry<String, String> e : headers.entries()) {
             String lower = e.getKey().toLowerCase(Locale.ROOT);
             if (SENSITIVE_HEADERS.contains(lower)) {
                 map.put(e.getKey(), "<REDACTED>");
-            } else if (lower.startsWith("x-") && !map.containsKey(e.getKey())) {
-                map.put(e.getKey(), e.getValue());
             }
         }
         return map;
     }
 
     private static String redactSensitiveQueryParams(String uri) {
-        if (uri == null || !uri.contains("access_token=")) {
+        if (uri == null || uri.indexOf('?') < 0) {
             return uri;
         }
-        return uri.replaceAll("(?i)access_token=[^&]+", "access_token=<REDACTED>");
+        return uri.replaceAll("(?i)(access_token|id_token|token|code|state|password)=[^&]+", "$1=<REDACTED>");
+    }
+
+    private static String redactXmlSecrets(String xml) {
+        return xml.replaceAll("(?i)<([a-z0-9_]+:)?locktoken>.*?</([a-z0-9_]+:)?locktoken>", "<D:locktoken><REDACTED></D:locktoken>");
     }
 
     private static String truncate(String s, int maxChars) {

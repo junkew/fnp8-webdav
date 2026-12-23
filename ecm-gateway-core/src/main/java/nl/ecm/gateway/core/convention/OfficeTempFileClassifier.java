@@ -23,9 +23,11 @@ public final class OfficeTempFileClassifier {
 
     /**
      * Excel writes atomic Safe-Save temp files as 8 uppercase hex characters with no extension
-     * (e.g. {@code 7B4E2100} or {@code 5C9D8481}).
+     * (e.g. {@code 7B4E2100} or {@code 5C9D8481}). Require at least one hex letter ({@code A-F})
+     * so legitimate 8-digit enterprise dates or case numbers ({@code 20260401}, {@code 12345678})
+     * are never hijacked as ephemeral temp files.
      */
-    private static final Pattern EXCEL_EIGHT_HEX = Pattern.compile("^[0-9A-F]{8}$");
+    private static final Pattern EXCEL_EIGHT_HEX = Pattern.compile("^(?=.*[A-F])[0-9A-F]{8}$");
 
     private OfficeTempFileClassifier() {
     }

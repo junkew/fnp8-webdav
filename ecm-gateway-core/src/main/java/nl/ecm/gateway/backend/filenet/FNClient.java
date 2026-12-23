@@ -1,18 +1,23 @@
 package nl.ecm.gateway.backend.filenet;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -41,6 +46,8 @@ import com.filenet.api.query.SearchSQL;
 import com.filenet.api.query.SearchScope;
 import com.filenet.api.util.Id;
 import com.filenet.api.util.UserContext;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
@@ -70,8 +77,8 @@ public class FNClient {
 
     private static final Logger LOG = LoggerFactory.getLogger(FNClient.class);
     private static final String JAAS_PROP = "java.security.auth.login.config";
-    private static final int MAX_SUBJECT_CACHE_ENTRIES = 512;
-    private static final int MAX_METADATA_CACHE_ENTRIES = 2048;
+    private static final int MAX_SUBJECT_CACHE_ENTRIES = 2048;
+    private static final int MAX_METADATA_CACHE_ENTRIES = 8192;
     private static final int DEFAULT_SUBJECT_CACHE_TTL_SECONDS = 120;
     private static final int DEFAULT_FOLDER_CACHE_TTL_SECONDS = 30;
     private static final int DEFAULT_NODE_CACHE_TTL_SECONDS = 5;
@@ -81,7 +88,7 @@ public class FNClient {
             0, "Id", "FolderName", "PathName"
     );
     private static final PropertyFilter DOCUMENT_DELETE_FILTER = buildIncludeFilter(
-            1, "Id", "VersionSeries"
+            1, "Id", "VersionSeries", "FoldersFiledIn"
     );
     private static final PropertyFilter DOCUMENT_TITLE_FILTER = buildIncludeFilter(
             0, "Id", "DocumentTitle"
@@ -93,10 +100,21 @@ public class FNClient {
     @Inject
     GatewayConfig gatewayConfig;
 
+    private final ReentrantLock initLock = new ReentrantLock();
+    private final ReentrantLock sslLock = new ReentrantLock();
     private final ConcurrentHashMap<String, Connection> connectionCache = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, CachedSubject> subjectCache = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, CachedValue<Id>> folderIdCache = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, CachedValue<DavNode>> nodeCache = new ConcurrentHashMap<>();
+    private final Cache<String, CachedSubject> subjectCache = Caffeine.newBuilder()
+            .maximumSize(MAX_SUBJECT_CACHE_ENTRIES)
+            .expireAfterWrite(Duration.ofMinutes(5))
+            .build();
+    private final Cache<String, CachedValue<Id>> folderIdCache = Caffeine.newBuilder()
+            .maximumSize(MAX_METADATA_CACHE_ENTRIES)
+            .expireAfterWrite(Duration.ofMinutes(2))
+            .build();
+    private final Cache<String, CachedValue<DavNode>> nodeCache = Caffeine.newBuilder()
+            .maximumSize(MAX_METADATA_CACHE_ENTRIES)
+            .expireAfterWrite(Duration.ofMinutes(1))
+            .build();
 
     private volatile FileNetEnvironmentConfig envConfig;
     private volatile boolean sslInitialized;
@@ -104,7 +122,8 @@ public class FNClient {
     public FileNetEnvironmentConfig environmentConfig() {
         FileNetEnvironmentConfig cfg = envConfig;
         if (cfg == null) {
-            synchronized (this) {
+            initLock.lock();
+            try {
                 cfg = envConfig;
                 if (cfg == null) {
                     cfg = FileNetEnvironmentConfig.load(
@@ -114,9 +133,65 @@ public class FNClient {
                     envConfig = cfg;
                     LOG.info("Loaded FileNet environment profile: {}", cfg);
                 }
+            } finally {
+                initLock.unlock();
             }
         }
         return cfg;
+    }
+
+    /**
+     * Enforces the environment {@code readOnly} guardrail across ALL FileNet adapters
+     * (WebDAV/WOPI repository, native ACL adapter, and CBR setup).
+     */
+    public void requireWritable() {
+        FileNetEnvironmentConfig cfg = environmentConfig();
+        if (cfg.readOnly()) {
+            throw DavException.forbidden(
+                    "FileNet environment '" + cfg.environment() + "' (" + cfg.tier() + ") is configured as read-only"
+            );
+        }
+    }
+
+    /**
+     * Maps a gateway {@link DavPath} into the configured {@code gateway.filenet.root-folder} scope.
+     */
+    public String toFileNetPath(DavPath davPath) {
+        String root = configuredRootFolder();
+        if (davPath == null || davPath.isRoot()) {
+            return root;
+        }
+        return "/".equals(root) ? davPath.value() : root + davPath.value();
+    }
+
+    /**
+     * Maps an absolute FileNet ObjectStore path back into a gateway {@link DavPath} relative to
+     * {@code gateway.filenet.root-folder}. Returns {@link Optional#empty()} if outside the configured scope.
+     */
+    public Optional<DavPath> fromFileNetPath(String fileNetPath) {
+        if (fileNetPath == null || fileNetPath.isBlank()) {
+            return Optional.empty();
+        }
+        String normalized = DavPath.of(fileNetPath).value();
+        String root = configuredRootFolder();
+        if ("/".equals(root)) {
+            return Optional.of(DavPath.of(normalized));
+        }
+        if (normalized.equals(root)) {
+            return Optional.of(DavPath.ROOT);
+        }
+        String prefix = root + "/";
+        if (normalized.startsWith(prefix)) {
+            return Optional.of(DavPath.of(normalized.substring(root.length())));
+        }
+        return Optional.empty();
+    }
+
+    public String configuredRootFolder() {
+        String raw = (gatewayConfig != null && gatewayConfig.filenet() != null)
+                ? gatewayConfig.filenet().rootFolder()
+                : "/";
+        return DavPath.of(raw).value();
     }
 
     /**
@@ -136,7 +211,7 @@ public class FNClient {
             return action.apply(scope.objectStore());
         } catch (RuntimeException e) {
             if (isNotAuthenticated(e) && scope.subjectCacheKey() != null) {
-                subjectCache.remove(scope.subjectCacheKey());
+                subjectCache.invalidate(scope.subjectCacheKey());
             }
             throw mapFileNetException(e);
         } finally {
@@ -200,19 +275,23 @@ public class FNClient {
             ObjectStore os = eager
                     ? Factory.ObjectStore.fetchInstance(domain, cfg.objectStoreName(), null)
                     : Factory.ObjectStore.getInstance(domain, cfg.objectStoreName());
-            return new AuthenticatedScope(os, resolved.cacheKey());
-        } catch (RuntimeException e) {
+            return new AuthenticatedScope(os, resolved.cacheKey(), Thread.currentThread());
+        } catch (Throwable t) {
             uc.popSubject();
-            if (isNotAuthenticated(e) && resolved.cacheKey() != null) {
-                subjectCache.remove(resolved.cacheKey());
+            if (t instanceof RuntimeException e) {
+                if (isNotAuthenticated(e) && resolved.cacheKey() != null) {
+                    subjectCache.invalidate(resolved.cacheKey());
+                }
+                throw mapFileNetException(e);
             }
-            throw mapFileNetException(e);
+            throw t;
         }
     }
 
     /**
      * Lightweight readiness check for Kubernetes/OpenShift {@code /q/health/ready} when the
-     * {@code filenet} backend is active. Uses {@code fetchInstance} to confirm live CPE connectivity.
+     * {@code filenet} backend is active. Uses {@code fetchInstance} when service credentials exist,
+     * or verifies TCP connectivity to the CPE WSI endpoint in passwordless OIDC mode.
      */
     public boolean probeReadiness() {
         try {
@@ -221,7 +300,7 @@ public class FNClient {
                 return false;
             }
             if (cfg.username() == null || cfg.username().isBlank() || cfg.password() == null || cfg.password().isBlank()) {
-                return true;
+                return probeEndpointTcpReachable(cfg.uri());
             }
             configureJaasAndSsl(cfg);
             Connection connection = getConnection(cfg.uri());
@@ -237,6 +316,24 @@ public class FNClient {
             }
         } catch (Exception e) {
             LOG.warn("FileNet CPE readiness probe failed: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean probeEndpointTcpReachable(String rawUri) {
+        try {
+            URI uri = URI.create(rawUri);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                return false;
+            }
+            int port = uri.getPort() > 0 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80);
+            try (Socket sock = new Socket()) {
+                sock.connect(new InetSocketAddress(host, port), 3000);
+                return true;
+            }
+        } catch (Exception e) {
+            LOG.warn("FileNet CPE TCP readiness probe failed ({}): {}", rawUri, e.getMessage());
             return false;
         }
     }
@@ -305,20 +402,20 @@ public class FNClient {
      * Clears {@link Connection}, {@link Subject}, folder-ID, and node metadata caches.
      */
     public void clearCaches() {
-        subjectCache.clear();
+        subjectCache.invalidateAll();
         connectionCache.clear();
-        folderIdCache.clear();
-        nodeCache.clear();
+        folderIdCache.invalidateAll();
+        nodeCache.invalidateAll();
     }
 
     /**
      * Evicts all cached {@link Subject} entries.
      */
     public void invalidateSubjectCache() {
-        subjectCache.clear();
+        subjectCache.invalidateAll();
     }
 
-    // --- Per-principal short-TTL read-only metadata caches (multi-pod & ACL safe) ---
+    // --- Per-principal short-TTL read-only metadata caches (credential-scoped, multi-pod & ACL safe) ---
 
     public Optional<Id> getCachedFolderId(GatewayPrincipal principal, String fileNetFolderPath) {
         long ttlMs = folderCacheTtlMs();
@@ -326,12 +423,12 @@ public class FNClient {
             return Optional.empty();
         }
         String key = metadataCacheKey(principal, fileNetFolderPath);
-        CachedValue<Id> entry = folderIdCache.get(key);
+        CachedValue<Id> entry = folderIdCache.getIfPresent(key);
         if (entry != null && entry.expiresAtMs() > System.currentTimeMillis()) {
             return Optional.of(entry.value());
         }
         if (entry != null) {
-            folderIdCache.remove(key, entry);
+            folderIdCache.invalidate(key);
         }
         return Optional.empty();
     }
@@ -342,7 +439,7 @@ public class FNClient {
             return;
         }
         long now = System.currentTimeMillis();
-        putBounded(folderIdCache, metadataCacheKey(principal, fileNetFolderPath), folderId, now + ttlMs, now);
+        folderIdCache.put(metadataCacheKey(principal, fileNetFolderPath), new CachedValue<>(folderId, now + ttlMs));
     }
 
     public Optional<DavNode> getCachedNode(GatewayPrincipal principal, DavPath path) {
@@ -351,12 +448,12 @@ public class FNClient {
             return Optional.empty();
         }
         String key = metadataCacheKey(principal, path.value());
-        CachedValue<DavNode> entry = nodeCache.get(key);
+        CachedValue<DavNode> entry = nodeCache.getIfPresent(key);
         if (entry != null && entry.expiresAtMs() > System.currentTimeMillis()) {
             return Optional.of(entry.value());
         }
         if (entry != null) {
-            nodeCache.remove(key, entry);
+            nodeCache.invalidate(key);
         }
         return Optional.empty();
     }
@@ -367,7 +464,7 @@ public class FNClient {
             return;
         }
         long now = System.currentTimeMillis();
-        putBounded(nodeCache, metadataCacheKey(principal, path.value()), node, now + ttlMs, now);
+        nodeCache.put(metadataCacheKey(principal, path.value()), new CachedValue<>(node, now + ttlMs));
     }
 
     /**
@@ -376,14 +473,22 @@ public class FNClient {
      */
     public void invalidatePath(DavPath davPath, String fileNetPath) {
         if (davPath != null) {
-            String suffix = "|" + davPath.value();
-            String prefix = suffix + "/";
-            nodeCache.keySet().removeIf(k -> k.endsWith(suffix) || k.contains(prefix));
+            if (davPath.isRoot()) {
+                nodeCache.invalidateAll();
+            } else {
+                String suffix = "|" + davPath.value();
+                String prefix = suffix + "/";
+                nodeCache.asMap().keySet().removeIf(k -> k.endsWith(suffix) || k.contains(prefix));
+            }
         }
         if (fileNetPath != null) {
-            String fnSuffix = "|" + fileNetPath;
-            String fnPrefix = fnSuffix + "/";
-            folderIdCache.keySet().removeIf(k -> k.endsWith(fnSuffix) || k.contains(fnPrefix));
+            if ("/".equals(fileNetPath)) {
+                folderIdCache.invalidateAll();
+            } else {
+                String fnSuffix = "|" + fileNetPath;
+                String fnPrefix = fnSuffix + "/";
+                folderIdCache.asMap().keySet().removeIf(k -> k.endsWith(fnSuffix) || k.contains(fnPrefix));
+            }
         }
     }
 
@@ -392,40 +497,32 @@ public class FNClient {
     }
 
     int subjectCacheSize() {
-        return subjectCache.size();
+        return subjectCache.asMap().size();
     }
 
     int folderIdCacheSize() {
-        return folderIdCache.size();
+        return folderIdCache.asMap().size();
     }
 
     int nodeCacheSize() {
-        return nodeCache.size();
+        return nodeCache.asMap().size();
     }
 
-    private static String metadataCacheKey(GatewayPrincipal principal, String path) {
-        String user = principal == null ? "service" : principal.userId();
-        return user + "|" + path;
-    }
-
-    private static <V> void putBounded(
-            ConcurrentHashMap<String, CachedValue<V>> cache,
-            String key,
-            V value,
-            long expiresAtMs,
-            long now
-    ) {
-        if (cache.size() >= MAX_METADATA_CACHE_ENTRIES) {
-            for (Map.Entry<String, CachedValue<V>> entry : cache.entrySet()) {
-                if (entry.getValue().expiresAtMs() <= now) {
-                    cache.remove(entry.getKey(), entry.getValue());
-                }
-            }
-            if (cache.size() >= MAX_METADATA_CACHE_ENTRIES) {
-                cache.clear();
-            }
+    /**
+     * Scopes metadata cache entries by userId, authType, AND credential SHA-256 digest so an
+     * attacker supplying wrong Basic credentials can NEVER hit another caller's cached node.
+     */
+    static String metadataCacheKey(GatewayPrincipal principal, String path) {
+        if (principal == null) {
+            return "service|||" + path;
         }
-        cache.put(key, new CachedValue<>(value, expiresAtMs));
+        String credentialMaterial = principal.isBasicPassthrough()
+                ? (principal.delegatedPassword() == null ? "" : principal.delegatedPassword())
+                : (principal.isKeycloakOidc()
+                        ? (principal.bearerToken() == null ? "" : principal.bearerToken())
+                        : "");
+        String credDigest = credentialMaterial.isEmpty() ? "" : sha256Hex(credentialMaterial);
+        return principal.userId() + "|" + principal.authType().name() + "|" + credDigest + "|" + path;
     }
 
     private long folderCacheTtlMs() {
@@ -565,20 +662,22 @@ public class FNClient {
                 : (passthrough ? principal.delegatedPassword() : cfg.password());
         String mode = useOidcToken ? "oidc" : (passthrough ? "basic" : "service");
 
-        if (ttlMs <= 0) {
+        // Skip Subject cache for OpenTokenCredentials: constructing an in-memory OpenToken Subject
+        // costs microseconds and avoids retaining raw bearer JWTs in heap across requests.
+        if (ttlMs <= 0 || useOidcToken) {
             Subject subject = buildSubject(connection, cfg, principal, useOidcToken, user, secret);
             return new ResolvedSubject(subject, null);
         }
 
         String cacheKey = buildSubjectCacheKey(targetUri, mode, cfg.stanza(), user, secret);
         long now = System.currentTimeMillis();
-        CachedSubject cached = subjectCache.get(cacheKey);
+        CachedSubject cached = subjectCache.getIfPresent(cacheKey);
         if (cached != null && cached.expiresAtMs() > now) {
             return new ResolvedSubject(cached.subject(), cacheKey);
         }
 
-        Subject fresh = buildSubject(connection, cfg, principal, useOidcToken, user, secret);
-        putCachedSubject(cacheKey, fresh, now + ttlMs, now);
+        Subject fresh = buildSubject(connection, cfg, principal, false, user, secret);
+        subjectCache.put(cacheKey, new CachedSubject(fresh, now + ttlMs));
         return new ResolvedSubject(fresh, cacheKey);
     }
 
@@ -593,20 +692,6 @@ public class FNClient {
         return useOidcToken
                 ? createOidcTokenSubject(principal)
                 : UserContext.createSubject(connection, user, secret, cfg.stanza());
-    }
-
-    private void putCachedSubject(String cacheKey, Subject subject, long expiresAtMs, long now) {
-        if (subjectCache.size() >= MAX_SUBJECT_CACHE_ENTRIES) {
-            for (Map.Entry<String, CachedSubject> entry : subjectCache.entrySet()) {
-                if (entry.getValue().expiresAtMs() <= now) {
-                    subjectCache.remove(entry.getKey(), entry.getValue());
-                }
-            }
-            if (subjectCache.size() >= MAX_SUBJECT_CACHE_ENTRIES) {
-                subjectCache.clear();
-            }
-        }
-        subjectCache.put(cacheKey, new CachedSubject(subject, expiresAtMs));
     }
 
     private long subjectCacheTtlMs() {
@@ -636,16 +721,20 @@ public class FNClient {
             System.setProperty(JAAS_PROP, cfg.jaasConfigPath());
         }
         if (cfg.disableSslVerification() && !sslInitialized) {
-            if ("prod".equalsIgnoreCase(cfg.tier()) || RuntimeMode.current().isProduction()) {
+            String tier = cfg.tier() == null ? "" : cfg.tier().trim().toLowerCase(Locale.ROOT);
+            if ("prod".equals(tier) || "production".equals(tier) || RuntimeMode.current().isProduction()) {
                 throw new IllegalStateException(
                         "Refusing to disable SSL verification for FileNet in production (tier=" + cfg.tier() + ")"
                 );
             }
-            synchronized (this) {
+            sslLock.lock();
+            try {
                 if (!sslInitialized) {
                     disableSslVerification();
                     sslInitialized = true;
                 }
+            } finally {
+                sslLock.unlock();
             }
         }
     }
@@ -690,11 +779,13 @@ public class FNClient {
     public static final class AuthenticatedScope implements AutoCloseable {
         private final ObjectStore objectStore;
         private final String subjectCacheKey;
+        private final Thread ownerThread;
         private boolean closed;
 
-        AuthenticatedScope(ObjectStore objectStore, String subjectCacheKey) {
+        AuthenticatedScope(ObjectStore objectStore, String subjectCacheKey, Thread ownerThread) {
             this.objectStore = objectStore;
             this.subjectCacheKey = subjectCacheKey;
+            this.ownerThread = ownerThread;
         }
 
         public ObjectStore objectStore() {
@@ -709,6 +800,11 @@ public class FNClient {
         public void close() {
             if (!closed) {
                 closed = true;
+                if (Thread.currentThread() != ownerThread) {
+                    LOG.warn("AuthenticatedScope closed on thread '{}' instead of owner thread '{}' — skipping cross-thread UserContext.popSubject()",
+                            Thread.currentThread().getName(), ownerThread.getName());
+                    return;
+                }
                 UserContext.get().popSubject();
             }
         }

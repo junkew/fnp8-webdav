@@ -79,6 +79,10 @@ public record FolderWritePolicy(
         return !allowFiles || !allowSubfolders || !allowedExtensions.isEmpty() || blockDownload || maxFileSizeMb > 0;
     }
 
+    public long maxFileSizeBytes() {
+        return maxFileSizeMb <= 0 ? 0L : maxFileSizeMb * 1024L * 1024L;
+    }
+
     public boolean isExtensionAllowed(String fileName) {
         if (allowedExtensions.isEmpty()) {
             return true;

@@ -161,25 +161,31 @@ public final class DavContext {
     private void validateDestinationHostMatchesRequest(URI destUri) {
         String reqHost = nl.ecm.gateway.security.RedirectUrlValidator.resolveRequestAuthority(routingContext);
         if (reqHost == null || reqHost.isBlank()) {
-            return;
+            throw DavException.badRequest("Missing Host header for Destination validation");
         }
+        boolean trustForwarded = config != null && config.security() != null && config.security().trustForwardedHeaders();
+        boolean reqSecure = nl.ecm.gateway.security.TransportSecurityFilter.isSecureRequest(routingContext, trustForwarded);
+        String expectedScheme = reqSecure ? "https" : "http";
+
         String reqAuthority = reqHost.trim().toLowerCase(java.util.Locale.ROOT);
         int reqColon = reqAuthority.lastIndexOf(':');
         String expectedHost = (reqColon > 0 && !reqAuthority.endsWith("]"))
                 ? reqAuthority.substring(0, reqColon)
                 : reqAuthority;
         int expectedPort = (reqColon > 0 && !reqAuthority.endsWith("]"))
-                ? parsePortOrDefault(reqAuthority.substring(reqColon + 1), routingContext.request().isSSL() ? 443 : 80)
-                : (routingContext.request().isSSL() ? 443 : 80);
+                ? parsePortOrDefault(reqAuthority.substring(reqColon + 1), reqSecure ? 443 : 80)
+                : (reqSecure ? 443 : 80);
 
+        String destScheme = destUri.getScheme() == null ? "" : destUri.getScheme().toLowerCase(java.util.Locale.ROOT);
         String destHost = destUri.getHost().toLowerCase(java.util.Locale.ROOT);
         int destPort = destUri.getPort() > 0
                 ? destUri.getPort()
-                : ("https".equalsIgnoreCase(destUri.getScheme()) ? 443 : 80);
+                : ("https".equals(destScheme) ? 443 : 80);
 
-        if (!destHost.equals(expectedHost) || destPort != expectedPort) {
+        if (!destScheme.equals(expectedScheme) || !destHost.equals(expectedHost) || destPort != expectedPort) {
             throw DavException.badRequest(
-                    "Cross-origin Destination host '" + destHost + ":" + destPort + "' does not match request host"
+                    "Cross-origin Destination host '" + destScheme + "://" + destHost + ":" + destPort
+                            + "' does not match request origin"
             );
         }
     }

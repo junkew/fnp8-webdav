@@ -258,17 +258,21 @@ public class FileNetCbrOpenSearchSetup {
 
     @SuppressWarnings("unchecked")
     public JsonObject configureOpenSearchCbr(GatewayPrincipal principal, CbrSetupRequest req) {
-        if (RuntimeMode.current().isProduction()
-                && (!req.validateServerCertificate() || !req.validateCertificateHost())) {
+        fnClient.requireWritable();
+        String tier = fnClient.environmentConfig().tier();
+        boolean isProd = RuntimeMode.current().isProduction()
+                || "prod".equalsIgnoreCase(tier)
+                || "production".equalsIgnoreCase(tier);
+        if (isProd && (!req.sslEnabled() || !req.validateServerCertificate() || !req.validateCertificateHost())) {
             throw new IllegalStateException(
-                    "Refusing to disable OpenSearch TLS certificate verification in production"
+                    "Refusing to disable OpenSearch TLS or certificate verification in production"
             );
         }
         String effectivePrincipal = (req.principal() == null || req.principal().isBlank())
                 ? (config != null && config.opensearch() != null ? config.opensearch().username() : "admin")
                 : req.principal().trim();
         String effectiveCredential = (req.credential() == null || req.credential().isBlank())
-                ? resolveOpenSearchPassword()
+                ? resolveOpenSearchPassword(isProd)
                 : req.credential();
 
         return fnClient.execute(principal, os -> {
@@ -310,9 +314,11 @@ public class FileNetCbrOpenSearchSetup {
                             : req.clusterDisplayName().trim()
             );
             StringList nodeList = Factory.StringList.createList();
-            for (String node : req.clusterNodes()) {
-                if (node != null && !node.isBlank()) {
-                    nodeList.add(node.trim());
+            if (req.clusterNodes() != null) {
+                for (String node : req.clusterNodes()) {
+                    if (node != null && !node.isBlank()) {
+                        nodeList.add(node.trim());
+                    }
                 }
             }
             if (nodeList.isEmpty()) {
@@ -458,7 +464,7 @@ public class FileNetCbrOpenSearchSetup {
         return val == null ? null : String.valueOf(val);
     }
 
-    private String resolveOpenSearchPassword() {
+    private String resolveOpenSearchPassword(boolean isProd) {
         if (config != null && config.opensearch() != null && config.opensearch().password().isPresent()) {
             String configured = config.opensearch().password().get().trim();
             if (!configured.isEmpty()) {
@@ -468,6 +474,11 @@ public class FileNetCbrOpenSearchSetup {
         String fromEnv = System.getenv("OPENSEARCH_ADMIN_PASSWORD");
         if (fromEnv != null && !fromEnv.isBlank()) {
             return fromEnv.trim();
+        }
+        if (isProd) {
+            throw new IllegalStateException(
+                    "OpenSearch credential must be provided or configured via gateway.opensearch.password in production"
+            );
         }
         for (Path candidate : List.of(Path.of(".env.opensearch"), Path.of("..", ".env.opensearch"))) {
             if (Files.isRegularFile(candidate)) {
@@ -481,6 +492,6 @@ public class FileNetCbrOpenSearchSetup {
                 }
             }
         }
-        return "admin";
+        throw new IllegalStateException("OpenSearch credential not configured (provide credential or set OPENSEARCH_ADMIN_PASSWORD)");
     }
 }

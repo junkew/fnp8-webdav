@@ -37,6 +37,19 @@ public interface WopiConfig {
     String hostUrl();
 
     /**
+     * Optional public browser origin of THIS gateway used for WOPI {@code PostMessageOrigin}.
+     */
+    Optional<String> publicUrl();
+
+    /**
+     * Enforces cryptographic MS-WOPI {@code X-WOPI-Proof} / {@code X-WOPI-TimeStamp} verification
+     * against Collabora's {@code /hosting/discovery} RSA {@code <proof-key>}. Enabled by default for
+     * production security; may be disabled in {@code %test} / {@code %dev} without live discovery.
+     */
+    @WithDefault("true")
+    boolean proofKeyRequired();
+
+    /**
      * HMAC-SHA256 signing secret for short-lived WOPI {@code access_token} values (min 32 bytes in production).
      */
     @WithDefault("")
@@ -72,7 +85,7 @@ public interface WopiConfig {
     @WithDefault("fnp8-editor,admin")
     List<String> editorRoles();
 
-    @WithDefault("fnp8-reader,fnp8-editor,admin,default-roles-master")
+    @WithDefault("fnp8-reader,fnp8-editor,admin")
     List<String> readerRoles();
 
     Optional<String> oidcIssuer();

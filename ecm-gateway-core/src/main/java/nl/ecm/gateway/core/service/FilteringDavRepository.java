@@ -24,6 +24,7 @@ import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.DavPropertyName;
 import nl.ecm.gateway.core.domain.DavPropertyUpdate;
 import nl.ecm.gateway.core.domain.DavVersion;
+import nl.ecm.gateway.core.domain.FolderWritePolicy;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.domain.VersioningPolicy;
 import nl.ecm.gateway.core.port.DavRepository;
@@ -185,8 +186,8 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
     @Override
     public Optional<DavNode> find(GatewayPrincipal principal, DavPath path) {
-        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
-            Optional<StagedTempFile> staged = findStagedTemp(path);
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path) && isPathVisible(principal, path)) {
+            Optional<StagedTempFile> staged = findOwnedStagedTemp(principal, path);
             if (staged.isPresent()) {
                 return Optional.of(staged.get().toDavDocument());
             }
@@ -293,8 +294,8 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
     @Override
     public DavContentStream openContent(GatewayPrincipal principal, DavPath documentPath) {
-        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(documentPath)) {
-            Optional<StagedTempFile> staged = findStagedTemp(documentPath);
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(documentPath) && isPathVisible(principal, documentPath)) {
+            Optional<StagedTempFile> staged = findOwnedStagedTemp(principal, documentPath);
             if (staged.isPresent()) {
                 StagedTempFile f = staged.get();
                 return new DavContentStream(
@@ -359,11 +360,18 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             return new PutOutcome(ignored, !knownExisting);
         }
         if (OfficeTempFileClassifier.isOfficeTempOrLockFile(documentPath)
+                && contentLength >= 0
                 && contentLength <= StagedTempFile.MAX_STAGED_BYTES) {
-            Optional<StagedTempFile> existing = findStagedTemp(documentPath);
+            if (isReadOnly()) {
+                throw DavException.forbidden("Cannot write temp file on read-only backend");
+            }
+            if (!isPathVisible(principal, documentPath)) {
+                throw DavException.forbidden("Access denied to hidden path: " + documentPath);
+            }
+            Optional<StagedTempFile> existing = findOwnedStagedTemp(principal, documentPath);
             byte[] bytes;
             try {
-                bytes = content != null ? content.readAllBytes() : new byte[0];
+                bytes = readBoundedBytes(content, StagedTempFile.MAX_STAGED_BYTES);
             } catch (IOException e) {
                 throw DavException.internalError("Failed reading Office temp file stream", e);
             }
@@ -373,7 +381,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                     principal != null ? principal.userId() : "",
                     contentType != null && !contentType.isBlank()
                             ? contentType
-                            : MimeTypeResolver.resolve(documentPath.name(), null),
+                            : MimeTypeResolver.resolve(null, documentPath.name()),
                     bytes,
                     null,
                     null,
@@ -422,7 +430,10 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         boolean creatingNew = !knownExisting && delegate.find(principal, targetPath).isEmpty();
         if (creatingNew) {
             enforceCreateFile(principal, targetPath, contentType);
+        } else {
+            enforceOverwritePolicy(principal, targetPath);
         }
+        enforceMaxFileSize(principal, targetPath, contentLength);
         DavDocument saved = delegate.putDocument(principal, targetPath, content, contentLength, contentType, heldLockToken);
         if (fileMatch.isPresent()) {
             applyConventionToFile(principal, targetPath, fileMatch.get(), creatingNew);
@@ -517,10 +528,13 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             return;
         }
         if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
-            boolean removed = deleteStagedTemp(path);
-            if (removed || OfficeTempFileClassifier.isOfficeLockFile(path)) {
-                LOG.debug("Cleaned up staged Office temp/lock file '{}' (removed={}, backend untouched)",
-                        path.value(), removed);
+            Optional<StagedTempFile> owned = findOwnedStagedTemp(principal, path);
+            if (owned.isPresent()) {
+                deleteStagedTemp(path);
+                LOG.debug("Cleaned up staged Office temp/lock file '{}' (removed=true, backend untouched)", path.value());
+                return;
+            }
+            if (OfficeTempFileClassifier.isOfficeLockFile(path)) {
                 return;
             }
         }
@@ -618,8 +632,12 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         //    Preserve /real.docx untouched in FileNet so VersionSeries, GUID & metadata survive!
         if (!OfficeTempFileClassifier.isOfficeTempOrLockFile(source)
                 && OfficeTempFileClassifier.isOfficeSafeSaveTempFile(destination)) {
+            if (isReadOnly()) {
+                throw DavException.forbidden("Cannot perform Safe-Save on read-only backend");
+            }
             DavPath effectiveSrc = resolveEffectivePath(source, true).orElse(source);
-            if (delegate.find(principal, effectiveSrc).isPresent()) {
+            Optional<DavNode> srcNode = delegate.find(principal, effectiveSrc);
+            if (srcNode.isPresent() && !srcNode.get().isCollection() && isPathVisible(principal, effectiveSrc)) {
                 Instant now = Instant.now();
                 saveStagedTemp(new StagedTempFile(
                         destination.value(),
@@ -640,7 +658,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
         // 2. Staged temp source: MOVE /5C9D8481.tmp -> /real.docx (or rollback / temp-to-temp)
         if (OfficeTempFileClassifier.isOfficeTempOrLockFile(source)) {
-            Optional<StagedTempFile> stagedOpt = findStagedTemp(source);
+            Optional<StagedTempFile> stagedOpt = findOwnedStagedTemp(principal, source);
             if (stagedOpt.isPresent()) {
                 StagedTempFile staged = stagedOpt.get();
                 DavPath effectiveDestParent = destination.isRoot()
@@ -678,6 +696,9 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
                 // 2c. Atomic Safe-Save commit: MOVE /5C9D8481.tmp -> /real.docx
                 //     Write as a true new version on the existing ECM document (preserves VersionSeries & metadata!)
+                if (isReadOnly()) {
+                    throw DavException.forbidden("Cannot commit Safe-Save on read-only backend");
+                }
                 if (!isPathVisible(principal, normalizedDest) || isVirtualInfoFile(normalizedDest)) {
                     throw DavException.forbidden("Destination path is hidden or read-only: " + destination);
                 }
@@ -691,10 +712,17 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                         ? effectiveDestParent.resolve(fileMatch.get().cleanName())
                         : normalizedDest;
                 boolean creatingNew = delegate.find(principal, targetDest).isEmpty();
-                String mime = MimeTypeResolver.resolve(targetDest.name(), null);
+                // MS Office sends Overwrite: F after its virtual backup step because it believes the original was moved away
+                if (!creatingNew && !overwrite && !OfficeTempFileClassifier.isOfficeSafeSaveTempFile(source)) {
+                    throw DavException.preconditionFailed("Destination already exists and Overwrite is F: " + destination, null);
+                }
+                String mime = MimeTypeResolver.resolve(null, targetDest.name());
                 if (creatingNew) {
                     enforceCreateFile(principal, targetDest, mime);
+                } else {
+                    enforceOverwritePolicy(principal, targetDest);
                 }
+                enforceMaxFileSize(principal, targetDest, staged.contentLength());
                 delegate.putDocument(
                         principal,
                         targetDest,
@@ -810,7 +838,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             DavPath path,
             List<DavPropertyUpdate> updates
     ) {
-        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path) && findStagedTemp(path).isPresent()) {
+        if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path) && findOwnedStagedTemp(principal, path).isPresent()) {
             Map<DavPropertyName, Integer> ok = new LinkedHashMap<>();
             for (DavPropertyUpdate u : updates) {
                 ok.put(u.name(), 200);
@@ -848,7 +876,8 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
     @Override
     public DavDocument checkout(GatewayPrincipal principal, DavPath documentPath) {
-        return requireVersionDelegate().checkout(principal, documentPath);
+        DavPath effective = resolveVisibleVersionTarget(principal, documentPath, true);
+        return requireVersionDelegate().checkout(principal, effective);
     }
 
     @Override
@@ -859,27 +888,106 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             long contentLength,
             String contentType
     ) {
-        return requireVersionDelegate().updateReservationContent(principal, documentPath, content, contentLength, contentType);
+        DavPath effective = resolveVisibleVersionTarget(principal, documentPath, true);
+        enforceOverwritePolicy(principal, effective);
+        enforceMaxFileSize(principal, effective, contentLength);
+        return requireVersionDelegate().updateReservationContent(principal, effective, content, contentLength, contentType);
     }
 
     @Override
     public DavDocument checkin(GatewayPrincipal principal, DavPath documentPath, boolean majorVersion) {
-        return requireVersionDelegate().checkin(principal, documentPath, majorVersion);
+        DavPath effective = resolveVisibleVersionTarget(principal, documentPath, true);
+        return requireVersionDelegate().checkin(principal, effective, majorVersion);
     }
 
     @Override
     public DavDocument uncheckout(GatewayPrincipal principal, DavPath documentPath) {
-        return requireVersionDelegate().uncheckout(principal, documentPath);
+        DavPath effective = resolveVisibleVersionTarget(principal, documentPath, true);
+        return requireVersionDelegate().uncheckout(principal, effective);
     }
 
     @Override
     public DavDocument promoteVersion(GatewayPrincipal principal, DavPath documentPath) {
-        return requireVersionDelegate().promoteVersion(principal, documentPath);
+        DavPath effective = resolveVisibleVersionTarget(principal, documentPath, true);
+        return requireVersionDelegate().promoteVersion(principal, effective);
     }
 
     @Override
     public List<DavVersion> listVersions(GatewayPrincipal principal, DavPath documentPath) {
-        return requireVersionDelegate().listVersions(principal, documentPath);
+        DavPath effective = resolveVisibleVersionTarget(principal, documentPath, false);
+        return requireVersionDelegate().listVersions(principal, effective);
+    }
+
+    private DavPath resolveVisibleVersionTarget(GatewayPrincipal principal, DavPath documentPath, boolean mutating) {
+        DavPath effective = resolveEffectivePath(documentPath, true).orElse(documentPath);
+        if (!isPathVisible(principal, effective)) {
+            throw DavException.notFound("Resource not found: " + documentPath);
+        }
+        if (mutating && isVirtualInfoFile(effective)) {
+            throw DavException.forbidden("Virtual info file cannot be versioned: " + documentPath);
+        }
+        return effective;
+    }
+
+    private Optional<StagedTempFile> findOwnedStagedTemp(GatewayPrincipal principal, DavPath path) {
+        Optional<StagedTempFile> staged = findStagedTemp(path);
+        if (staged.isEmpty()) {
+            return Optional.empty();
+        }
+        String owner = staged.get().ownerUser();
+        String caller = principal == null ? "" : principal.userId();
+        if (owner == null || owner.isBlank() || !owner.equalsIgnoreCase(caller)) {
+            return Optional.empty();
+        }
+        return staged;
+    }
+
+    private static byte[] readBoundedBytes(InputStream in, long maxBytes) throws IOException {
+        if (in == null) {
+            return new byte[0];
+        }
+        int cap = (int) Math.min(maxBytes, Integer.MAX_VALUE - 1);
+        byte[] data = in.readNBytes(cap + 1);
+        if (data.length > cap) {
+            throw new DavException(413, "Staged Office temp file exceeds max size of " + maxBytes + " bytes");
+        }
+        return data;
+    }
+
+    private void enforceOverwritePolicy(GatewayPrincipal principal, DavPath targetPath) {
+        if (targetPath == null || targetPath.isRoot()) {
+            return;
+        }
+        Optional<DavNode> parent = findVisibleCollection(principal, targetPath.parent());
+        if (parent.isPresent()) {
+            FolderWritePolicy policy = FolderWritePolicy.fromNode(parent.get());
+            if (!policy.allowFiles()) {
+                throw DavException.forbidden(
+                        policy.reason().isEmpty()
+                                ? "Bestanden overschrijven is niet toegestaan in map '" + targetPath.parent().value() + "'."
+                                : policy.reason(),
+                        "folder-write-restricted"
+                );
+            }
+        }
+    }
+
+    private void enforceMaxFileSize(GatewayPrincipal principal, DavPath targetPath, long contentLength) {
+        if (contentLength <= 0 || targetPath == null || targetPath.isRoot()) {
+            return;
+        }
+        Optional<DavNode> parent = findVisibleCollection(principal, targetPath.parent());
+        if (parent.isPresent()) {
+            FolderWritePolicy policy = FolderWritePolicy.fromNode(parent.get());
+            long maxBytes = policy.maxFileSizeBytes();
+            if (maxBytes > 0 && contentLength > maxBytes) {
+                throw new DavException(
+                        413,
+                        "Bestand overschrijdt de maximale grootte van " + policy.maxFileSizeMb()
+                                + " MB voor map '" + targetPath.parent().value() + "'."
+                );
+            }
+        }
     }
 
     private void applyConventionToFolder(

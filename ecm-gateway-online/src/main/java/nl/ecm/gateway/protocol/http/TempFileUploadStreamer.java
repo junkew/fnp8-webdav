@@ -3,6 +3,8 @@ package nl.ecm.gateway.protocol.http;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 import io.vertx.core.Vertx;
@@ -11,13 +13,18 @@ import io.vertx.core.file.OpenOptions;
 import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.core.domain.DavException;
 
 /**
- * Shared non-blocking Vert.x upload streamer that pipes large HTTP request bodies (WebDAV {@code PUT}
- * and WOPI {@code PutFile}) directly to a temporary file on disk before handing off to a Virtual Thread.
+ * Non-blocking Vert.x upload streamer that pipes HTTP request bodies (WebDAV {@code PUT}, REST
+ * upload, and WOPI {@code PutFile}) directly to a temporary file on disk using Vert.x
+ * {@link AsyncFile} with explicit streaming byte limits (protecting against chunked disk-fill DoS)
+ * and clean file-handle closure before deletion.
  */
 @ApplicationScoped
 public class TempFileUploadStreamer {
+
+    private static final long MAX_UPLOAD_BYTES = 500L * 1024L * 1024L;
 
     @Inject
     Vertx vertx;
@@ -28,39 +35,99 @@ public class TempFileUploadStreamer {
             Consumer<Path> onReady,
             Consumer<Throwable> onError
     ) {
-        ctx.request().pause();
-        Path tempFile;
-        try {
-            tempFile = Files.createTempFile(tempPrefix, ".tmp");
-        } catch (IOException e) {
-            ctx.request().resume();
-            onError.accept(e);
+        if (!ctx.request().isEnded()) {
+            ctx.request().pause();
+        }
+        long declaredLength = parseContentLength(ctx.request().getHeader("Content-Length"));
+        if (declaredLength > MAX_UPLOAD_BYTES) {
+            onError.accept(new DavException(413, "Upload exceeds maximum size of " + MAX_UPLOAD_BYTES + " bytes"));
             return;
         }
 
-        OpenOptions opts = new OpenOptions().setWrite(true).setCreate(true).setTruncateExisting(true);
-        vertx.fileSystem().open(tempFile.toString(), opts)
-                .onSuccess(asyncFile -> pipe(ctx, tempFile, asyncFile, onReady, onError))
+        vertx.fileSystem().createTempFile(tempPrefix, ".tmp")
                 .onFailure(err -> {
-                    deleteQuietly(tempFile);
                     ctx.request().resume();
                     onError.accept(err);
+                })
+                .onSuccess(tempPathStr -> {
+                    Path tempFile = Path.of(tempPathStr);
+                    OpenOptions opts = new OpenOptions().setWrite(true).setCreate(true).setTruncateExisting(true);
+                    vertx.fileSystem().open(tempPathStr, opts)
+                            .onSuccess(asyncFile -> pipeWithLimit(ctx, tempFile, asyncFile, onReady, onError))
+                            .onFailure(err -> {
+                                vertx.fileSystem().delete(tempPathStr);
+                                ctx.request().resume();
+                                onError.accept(err);
+                            });
                 });
     }
 
-    private static void pipe(
+    private void pipeWithLimit(
             RoutingContext ctx,
             Path tempFile,
             AsyncFile asyncFile,
             Consumer<Path> onReady,
             Consumer<Throwable> onError
     ) {
-        ctx.request().pipeTo(asyncFile)
-                .onSuccess(v -> onReady.accept(tempFile))
-                .onFailure(err -> {
-                    deleteQuietly(tempFile);
-                    onError.accept(err);
-                });
+        if (ctx.request().isEnded()) {
+            asyncFile.close()
+                    .onSuccess(v -> onReady.accept(tempFile))
+                    .onFailure(err -> {
+                        vertx.fileSystem().delete(tempFile.toString());
+                        onError.accept(err);
+                    });
+            return;
+        }
+        AtomicLong totalBytes = new AtomicLong(0L);
+        AtomicBoolean finished = new AtomicBoolean(false);
+
+        ctx.request()
+                .exceptionHandler(err -> {
+                    if (finished.compareAndSet(false, true)) {
+                        asyncFile.close().onComplete(v -> vertx.fileSystem().delete(tempFile.toString()));
+                        onError.accept(err);
+                    }
+                })
+                .handler(chunk -> {
+                    if (finished.get()) {
+                        return;
+                    }
+                    if (totalBytes.addAndGet(chunk.length()) > MAX_UPLOAD_BYTES) {
+                        if (finished.compareAndSet(false, true)) {
+                            ctx.request().pause();
+                            asyncFile.close().onComplete(v -> vertx.fileSystem().delete(tempFile.toString()));
+                            onError.accept(new DavException(413, "Upload exceeds maximum size of " + MAX_UPLOAD_BYTES + " bytes"));
+                        }
+                        return;
+                    }
+                    asyncFile.write(chunk);
+                    if (asyncFile.writeQueueFull()) {
+                        ctx.request().pause();
+                        asyncFile.drainHandler(v -> ctx.request().resume());
+                    }
+                })
+                .endHandler(v -> {
+                    if (finished.compareAndSet(false, true)) {
+                        asyncFile.flush().compose(f -> asyncFile.close())
+                                .onSuccess(closed -> onReady.accept(tempFile))
+                                .onFailure(err -> {
+                                    vertx.fileSystem().delete(tempFile.toString());
+                                    onError.accept(err);
+                                });
+                    }
+                })
+                .resume();
+    }
+
+    private static long parseContentLength(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
     }
 
     public static void deleteQuietly(Path path) {

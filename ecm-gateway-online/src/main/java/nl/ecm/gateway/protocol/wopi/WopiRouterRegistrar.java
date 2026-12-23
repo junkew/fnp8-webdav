@@ -46,6 +46,7 @@ public class WopiRouterRegistrar {
         router.route(HttpMethod.GET, "/wopi/oidc/login").order(-50).handler(oidcHandler::login);
         router.route(HttpMethod.GET, "/wopi/oidc/callback").order(-50).handler(oidcHandler::callback);
         router.route(HttpMethod.GET, "/wopi/oidc/logout").order(-50).handler(oidcHandler::logout);
+        router.route(HttpMethod.POST, "/wopi/oidc/logout").order(-50).handler(oidcHandler::logout);
 
         // Browser launcher, folder policy management, token minting & optional ECM metadata validator
         router.route(HttpMethod.GET, "/wopi/ui").order(-50).handler(uiHandler::renderUiBrowser);

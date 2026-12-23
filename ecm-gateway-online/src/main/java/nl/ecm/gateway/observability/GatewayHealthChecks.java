@@ -16,15 +16,20 @@ import org.eclipse.microprofile.health.HealthCheckResponse;
 import org.eclipse.microprofile.health.HealthCheckResponseBuilder;
 import org.eclipse.microprofile.health.Liveness;
 import org.eclipse.microprofile.health.Readiness;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Kubernetes / OpenShift liveness and readiness probes ({@code /q/health/live}, {@code /q/health/ready}).
  *
  * <p>Readiness validates the active ECM backend, PostgreSQL HikariCP pool (when {@code postgresql}
- * state backend is active), cluster lock/session mode, and virtual-thread bulkhead availability.
+ * state backend is active), cluster lock/session mode, and virtual-thread bulkhead availability
+ * without blocking kubelet probes on optional non-critical dependencies such as OpenSearch.
  */
 @ApplicationScoped
 public class GatewayHealthChecks {
+
+    private static final Logger LOG = LoggerFactory.getLogger(GatewayHealthChecks.class);
 
     @Inject
     RepositoryRegistry repositoryRegistry;
@@ -79,8 +84,8 @@ public class GatewayHealthChecks {
                     }
                 }
             } catch (Exception e) {
-                backendName = "error";
-                builder.withData("ecmBackend", "ERROR: " + e.getMessage());
+                LOG.warn("Readiness check failed resolving ECM backend: {}", e.getMessage());
+                builder.withData("ecmBackend", "DOWN");
                 ready = false;
             }
 
@@ -97,8 +102,8 @@ public class GatewayHealthChecks {
             }
 
             if (openSearchClient != null && openSearchClient.isEnabled()) {
-                boolean osOk = openSearchClient.ping();
-                builder.withData("opensearch", osOk ? "UP" : "DOWN");
+                // Report configuration status without blocking the critical kubelet readiness probe on OpenSearch I/O
+                builder.withData("opensearch", "ENABLED");
             }
 
             boolean saturated = virtualThreads.isSaturated();

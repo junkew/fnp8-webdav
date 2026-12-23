@@ -59,7 +59,9 @@ public enum RuntimeMode {
                 return PRODUCTION;
             }
         }
-        return DEVELOPMENT;
+        // Fail-safe default: treat unconfigured/unknown runtime environments as PRODUCTION
+        // so security guards are never silently disabled.
+        return PRODUCTION;
     }
 
     private static String firstNonBlank(String... values) {

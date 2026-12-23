@@ -1,9 +1,13 @@
 package nl.ecm.gateway.security;
 
+import java.time.Duration;
 import java.time.Instant;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -12,18 +16,18 @@ import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 
 /**
- * Per-IP rate-limiting and abuse-detection Vert.x filter mounted before WebDAV/WOPI handlers.
+ * Per-IP rate-limiting and abuse-detection Vert.x filter mounted before WebDAV/WOPI/REST handlers.
  *
- * <p>Protects both the gateway and downstream ECM backends (IBM FileNet P8 / OpenText) against
- * request floods, runaway client loops, and brute-force credential stuffing by returning
- * {@code 429 Too Many Requests} with {@code Retry-After} and raising structured
- * {@link SecurityAlertEmitter} events toward Grafana Loki.
+ * <p>Uses a hard-bounded Caffeine cache (preventing heap exhaustion under spoofed-IP floods) and
+ * selects the rightmost proxy-appended IP from {@code X-Forwarded-For} when
+ * {@code gateway.security.trust-forwarded-headers=true}.
  */
 @ApplicationScoped
 public class RateLimitAndAbuseFilter {
 
     public static final String CTX_REMOTE_IP = "gateway.security.remoteIp";
     private static final int MAX_TRACKED_KEYS = 8192;
+    private static final Pattern SAFE_IP_CHARS = Pattern.compile("^[0-9a-fA-F.:\\[\\]]{2,64}$");
 
     private static final class MinuteCounter {
         final long windowStartEpochSec;
@@ -41,7 +45,10 @@ public class RateLimitAndAbuseFilter {
     @Inject
     SecurityAlertEmitter alertEmitter;
 
-    private final ConcurrentHashMap<String, MinuteCounter> counters = new ConcurrentHashMap<>();
+    private final Cache<String, MinuteCounter> counters = Caffeine.newBuilder()
+            .maximumSize(MAX_TRACKED_KEYS)
+            .expireAfterWrite(Duration.ofMinutes(2))
+            .build();
     private volatile Integer readLimitOverride;
     private volatile Integer generalLimitOverride;
     private volatile Integer authLimitOverride;
@@ -59,7 +66,7 @@ public class RateLimitAndAbuseFilter {
     }
 
     public void resetForTest() {
-        counters.clear();
+        counters.invalidateAll();
         readLimitOverride = null;
         generalLimitOverride = null;
         authLimitOverride = null;
@@ -71,7 +78,7 @@ public class RateLimitAndAbuseFilter {
 
     public void handle(RoutingContext ctx) {
         String path = ctx.request().path();
-        if (path != null && ("/q".equals(path) || path.startsWith("/q/"))) {
+        if (path != null && ("/q/health".equals(path) || path.startsWith("/q/health/"))) {
             ctx.next();
             return;
         }
@@ -79,9 +86,6 @@ public class RateLimitAndAbuseFilter {
         String remoteIp = resolveClientIp(ctx, config.security().trustForwardedHeaders());
         ctx.put(CTX_REMOTE_IP, remoteIp);
 
-        // Observe 401/403 outcomes before headers flush for brute-force / authorization-failure spike alerting.
-        // Skip unauthenticated RFC 9110 auth challenges (401 with WWW-Authenticate and no Authorization header),
-        // which WebDAV clients such as Windows MiniRedir legitimately emit on every HEAD probe during bulk uploads.
         ctx.addHeadersEndHandler(v -> {
             int status = ctx.response().getStatusCode();
             if (status == 401 || status == 403) {
@@ -134,12 +138,8 @@ public class RateLimitAndAbuseFilter {
         }
 
         long nowSec = Instant.now().getEpochSecond();
-        if (counters.size() > MAX_TRACKED_KEYS) {
-            counters.entrySet().removeIf(e -> nowSec - e.getValue().windowStartEpochSec >= 60);
-        }
-
         String bucketKey = bucketPrefix + remoteIp;
-        MinuteCounter counter = counters.compute(bucketKey, (k, existing) -> {
+        MinuteCounter counter = counters.asMap().compute(bucketKey, (k, existing) -> {
             if (existing == null || nowSec - existing.windowStartEpochSec >= 60) {
                 return new MinuteCounter(nowSec);
             }
@@ -186,14 +186,19 @@ public class RateLimitAndAbuseFilter {
                 || "REPORT".equalsIgnoreCase(method);
     }
 
+    /**
+     * Resolves the client IP. When {@code trustForwardedHeaders=true} (behind an OpenShift HAProxy
+     * Route or trusted reverse proxy), selects the <strong>rightmost</strong> IP appended by the
+     * proxy rather than the client-spoofable leftmost value, and validates IP syntax.
+     */
     public static String resolveClientIp(RoutingContext ctx, boolean trustForwardedHeaders) {
         if (trustForwardedHeaders) {
             String xff = ctx.request().getHeader("X-Forwarded-For");
             if (xff != null && !xff.isBlank()) {
-                int comma = xff.indexOf(',');
-                String first = (comma > 0 ? xff.substring(0, comma) : xff).trim();
-                if (!first.isEmpty()) {
-                    return first;
+                int lastComma = xff.lastIndexOf(',');
+                String rightmost = (lastComma >= 0 ? xff.substring(lastComma + 1) : xff).trim();
+                if (SAFE_IP_CHARS.matcher(rightmost).matches()) {
+                    return rightmost;
                 }
             }
         }
@@ -206,8 +211,16 @@ public class RateLimitAndAbuseFilter {
         if (path == null) {
             return false;
         }
-        return path.startsWith("/wopi/oidc/")
-                || path.equals("/wopi/token")
-                || path.startsWith("/wopi/folder/");
+        String p = path.toLowerCase(Locale.ROOT);
+        return p.startsWith("/wopi/oidc/")
+                || p.startsWith("/wopi/token")
+                || p.startsWith("/wopi/folder/")
+                || p.startsWith("/api/v1/auth/")
+                || p.startsWith("/api/v1/acl")
+                || p.startsWith("/api/v1/roles")
+                || p.startsWith("/api/v1/scopes")
+                || p.startsWith("/api/v1/directory/")
+                || p.startsWith("/api/v1/search/filenet/")
+                || p.startsWith("/api/v1/search/reindex");
     }
 }

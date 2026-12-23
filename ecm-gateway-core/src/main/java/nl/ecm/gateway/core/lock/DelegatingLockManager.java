@@ -75,6 +75,18 @@ public class DelegatingLockManager implements LockManager {
     }
 
     @Override
+    public DavLock relock(
+            DavPath path,
+            String oldToken,
+            String newToken,
+            String owner,
+            long timeoutSeconds,
+            String actor
+    ) {
+        return active().relock(path, oldToken, newToken, owner, timeoutSeconds, actor);
+    }
+
+    @Override
     public Optional<DavLock> unlock(DavPath path, String token) {
         return active().unlock(path, token);
     }

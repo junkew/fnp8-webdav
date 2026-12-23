@@ -86,6 +86,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             boolean inheritParentPermissions,
             List<NativePermissionEntry> directEntries
     ) {
+        fnClient.requireWritable();
         return fnClient.execute(principal, os -> {
             IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
             boolean isFolder = obj instanceof Folder;
@@ -114,7 +115,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             int savedDeny = 0;
             if (directEntries != null) {
                 for (NativePermissionEntry entry : directEntries) {
-                    if (entry == null || entry.granteeName().isBlank() || entry.accessMask() == 0) {
+                    if (entry == null || entry.granteeName() == null || entry.granteeName().isBlank() || entry.accessMask() == 0) {
                         continue;
                     }
                     AccessPermission perm = Factory.AccessPermission.createInstance();
@@ -142,6 +143,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             }
 
             JsonObject inspection = buildInspectionPayload(obj, path.value());
+            fnClient.invalidatePath(path, fnClient.toFileNetPath(path));
             inspection.put("ok", true)
                     .put("savedAllowEntries", savedAllow)
                     .put("savedDenyEntries", savedDeny);
@@ -156,19 +158,23 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             boolean recursive,
             boolean dryRun
     ) {
+        if (!dryRun) {
+            fnClient.requireWritable();
+        }
+        String fnFolderPath = fnClient.toFileNetPath(folderPath);
         return fnClient.execute(principal, os -> {
-            Folder rootFolder = Factory.Folder.fetchInstance(os, folderPath.value(), null);
+            Folder rootFolder = Factory.Folder.fetchInstance(os, fnFolderPath, null);
             List<Folder> foldersToProcess = new ArrayList<>();
             foldersToProcess.add(rootFolder);
 
             boolean truncatedFolders = false;
             if (recursive) {
                 SearchSQL sql = new SearchSQL();
-                if (folderPath.isRoot()) {
+                if ("/".equals(fnFolderPath)) {
                     sql.setQueryString("SELECT This, Id, PathName FROM Folder");
                 } else {
                     sql.setQueryString("SELECT This, Id, PathName FROM Folder WHERE This INSUBFOLDER '"
-                            + escapeSqlLiteral(folderPath.value()) + "'");
+                            + FNClient.escapeSqlLiteral(fnFolderPath) + "'");
                 }
                 PropertyFilter folderPf = new PropertyFilter();
                 folderPf.setMaxRecursion(2);
@@ -294,17 +300,20 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.INHERITABLE_DEPTH, null));
 
             Map<String, Folder> scanned = new LinkedHashMap<>();
-            Folder rootFolder = Factory.Folder.fetchInstance(os, rootPath.value(), pf);
-            scanned.put(DavPath.of(safeNonBlank(rootFolder.get_PathName(), rootPath.value())).value(), rootFolder);
+            String fnRootPath = fnClient.toFileNetPath(rootPath);
+            Folder rootFolder = Factory.Folder.fetchInstance(os, fnRootPath, pf);
+            scanned.put(rootPath.value(), rootFolder);
 
             boolean truncated = false;
             SearchSQL sql = new SearchSQL();
-            if (rootPath.isRoot()) {
+            if ("/".equals(fnRootPath)) {
                 sql.setQueryString("SELECT This, Id, PathName, InheritParentPermissions, Permissions, Owner, Creator FROM Folder");
             } else {
                 sql.setQueryString("SELECT This, Id, PathName, InheritParentPermissions, Permissions, Owner, Creator FROM Folder "
-                        + "WHERE This INSUBFOLDER '" + escapeSqlLiteral(rootPath.value()) + "'");
+                        + "WHERE This INSUBFOLDER '" + FNClient.escapeSqlLiteral(fnRootPath) + "'");
             }
+            sql.setMaxRecords(cap);
+            sql.setTimeLimit(15);
             SearchScope scope = new SearchScope(os);
             IndependentObjectSet set = scope.fetchObjects(sql, 200, pf, Boolean.TRUE);
             Iterator<?> it = set.iterator();
@@ -315,8 +324,8 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 }
                 Object item = it.next();
                 if (item instanceof Folder f) {
-                    String p = DavPath.of(safeNonBlank(f.get_PathName(), "/")).value();
-                    scanned.putIfAbsent(p, f);
+                    String rawFnPath = safeNonBlank(f.get_PathName(), "/");
+                    fnClient.fromFileNetPath(rawFnPath).ifPresent(p -> scanned.putIfAbsent(p.value(), f));
                 }
             }
 
@@ -395,6 +404,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             NodeAcl nodeAcl,
             List<RoleDefinition> roleCatalog
     ) {
+        fnClient.requireWritable();
         Map<String, RoleDefinition> rolesById = new LinkedHashMap<>();
         for (RoleDefinition r : roleCatalog) {
             rolesById.put(r.roleId(), r);
@@ -467,7 +477,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                     denyPerm.set_GranteeName(assignment.grantee());
                     denyPerm.set_AccessType(AccessType.DENY);
                     denyPerm.set_AccessMask(denyMask);
-                    denyPerm.set_InheritableDepth(isFolder ? -1 : 0);
+                    denyPerm.set_InheritableDepth(depth);
                     updated.add(denyPerm);
                     syncedDeny++;
                 }
@@ -481,6 +491,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 doc.set_Permissions(updated);
                 doc.save(RefreshMode.REFRESH);
             }
+            fnClient.invalidatePath(path, fnClient.toFileNetPath(path));
 
             return new JsonObject()
                     .put("ok", true)

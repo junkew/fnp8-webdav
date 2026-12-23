@@ -38,25 +38,53 @@ public class EffectivePermissionEvaluator {
     }
 
     public List<AclAssignment> resolveEffectiveAssignments(AppStateStore store, DavPath targetPath) {
-        List<DavPath> chain = hierarchyFromTargetUpToBreak(store, targetPath);
+        return resolveHierarchy(store, targetPath).assignments();
+    }
+
+    private record ResolvedHierarchy(boolean aclNodeFoundOnChain, List<AclAssignment> assignments) {
+    }
+
+    private record ChainEntry(DavPath path, Optional<NodeAcl> acl, int hopsFromTarget) {
+    }
+
+    private static ResolvedHierarchy resolveHierarchy(AppStateStore store, DavPath targetPath) {
+        List<ChainEntry> chain = hierarchyFromTargetUpToBreak(store, targetPath);
         List<AclAssignment> combined = new ArrayList<>();
         Instant now = Instant.now();
+        boolean aclNodeFound = false;
 
-        for (DavPath cursor : chain) {
-            Optional<NodeAcl> aclOpt = store.findNodeAcl(cursor);
-            if (aclOpt.isEmpty()) {
+        for (ChainEntry entry : chain) {
+            if (entry.acl().isEmpty()) {
                 continue;
             }
-            NodeAcl acl = aclOpt.get();
-            boolean isSelf = cursor.equals(targetPath);
+            aclNodeFound = true;
+            NodeAcl acl = entry.acl().get();
+            int hops = entry.hopsFromTarget();
+            boolean isSelf = hops == 0;
             for (AclAssignment assignment : acl.localAssignments()) {
                 if (assignment.isExpired(now)) {
                     continue;
                 }
-                combined.add(isSelf ? assignment : assignment.asInheritedFrom(cursor.value()));
+                if (!appliesAtDistance(assignment.inheritableDepth(), hops)) {
+                    continue;
+                }
+                combined.add(isSelf ? assignment : assignment.asInheritedFrom(entry.path().value()));
             }
         }
-        return List.copyOf(combined);
+        return new ResolvedHierarchy(aclNodeFound, List.copyOf(combined));
+    }
+
+    private static boolean appliesAtDistance(Integer inheritableDepth, int hopsFromTarget) {
+        if (hopsFromTarget <= 0 || inheritableDepth == null) {
+            return true;
+        }
+        if (inheritableDepth == 0) {
+            return false;
+        }
+        if (inheritableDepth > 0) {
+            return hopsFromTarget <= inheritableDepth;
+        }
+        return true; // -1 = entire subtree
     }
 
     public EffectivePermissions evaluate(GatewayPrincipal principal, DavPath targetPath) {
@@ -64,7 +92,8 @@ public class EffectivePermissionEvaluator {
     }
 
     public EffectivePermissions evaluate(AppStateStore store, GatewayPrincipal principal, DavPath targetPath) {
-        List<AclAssignment> assignments = resolveEffectiveAssignments(store, targetPath);
+        ResolvedHierarchy resolved = resolveHierarchy(store, targetPath);
+        List<AclAssignment> assignments = resolved.assignments();
         Map<String, RoleDefinition> roleIndex = new LinkedHashMap<>();
         for (RoleDefinition role : store.listRoles()) {
             roleIndex.put(role.roleId(), role);
@@ -76,9 +105,13 @@ public class EffectivePermissionEvaluator {
         EnumSet<EcmCapability> denied = EnumSet.noneOf(EcmCapability.class);
         List<String> trace = new ArrayList<>();
 
-        boolean hasAnyAcl = !assignments.isEmpty();
+        // Fail-closed: if ANY NodeAcl record exists on the chain (including a broken-inheritance
+        // node with empty or expired localAssignments), do NOT fall back to global role bindings.
+        boolean hasAnyAcl = resolved.aclNodeFoundOnChain();
         if (!hasAnyAcl) {
             trace.add("Geen lokale of overgeërfde ACL-regels op pad '" + targetPath.value() + "'.");
+        } else if (assignments.isEmpty()) {
+            trace.add("Expliciete ACL op pad/hiërarchie zonder actieve toekenningen (fail-closed: toegang geweigerd).");
         }
 
         for (AclAssignment assignment : assignments) {
@@ -120,7 +153,7 @@ public class EffectivePermissionEvaluator {
             }
         }
 
-        // When no node ACL is configured yet, fall back to global ISVD/AD group bindings on the Role Catalog
+        // When no node ACL is configured anywhere on the hierarchy, fall back to global ISVD/AD bindings
         if (!hasAnyAcl) {
             for (RoleDefinition role : roleIndex.values()) {
                 if (!role.boundGroups().isEmpty() && principal != null && principal.hasAnyRoleOrGroup(role.boundGroups())) {
@@ -155,13 +188,13 @@ public class EffectivePermissionEvaluator {
         );
     }
 
-    private static List<DavPath> hierarchyFromTargetUpToBreak(AppStateStore store, DavPath targetPath) {
-        List<DavPath> chain = new ArrayList<>();
+    private static List<ChainEntry> hierarchyFromTargetUpToBreak(AppStateStore store, DavPath targetPath) {
+        List<ChainEntry> chain = new ArrayList<>();
         DavPath cursor = targetPath == null ? DavPath.ROOT : targetPath;
-        int guard = 0;
-        while (cursor != null && guard++ < 64) {
-            chain.add(cursor);
+        int hops = 0;
+        while (cursor != null && hops < 64) {
             Optional<NodeAcl> acl = store.findNodeAcl(cursor);
+            chain.add(new ChainEntry(cursor, acl, hops));
             if (acl.isPresent() && !acl.get().inheritFromParent()) {
                 break;
             }
@@ -169,6 +202,7 @@ public class EffectivePermissionEvaluator {
                 break;
             }
             cursor = cursor.parent();
+            hops++;
         }
         Collections.reverse(chain);
         return chain;
@@ -183,8 +217,31 @@ public class EffectivePermissionEvaluator {
             return true;
         }
         if (assignment.granteeType() == AclAssignment.GranteeType.USER) {
-            return principal.userId().trim().toLowerCase(Locale.ROOT).equals(target);
+            String actualFull = principal.userId().trim().toLowerCase(Locale.ROOT);
+            if (actualFull.equals(target)) {
+                return true;
+            }
+            String actualShort = normalizeUserShortName(actualFull);
+            String targetShort = normalizeUserShortName(target);
+            return !actualShort.isEmpty() && actualShort.equals(targetShort);
         }
         return principal.hasAnyRoleOrGroup(List.of(assignment.grantee()));
+    }
+
+    private static String normalizeUserShortName(String raw) {
+        String s = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+        if (s.startsWith("cn=")) {
+            int comma = s.indexOf(',');
+            s = comma > 3 ? s.substring(3, comma).trim() : s.substring(3).trim();
+        }
+        int at = s.indexOf('@');
+        if (at > 0) {
+            s = s.substring(0, at).trim();
+        }
+        int backslash = s.lastIndexOf('\\');
+        if (backslash >= 0 && backslash < s.length() - 1) {
+            s = s.substring(backslash + 1).trim();
+        }
+        return s;
     }
 }

@@ -12,9 +12,11 @@ import java.security.Signature;
 import java.security.spec.RSAPublicKeySpec;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import io.vertx.core.json.JsonArray;
@@ -26,27 +28,56 @@ import org.slf4j.LoggerFactory;
 /**
  * Cryptographic RS256/RS384/RS512 JWT verifier backed by remote OIDC JWKS public keys.
  *
- * <p>Never accepts unsigned ({@code alg=none}) tokens; supports programmatic key registration for
- * offline unit tests with real generated RSA keypairs.
+ * <p>Enforces fail-closed validation: rejects {@code alg=none}, requires a valid {@code exp} claim,
+ * verifies {@code nbf} (with small clock skew), optionally enforces {@code aud}/{@code azp} and
+ * {@code iss}, throttles remote JWKS refreshes with a {@link ReentrantLock} (zero virtual-thread
+ * pinning), and atomically swaps key snapshots so rotated/revoked keys are evicted.
  */
 @ApplicationScoped
 public class JwksJwtVerifier {
 
     private static final Logger LOG = LoggerFactory.getLogger(JwksJwtVerifier.class);
+    private static final long CLOCK_SKEW_SECONDS = 30L;
+    private static final long MIN_JWKS_REFRESH_INTERVAL_MS = 30_000L;
 
-    private final Map<String, PublicKey> keysByKid = new ConcurrentHashMap<>();
+    private final ReentrantLock refreshLock = new ReentrantLock();
+    private volatile Map<String, PublicKey> keysByKid = Map.of();
+    private volatile long lastRefreshAttemptMs;
 
     public void registerStaticPublicKey(String kid, PublicKey publicKey) {
-        keysByKid.put(kid, publicKey);
+        refreshLock.lock();
+        try {
+            Map<String, PublicKey> updated = new HashMap<>(keysByKid);
+            updated.put(kid, publicKey);
+            keysByKid = Collections.unmodifiableMap(updated);
+        } finally {
+            refreshLock.unlock();
+        }
     }
 
     public void clearKeys() {
-        keysByKid.clear();
+        refreshLock.lock();
+        try {
+            keysByKid = Map.of();
+            lastRefreshAttemptMs = 0L;
+        } finally {
+            refreshLock.unlock();
+        }
     }
 
     public Optional<JsonObject> verify(
             String jwt,
             String expectedIssuer,
+            Supplier<String> jwksUriSupplier,
+            HttpClient httpClient
+    ) {
+        return verify(jwt, expectedIssuer, null, jwksUriSupplier, httpClient);
+    }
+
+    public Optional<JsonObject> verify(
+            String jwt,
+            String expectedIssuer,
+            String expectedAudience,
             Supplier<String> jwksUriSupplier,
             HttpClient httpClient
     ) {
@@ -89,9 +120,16 @@ public class JwksJwtVerifier {
                 return Optional.empty();
             }
 
-            long exp = claims.getLong("exp", 0L);
-            if (exp > 0 && exp * 1000L <= System.currentTimeMillis()) {
-                LOG.warn("Rejected expired JWT");
+            long nowSec = System.currentTimeMillis() / 1000L;
+            Long exp = claims.getLong("exp");
+            if (exp == null || exp <= 0L || (exp + CLOCK_SKEW_SECONDS) <= nowSec) {
+                LOG.warn("Rejected JWT with missing or expired exp claim");
+                return Optional.empty();
+            }
+
+            Long nbf = claims.getLong("nbf");
+            if (nbf != null && (nbf - CLOCK_SKEW_SECONDS) > nowSec) {
+                LOG.warn("Rejected JWT not yet valid (nbf={})", nbf);
                 return Optional.empty();
             }
 
@@ -104,6 +142,13 @@ public class JwksJwtVerifier {
                 }
             }
 
+            if (expectedAudience != null && !expectedAudience.isBlank()) {
+                if (!matchesAudienceOrAzp(claims, expectedAudience.trim())) {
+                    LOG.warn("JWT audience/azp mismatch: expected={}", expectedAudience);
+                    return Optional.empty();
+                }
+            }
+
             return Optional.of(claims);
         } catch (Exception e) {
             LOG.warn("JWT verification error: {}", e.getMessage());
@@ -111,24 +156,61 @@ public class JwksJwtVerifier {
         }
     }
 
-    private PublicKey resolveKey(String kid, Supplier<String> jwksUriSupplier, HttpClient httpClient) {
-        if (kid != null && keysByKid.containsKey(kid)) {
-            return keysByKid.get(kid);
+    private static boolean matchesAudienceOrAzp(JsonObject claims, String expected) {
+        String azp = claims.getString("azp");
+        if (expected.equals(azp)) {
+            return true;
         }
+        Object audObj = claims.getValue("aud");
+        if (audObj instanceof String s) {
+            return expected.equals(s);
+        }
+        if (audObj instanceof JsonArray arr) {
+            for (int i = 0; i < arr.size(); i++) {
+                if (expected.equals(arr.getString(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private PublicKey resolveKey(String kid, Supplier<String> jwksUriSupplier, HttpClient httpClient) {
+        Map<String, PublicKey> snapshot = keysByKid;
+        if (kid != null && !kid.isBlank()) {
+            PublicKey existing = snapshot.get(kid);
+            if (existing != null) {
+                return existing;
+            }
+        } else if (snapshot.size() == 1) {
+            return snapshot.values().iterator().next();
+        }
+
         if (jwksUriSupplier != null && httpClient != null) {
             String uri = jwksUriSupplier.get();
             if (uri != null && !uri.isBlank()) {
-                refreshJwks(uri, httpClient);
+                refreshJwksThrottled(uri, httpClient);
             }
         }
-        if (kid != null && keysByKid.containsKey(kid)) {
-            return keysByKid.get(kid);
+        snapshot = keysByKid;
+        if (kid != null && !kid.isBlank()) {
+            return snapshot.get(kid);
         }
-        return keysByKid.size() == 1 ? keysByKid.values().iterator().next() : null;
+        return snapshot.size() == 1 ? snapshot.values().iterator().next() : null;
     }
 
-    private synchronized void refreshJwks(String jwksUri, HttpClient httpClient) {
+    private void refreshJwksThrottled(String jwksUri, HttpClient httpClient) {
+        long now = System.currentTimeMillis();
+        if (now - lastRefreshAttemptMs < MIN_JWKS_REFRESH_INTERVAL_MS) {
+            return;
+        }
+        refreshLock.lock();
         try {
+            now = System.currentTimeMillis();
+            if (now - lastRefreshAttemptMs < MIN_JWKS_REFRESH_INTERVAL_MS) {
+                return;
+            }
+            lastRefreshAttemptMs = now;
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(jwksUri))
                     .timeout(Duration.ofSeconds(8))
@@ -142,10 +224,14 @@ public class JwksJwtVerifier {
             JsonArray keys = jwks.getJsonArray("keys");
             if (keys != null) {
                 KeyFactory kf = KeyFactory.getInstance("RSA");
-                int loaded = 0;
+                Map<String, PublicKey> fresh = new HashMap<>();
                 for (int i = 0; i < keys.size(); i++) {
                     JsonObject k = keys.getJsonObject(i);
                     if (!"RSA".equals(k.getString("kty"))) {
+                        continue;
+                    }
+                    String use = k.getString("use");
+                    if (use != null && !use.isBlank() && !"sig".equalsIgnoreCase(use)) {
                         continue;
                     }
                     String kid = k.getString("kid");
@@ -156,13 +242,17 @@ public class JwksJwtVerifier {
                     }
                     BigInteger mod = new BigInteger(1, Base64.getUrlDecoder().decode(n));
                     BigInteger exp = new BigInteger(1, Base64.getUrlDecoder().decode(e));
-                    keysByKid.put(kid, kf.generatePublic(new RSAPublicKeySpec(mod, exp)));
-                    loaded++;
+                    fresh.put(kid, kf.generatePublic(new RSAPublicKeySpec(mod, exp)));
                 }
-                LOG.info("Loaded {} RSA public key(s) from JWKS ({})", loaded, jwksUri);
+                if (!fresh.isEmpty()) {
+                    keysByKid = Collections.unmodifiableMap(fresh);
+                    LOG.info("Loaded {} RSA signing key(s) from JWKS ({})", fresh.size(), jwksUri);
+                }
             }
         } catch (Exception e) {
             LOG.warn("Could not refresh JWKS from {}: {}", jwksUri, e.getMessage());
+        } finally {
+            refreshLock.unlock();
         }
     }
 

@@ -2,9 +2,11 @@ package nl.ecm.gateway.core.state;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import nl.ecm.gateway.core.domain.DavPath;
 
 /**
  * Per-user notification subscription on an ECM folder or document stored in the App State Store.
@@ -27,7 +29,7 @@ public record UserSubscription(
             throw new IllegalArgumentException("nodePath is required");
         }
         userId = userId.trim();
-        nodePath = nodePath.trim();
+        nodePath = DavPath.of(nodePath).value();
         nodeId = (nodeId == null || nodeId.isBlank()) ? nodePath : nodeId.trim();
         eventTypes = (eventTypes == null || eventTypes.isEmpty()) ? DEFAULT_EVENTS : List.copyOf(eventTypes);
         createdAt = createdAt == null ? Instant.now() : createdAt;
@@ -51,7 +53,7 @@ public record UserSubscription(
             for (int i = 0; i < arr.size(); i++) {
                 String e = arr.getString(i);
                 if (e != null && !e.isBlank()) {
-                    events.add(e.trim().toUpperCase());
+                    events.add(e.trim().toUpperCase(Locale.ROOT));
                 }
             }
         }

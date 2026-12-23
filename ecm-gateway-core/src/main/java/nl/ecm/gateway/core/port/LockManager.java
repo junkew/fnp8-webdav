@@ -25,6 +25,19 @@ public interface LockManager {
 
     DavLock refresh(DavPath path, String token, long timeoutSeconds);
 
+    /**
+     * Atomically replaces an existing exclusive lock token on {@code path} with {@code newToken}
+     * (used by WOPI {@code UNLOCK_AND_RELOCK} to eliminate lock-steal races across pods).
+     */
+    DavLock relock(
+            DavPath path,
+            String oldToken,
+            String newToken,
+            String owner,
+            long timeoutSeconds,
+            String actor
+    );
+
     Optional<DavLock> unlock(DavPath path, String token);
 
     List<DavLock> activeLocksFor(DavPath path);

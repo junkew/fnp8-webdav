@@ -130,12 +130,15 @@ class VisibilityAndSecurityTest {
 
     @Test
     void securityPostureValidatorFlagsInsecureDevSettingsInProductionMode() {
-        // Test profile has requireHttps=false, webdav=service-account, wopi=dev-users -> must fail in LaunchMode.NORMAL!
+        // Test profile has requireHttps=false, webdav=service-account, wopi=dev-users, filesystem state -> must fail in LaunchMode.NORMAL!
         List<String> prodViolations = postureValidator.evaluateViolations(LaunchMode.NORMAL, gatewayConfig, wopiConfig);
         assertFalse(prodViolations.isEmpty());
         assertTrue(prodViolations.stream().anyMatch(v -> v.contains("require-https")));
         assertTrue(prodViolations.stream().anyMatch(v -> v.contains("service-account")));
         assertTrue(prodViolations.stream().anyMatch(v -> v.contains("dev-users")));
+        assertTrue(prodViolations.stream().anyMatch(v -> v.contains("gateway.state.backend")));
+        assertTrue(prodViolations.stream().anyMatch(v -> v.contains("wopi.token-secret")));
+        assertTrue(prodViolations.stream().anyMatch(v -> v.contains("wopi.oidc-issuer")));
 
         // In DEVELOPMENT and TEST modes, those dev relaxations are explicitly permitted
         assertTrue(postureValidator.evaluateViolations(LaunchMode.DEVELOPMENT, gatewayConfig, wopiConfig).isEmpty());

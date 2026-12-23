@@ -1,11 +1,13 @@
 package nl.ecm.gateway.security;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -56,7 +58,10 @@ public class ContentDownloadRateLimiter {
     @Inject
     SecurityAlertEmitter alertEmitter;
 
-    private final ConcurrentHashMap<String, MinuteCounter> counters = new ConcurrentHashMap<>();
+    private final Cache<String, MinuteCounter> counters = Caffeine.newBuilder()
+            .maximumSize(MAX_TRACKED_USERS)
+            .expireAfterWrite(Duration.ofMinutes(2))
+            .build();
     private volatile Integer defaultLimitOverride;
 
     public void setDefaultLimitOverrideForTest(Integer limitPerMin) {
@@ -64,7 +69,7 @@ public class ContentDownloadRateLimiter {
     }
 
     public void resetForTest() {
-        counters.clear();
+        counters.invalidateAll();
         defaultLimitOverride = null;
     }
 
@@ -100,17 +105,13 @@ public class ContentDownloadRateLimiter {
     }
 
     public void enforce(RoutingContext ctx, GatewayPrincipal principal, DavPath path) {
-        if (!config.security().rateLimitEnabled()) {
-            return;
-        }
-
         QuotaResolution quota = resolveQuota(principal);
         int limit = quota.limitPerMinute();
         String remoteIp = ctx != null ? ctx.get(RateLimitAndAbuseFilter.CTX_REMOTE_IP) : "unknown";
         String userId = principal != null ? principal.userId() : "anonymous";
         String pathStr = path != null ? path.value() : "/";
 
-        // Role explicitly grants 0 binary downloads/min (e.g. Administrator, Technical Admin, Functional Admin, Zien)
+        // Zero-Trust Separation of Duties: ALWAYS block zero-content roles even if general rate-limiting is disabled!
         if (quota.matchedByRole() && limit == 0) {
             if (ctx != null) {
                 ctx.response()
@@ -134,17 +135,14 @@ public class ContentDownloadRateLimiter {
             );
         }
 
-        if (limit < 0) {
+        if (!config.security().rateLimitEnabled() || limit < 0) {
             return;
         }
 
         String bucketKey = isNamedUser(principal) ? ("user:" + userId) : ("ip:" + remoteIp);
         long nowSec = Instant.now().getEpochSecond();
-        if (counters.size() > MAX_TRACKED_USERS) {
-            counters.entrySet().removeIf(e -> nowSec - e.getValue().windowStartEpochSec >= 60);
-        }
 
-        MinuteCounter counter = counters.compute(bucketKey, (k, existing) -> {
+        MinuteCounter counter = counters.asMap().compute(bucketKey, (k, existing) -> {
             if (existing == null || nowSec - existing.windowStartEpochSec >= 60) {
                 return new MinuteCounter(nowSec);
             }

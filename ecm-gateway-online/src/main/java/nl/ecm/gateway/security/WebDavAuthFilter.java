@@ -11,10 +11,13 @@ import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
 import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
 import nl.ecm.gateway.security.oidc.OidcSessionStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Resolves the {@link GatewayPrincipal} for WebDAV requests with first-class passwordless token support.
@@ -33,6 +36,7 @@ import nl.ecm.gateway.security.oidc.OidcSessionStore;
 @ApplicationScoped
 public class WebDavAuthFilter {
 
+    private static final Logger LOG = LoggerFactory.getLogger(WebDavAuthFilter.class);
     public static final String CTX_PRINCIPAL = "gateway.principal";
     public static final String CTX_PRINCIPAL_NAME = "gateway.principal.name";
 
@@ -60,20 +64,39 @@ public class WebDavAuthFilter {
             return;
         }
 
-        // 1. Active OIDC session cookie (passwordless SSO for browser & MS Office FBA)
-        Optional<GatewayPrincipal> cookiePrincipal = resolveOidcCookie(ctx);
-        if (cookiePrincipal.isPresent()) {
-            attachAndContinue(ctx, cookiePrincipal.get());
-            return;
-        }
-
-        // 2. Authorization: Bearer <jwt> (passwordless token auth verified via Keycloak JWKS)
+        // 1. Explicit Authorization: Bearer <jwt> (takes precedence over ambient cookies)
         if (authHeader != null && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
             String jwt = authHeader.substring(7).trim();
             verifyJwtAsync(ctx, jwt, mode);
             return;
         }
 
+        // 2. Active OIDC session cookie (offloaded to virtual thread to avoid event-loop JDBC blocking)
+        Cookie cookie = ctx.request().getCookie(KeycloakOidcClient.SESSION_COOKIE);
+        if (cookie != null && cookie.getValue() != null && !cookie.getValue().isBlank()) {
+            resolveOidcCookieAsync(ctx, cookie.getValue(), authHeader, mode);
+            return;
+        }
+
+        continueAfterCookieCheck(ctx, authHeader, mode);
+    }
+
+    private void resolveOidcCookieAsync(RoutingContext ctx, String sessionId, String authHeader, String mode) {
+        ctx.request().pause();
+        virtualThreads.execute(() -> {
+            Optional<GatewayPrincipal> cookiePrincipal = oidcClient.findSession(sessionId)
+                    .map(OidcSessionStore.OidcSession::principal);
+            ctx.vertx().runOnContext(v -> {
+                if (cookiePrincipal.isPresent()) {
+                    attachAndContinue(ctx, cookiePrincipal.get());
+                } else {
+                    continueAfterCookieCheck(ctx, authHeader, mode);
+                }
+            });
+        }, () -> sendBusy(ctx));
+    }
+
+    private void continueAfterCookieCheck(RoutingContext ctx, String authHeader, String mode) {
         // 3. Windows Mini-Redirector carrying a scoped JWT inside Basic password (user:<jwt>)
         GatewayPrincipal basic = parseBasicHeader(authHeader);
         if (basic != null && looksLikeJwt(basic.delegatedPassword())) {
@@ -82,9 +105,6 @@ public class WebDavAuthFilter {
         }
 
         if ("oidc-token".equals(mode) || "oidc".equals(mode)) {
-            // Advertise Bearer (REST/OIDC clients), Basic (so Windows Explorer MiniRedir shows a prompt
-            // where the user pastes their short-lived Keycloak JWT as password; plain passwords are
-            // strictly rejected), and MS-OFBA (so MS Office opens Keycloak SSO).
             var resp = ctx.response().setStatusCode(401);
             resp.headers()
                     .add("WWW-Authenticate", "Bearer realm=\"" + config.webdav().basicRealm() + "\", error=\"invalid_token\"")
@@ -110,38 +130,54 @@ public class WebDavAuthFilter {
             return;
         }
 
-        // Dev-only: service-account mode (optional Basic header recorded for audit visibility)
-        GatewayPrincipal principal = basic != null
-                ? GatewayPrincipal.serviceAccount(basic.userId() + "(svc)")
-                : GatewayPrincipal.serviceAccount("service-account");
-        attachAndContinue(ctx, principal);
+        // Dev/test-only: explicit service-account mode; fail CLOSED for unknown modes or production!
+        if ("service-account".equals(mode) && !RuntimeMode.current().isProduction()) {
+            GatewayPrincipal principal = basic != null
+                    ? GatewayPrincipal.serviceAccount(basic.userId() + "(svc)")
+                    : GatewayPrincipal.serviceAccount("service-account");
+            attachAndContinue(ctx, principal);
+            return;
+        }
+
+        LOG.error("Refusing WebDAV request due to unsupported or forbidden gateway.webdav.auth-mode='{}' (runtimeMode={})",
+                mode, RuntimeMode.current());
+        ctx.response()
+                .setStatusCode(500)
+                .putHeader("Content-Type", "text/plain; charset=utf-8")
+                .end("Server authentication mode misconfiguration");
     }
 
     private void verifyJwtAsync(RoutingContext ctx, String jwt, String mode) {
+        ctx.request().pause();
         virtualThreads.execute(() -> {
             Optional<GatewayPrincipal> verified = oidcClient.verifyBearerToken(jwt);
-            if (verified.isPresent()) {
-                attachAndContinue(ctx, verified.get());
-                return;
-            }
-            if ("service-account".equals(mode)) {
-                attachAndContinue(ctx, GatewayPrincipal.serviceAccount("service-account"));
-                return;
-            }
-            ctx.response()
-                    .setStatusCode(401)
-                    .putHeader("WWW-Authenticate",
-                            "Bearer realm=\"" + config.webdav().basicRealm() + "\", error=\"invalid_token\"")
-                    .end("Invalid or expired OIDC Bearer token");
-        });
+            ctx.vertx().runOnContext(v -> {
+                if (verified.isPresent()) {
+                    attachAndContinue(ctx, verified.get());
+                    return;
+                }
+                if ("service-account".equals(mode) && !RuntimeMode.current().isProduction()) {
+                    attachAndContinue(ctx, GatewayPrincipal.serviceAccount("service-account"));
+                    return;
+                }
+                ctx.response()
+                        .setStatusCode(401)
+                        .putHeader("WWW-Authenticate",
+                                "Bearer realm=\"" + config.webdav().basicRealm() + "\", error=\"invalid_token\"")
+                        .end("Invalid or expired OIDC Bearer token");
+            });
+        }, () -> sendBusy(ctx));
     }
 
-    private Optional<GatewayPrincipal> resolveOidcCookie(RoutingContext ctx) {
-        Cookie cookie = ctx.request().getCookie(KeycloakOidcClient.SESSION_COOKIE);
-        if (cookie == null || cookie.getValue() == null || cookie.getValue().isBlank()) {
-            return Optional.empty();
-        }
-        return oidcClient.findSession(cookie.getValue()).map(OidcSessionStore.OidcSession::principal);
+    private static void sendBusy(RoutingContext ctx) {
+        ctx.vertx().runOnContext(v -> {
+            if (!ctx.response().ended() && !ctx.response().headWritten()) {
+                ctx.response()
+                        .setStatusCode(503)
+                        .putHeader("Retry-After", "2")
+                        .end("Gateway busy: authentication concurrency limit reached");
+            }
+        });
     }
 
     private static void attachAndContinue(RoutingContext ctx, GatewayPrincipal principal) {

@@ -1,27 +1,46 @@
 package nl.ecm.gateway;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import io.quarkus.test.common.http.TestHTTPResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.backend.memory.InMemoryDavRepository;
+import nl.ecm.gateway.core.domain.DavCollection;
+import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.domain.DavPropertyName;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.search.DocumentTextExtractor;
+import nl.ecm.gateway.core.service.FilteringDavRepository;
+import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
+import nl.ecm.gateway.core.visibility.WindowsDesktopIniPolicy;
 import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
 import nl.ecm.gateway.security.RedirectUrlValidator;
 import nl.ecm.gateway.security.SecurityAlertEmitter;
 import nl.ecm.gateway.security.TransportSecurityFilter;
+import nl.ecm.gateway.security.oidc.JwksJwtVerifier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,6 +76,12 @@ class SecurityHardeningTest {
 
     @Inject
     TransportSecurityFilter transportSecurityFilter;
+
+    @Inject
+    JwksJwtVerifier jwtVerifier;
+
+    @Inject
+    RepositoryRegistry repositoryRegistry;
 
     private final HttpClient client = HttpClient.newHttpClient();
 
@@ -288,6 +313,120 @@ class SecurityHardeningTest {
         } finally {
             virtualThreads.configureBulkhead(128, 5000, 15);
         }
+    }
+
+    @Test
+    void jwtVerifierRejectsMissingExpFutureNbfAndWrongAudience() throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        jwtVerifier.clearKeys();
+        jwtVerifier.registerStaticPublicKey("k-sec", kp.getPublic());
+        try {
+            long now = Instant.now().getEpochSecond();
+            String valid = signRs256(kp, "k-sec", new JsonObject()
+                    .put("sub", "alice")
+                    .put("iss", "https://idp.example.com")
+                    .put("aud", "ecm-gateway")
+                    .put("exp", now + 300)
+                    .put("nbf", now - 5));
+            assertTrue(jwtVerifier.verify(valid, "https://idp.example.com", "ecm-gateway", () -> null, client).isPresent());
+
+            // Missing exp MUST fail closed
+            String noExp = signRs256(kp, "k-sec", new JsonObject()
+                    .put("sub", "alice")
+                    .put("iss", "https://idp.example.com")
+                    .put("aud", "ecm-gateway"));
+            assertTrue(jwtVerifier.verify(noExp, "https://idp.example.com", "ecm-gateway", () -> null, client).isEmpty());
+
+            // Future nbf (>30s skew) MUST fail closed
+            String futureNbf = signRs256(kp, "k-sec", new JsonObject()
+                    .put("sub", "alice")
+                    .put("iss", "https://idp.example.com")
+                    .put("aud", "ecm-gateway")
+                    .put("exp", now + 600)
+                    .put("nbf", now + 300));
+            assertTrue(jwtVerifier.verify(futureNbf, "https://idp.example.com", "ecm-gateway", () -> null, client).isEmpty());
+
+            // Mismatched audience MUST fail closed
+            String wrongAud = signRs256(kp, "k-sec", new JsonObject()
+                    .put("sub", "alice")
+                    .put("iss", "https://idp.example.com")
+                    .put("aud", "other-client")
+                    .put("exp", now + 300));
+            assertTrue(jwtVerifier.verify(wrongAud, "https://idp.example.com", "ecm-gateway", () -> null, client).isEmpty());
+        } finally {
+            jwtVerifier.clearKeys();
+        }
+    }
+
+    @Test
+    void desktopIniBlocksUncIconsZipBombIsBoundedAndSafeSaveIsolatesUsersAndMime() throws Exception {
+        // 1. WindowsDesktopIniPolicy rejects UNC iconResource & handles native FileNet ZaakNummer safely
+        DavCollection evilFolder = new DavCollection(
+                DavPath.of("/Zaak1"), "{1}", "Zaak1", Instant.now(), Instant.now(), "\"e\"",
+                Map.of(
+                        WindowsDesktopIniPolicy.PROP_ICON_RESOURCE, "\\\\attacker.evil\\share\\ntlm.ico,0",
+                        new DavPropertyName("urn:filenet:p8:props", "ZaakNummer"), "Z-2026-42"
+                )
+        );
+        String resolvedIcon = WindowsDesktopIniPolicy.resolveIconResource(evilFolder);
+        assertFalse(resolvedIcon.contains("attacker.evil"));
+        assertTrue(resolvedIcon.startsWith("%SystemRoot%\\System32\\"));
+        assertTrue(WindowsDesktopIniPolicy.renderDesktopIniText(evilFolder).contains("Z-2026-42"));
+
+        // 2. DavPath rejects control characters and malformed percent-encoding with HTTP 400
+        DavException badPct = assertThrows(DavException.class, () -> DavPath.fromEncodedUriPath("/docs/%ZZ.txt"));
+        assertEquals(400, badPct.statusCode());
+        DavException ctrl = assertThrows(DavException.class, () -> DavPath.of("/docs/bad\r\nname.txt"));
+        assertEquals(400, ctrl.statusCode());
+
+        // 3. OOXML zip-bomb extraction is bounded without OOM
+        ByteArrayOutputStream zipOut = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(zipOut)) {
+            zos.putNextEntry(new ZipEntry("word/document.xml"));
+            byte[] block = "<w:t>BOMBPAYLOAD </w:t>".repeat(500).getBytes(StandardCharsets.UTF_8);
+            for (int i = 0; i < 400; i++) {
+                zos.write(block);
+            }
+            zos.closeEntry();
+        }
+        String extracted = DocumentTextExtractor.extract(
+                "bomb.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                new ByteArrayInputStream(zipOut.toByteArray()), 1024 * 1024L
+        );
+        assertFalse(extracted.isEmpty());
+        assertTrue(extracted.length() <= 100_000);
+
+        // 4. Safe-Save stores real DOCX MIME (not filename) & isolates staged temp files per user
+        FilteringDavRepository filtered = repositoryRegistry.active();
+        GatewayPrincipal alice = GatewayPrincipal.oidc("alice", "Alice", Set.of("fnp8-editor"), Set.of(), null);
+        GatewayPrincipal bob = GatewayPrincipal.oidc("bob", "Bob", Set.of("fnp8-editor"), Set.of(), null);
+        byte[] content = "hello-word".getBytes(StandardCharsets.UTF_8);
+        filtered.putDocument(alice, DavPath.of("/5C9D8481.tmp"),
+                new ByteArrayInputStream(content), content.length, "application/octet-stream", null);
+        assertTrue(filtered.find(bob, DavPath.of("/5C9D8481.tmp")).isEmpty(),
+                "Staged Office temp file must be isolated from other users");
+        filtered.move(alice, DavPath.of("/5C9D8481.tmp"), DavPath.of("/memo.docx"), true);
+        DavDocument committed = (DavDocument) filtered.find(alice, DavPath.of("/memo.docx")).orElseThrow();
+        assertEquals("application/vnd.openxmlformats-officedocument.wordprocessingml.document", committed.contentType());
+
+        // 5. HiddenPathVisibilityPolicy hides /CodeModules case-insensitively
+        GatewayPrincipal admin = GatewayPrincipal.oidc("boss", "Boss", Set.of("admin"), Set.of(), null);
+        memoryRepo.createCollection(admin, DavPath.of("/CodeModules"));
+        assertTrue(filtered.find(alice, DavPath.of("/codemodules")).isEmpty());
+    }
+
+    private static String signRs256(KeyPair kp, String kid, JsonObject claims) throws Exception {
+        String header = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                new JsonObject().put("alg", "RS256").put("typ", "JWT").put("kid", kid)
+                        .encode().getBytes(StandardCharsets.UTF_8));
+        String payload = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                claims.encode().getBytes(StandardCharsets.UTF_8));
+        Signature sig = Signature.getInstance("SHA256withRSA");
+        sig.initSign(kp.getPrivate());
+        sig.update((header + "." + payload).getBytes(StandardCharsets.US_ASCII));
+        return header + "." + payload + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(sig.sign());
     }
 
     private HttpResponse<String> send(String method, String path, String body, String... headers) throws Exception {

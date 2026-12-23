@@ -8,6 +8,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.zip.ZipEntry;
@@ -26,9 +28,11 @@ import nl.ecm.gateway.backend.filenet.FileNetSearchAdapter;
 import nl.ecm.gateway.backend.memory.InMemoryDavRepository;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.rbac.AclAssignment;
 import nl.ecm.gateway.core.rbac.EcmCapability;
 import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
+import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.search.DocumentTextExtractor;
 import nl.ecm.gateway.core.state.FileSystemAppStateStore;
 import nl.ecm.gateway.core.state.PostgresAppStateStore;
@@ -618,6 +622,79 @@ class RestRbacAndStateApiTest {
         // #CREATOR-OWNER grants WRITE_ACL because owner == jdoe
         assertTrue(eval.getBoolean("hasWriteAcl"));
         assertEquals(3, eval.getJsonArray("contributions").size());
+    }
+
+    @Test
+    void brokenInheritanceEmptyOrExpiredAclFailsClosedAndDepthIsEnforced() {
+        GatewayPrincipal reader = GatewayPrincipal.oidc("alice", "Alice", Set.of("fnp8-reader"), Set.of("GRP_Lezers"), null);
+
+        // 1. Broken inheritance with EMPTY local assignments MUST fail closed (no fallback to global bindings!)
+        DavPath closedPath = DavPath.of("/ClosedVault");
+        fsStateStore.saveNodeAcl(new NodeAcl(closedPath, false, List.of(), Instant.now(), "elwin"));
+        EffectivePermissions closedPerms = evaluator.evaluate(fsStateStore, reader, closedPath);
+        assertTrue(closedPerms.aclConfiguredOnHierarchy());
+        assertFalse(closedPerms.allows(EcmCapability.NODE_VIEW_META, true));
+        assertFalse(closedPerms.allows(EcmCapability.CONTENT_READ, false));
+
+        // 2. Broken inheritance with EXPIRED assignment MUST fail closed
+        DavPath expiredPath = DavPath.of("/ExpiredVault");
+        AclAssignment expired = new AclAssignment(
+                "GRP_Lezers", AclAssignment.GranteeType.GROUP, "reader",
+                Set.of(), Set.of(), Instant.now().minusSeconds(60), null, -1
+        );
+        fsStateStore.saveNodeAcl(new NodeAcl(expiredPath, false, List.of(expired), Instant.now(), "elwin"));
+        EffectivePermissions expiredPerms = evaluator.evaluate(fsStateStore, reader, expiredPath);
+        assertTrue(expiredPerms.aclConfiguredOnHierarchy());
+        assertFalse(expiredPerms.allows(EcmCapability.CONTENT_READ, false));
+
+        // 3. inheritableDepth=0 applies ONLY to the folder itself, NOT to children
+        DavPath depthZeroPath = DavPath.of("/DepthZero");
+        AclAssignment nonInheritable = new AclAssignment(
+                "GRP_Lezers", AclAssignment.GranteeType.GROUP, "reader",
+                Set.of(), Set.of(), null, null, 0
+        );
+        fsStateStore.saveNodeAcl(new NodeAcl(depthZeroPath, false, List.of(nonInheritable), Instant.now(), "elwin"));
+        assertTrue(evaluator.evaluate(fsStateStore, reader, depthZeroPath).allows(EcmCapability.NODE_VIEW_META, true));
+        assertFalse(evaluator.evaluate(fsStateStore, reader, DavPath.of("/DepthZero/SubDoc.pdf"))
+                .allows(EcmCapability.CONTENT_READ, false));
+
+        // 4. LEGAL_HOLD_MANAGE must NOT carry WRITE_ACL_AS_INT (privilege escalation guardrail)
+        assertEquals(0, EcmCapability.LEGAL_HOLD_MANAGE.fileNetAccessMask()
+                & com.filenet.api.constants.AccessRight.WRITE_ACL_AS_INT);
+    }
+
+    @Test
+    void owaspApi5BlocksNonAdminEndpointsAndDlpBlocksPlainDownloadsAndWebDavGet() throws Exception {
+        // 1. Non-admin persona ('lezer') MUST receive 403 on all admin/ACL/reindex/directory endpoints
+        JsonObject aclBody = new JsonObject().put("path", "/").put("inheritFromParent", true).put("assignments", new JsonArray());
+        assertEquals(403, send("PUT", "/api/v1/acl", aclBody.encode(), "lezer").statusCode());
+        assertEquals(403, send("DELETE", "/api/v1/acl?path=/", null, "lezer").statusCode());
+        assertEquals(403, send("POST", "/api/v1/search/reindex", "{}", "lezer").statusCode());
+        assertEquals(403, send("POST", "/api/v1/search/filenet/setup-cbr", "{}", "lezer").statusCode());
+        assertEquals(403, send("GET", "/api/v1/directory/users?q=a", null, "lezer").statusCode());
+        assertEquals(403, send("GET", "/api/v1/acl/audit-log", null, "lezer").statusCode());
+
+        // 2. DLP blockDownload=true MUST block REST content download even WITHOUT ?download=true AND WebDAV GET
+        assertEquals(201, send("POST", "/api/v1/nodes/folder",
+                new JsonObject().put("parentPath", "/").put("name", "DlpStrict").encode(), "elwin").statusCode());
+        assertEquals(201, send("PUT", "/api/v1/nodes/content?path=/DlpStrict/secret.txt",
+                "top-secret", "elwin").statusCode());
+        JsonObject policyReq = new JsonObject()
+                .put("path", "/DlpStrict")
+                .put("allowFiles", true)
+                .put("allowSubfolders", true)
+                .put("blockDownload", true)
+                .put("reason", "Strict DLP");
+        assertEquals(200, send("PUT", "/api/v1/nodes/policy", policyReq.encode(), "elwin").statusCode());
+
+        // Plain REST GET without &download=true MUST be blocked (403)
+        assertEquals(403, send("GET", "/api/v1/nodes/content?path=/DlpStrict/secret.txt", null, "elwin").statusCode());
+        // WebDAV GET on the same folder MUST also be blocked (403)
+        HttpResponse<String> webdavGet = client.send(
+                HttpRequest.newBuilder(baseUri.resolve("/DlpStrict/secret.txt")).GET().build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        );
+        assertEquals(403, webdavGet.statusCode());
     }
 
     private JsonObject simulate(String path, String userId, String group) throws Exception {

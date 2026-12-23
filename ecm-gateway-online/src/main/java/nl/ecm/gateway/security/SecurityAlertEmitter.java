@@ -1,13 +1,15 @@
 package nl.ecm.gateway.security;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.Span;
@@ -79,7 +81,10 @@ public class SecurityAlertEmitter {
     GatewayConfig config;
 
     private final Deque<SecurityAlert> recentAlerts = new ArrayDeque<>();
-    private final ConcurrentHashMap<String, FailureWindow> authFailureWindows = new ConcurrentHashMap<>();
+    private final Cache<String, FailureWindow> authFailureWindows = Caffeine.newBuilder()
+            .maximumSize(MAX_TRACKED_IPS)
+            .expireAfterWrite(Duration.ofMinutes(2))
+            .build();
     private volatile Integer authFailureThresholdOverride;
 
     public void setAuthFailureThresholdOverride(Integer threshold) {
@@ -165,11 +170,7 @@ public class SecurityAlertEmitter {
         String ip = safe(remoteIp, "unknown");
         long nowSec = Instant.now().getEpochSecond();
 
-        if (authFailureWindows.size() > MAX_TRACKED_IPS) {
-            authFailureWindows.entrySet().removeIf(e -> nowSec - e.getValue().windowStartEpochSec >= 60);
-        }
-
-        FailureWindow win = authFailureWindows.compute(ip, (k, existing) -> {
+        FailureWindow win = authFailureWindows.asMap().compute(ip, (k, existing) -> {
             if (existing == null || nowSec - existing.windowStartEpochSec >= 60) {
                 return new FailureWindow(nowSec);
             }
@@ -201,7 +202,7 @@ public class SecurityAlertEmitter {
         synchronized (recentAlerts) {
             recentAlerts.clear();
         }
-        authFailureWindows.clear();
+        authFailureWindows.invalidateAll();
         authFailureThresholdOverride = null;
     }
 

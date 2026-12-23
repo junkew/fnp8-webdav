@@ -1,5 +1,6 @@
 package nl.ecm.gateway.backend.filenet;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -55,10 +56,13 @@ public class FileNetVersionOperations {
             doc.save(RefreshMode.REFRESH);
             reservation = (Document) doc.get_Reservation();
         }
-        if (contentLength > 0) {
+        if (reservation == null) {
+            throw DavException.conflict("Reservation is not accessible for document: " + documentPath);
+        }
+        if (content != null && contentLength != 0) {
             mapper.attachContent(reservation, content, mimeType, documentPath.name());
         } else {
-            reservation.set_MimeType(mimeType);
+            mapper.attachContent(reservation, new ByteArrayInputStream(new byte[0]), mimeType, documentPath.name());
         }
         reservation.save(RefreshMode.REFRESH);
         return mapper.toDocument(documentPath, documentPath.name(), reservation);
@@ -69,6 +73,9 @@ public class FileNetVersionOperations {
             throw DavException.conflict("Document is not checked out: " + documentPath);
         }
         Document reservation = (Document) doc.get_Reservation();
+        if (reservation == null) {
+            throw DavException.conflict("Reservation is not accessible for checkin: " + documentPath);
+        }
         CheckinType type = majorVersion ? CheckinType.MAJOR_VERSION : CheckinType.MINOR_VERSION;
         reservation.checkin(AutoClassify.DO_NOT_AUTO_CLASSIFY, type);
         reservation.save(RefreshMode.REFRESH);
@@ -80,6 +87,9 @@ public class FileNetVersionOperations {
             throw DavException.conflict("Document is not checked out: " + documentPath);
         }
         Document reservation = (Document) doc.get_Reservation();
+        if (reservation == null) {
+            throw DavException.conflict("Reservation is not accessible for uncheckout: " + documentPath);
+        }
         reservation.delete();
         reservation.save(RefreshMode.NO_REFRESH);
         doc.refresh();

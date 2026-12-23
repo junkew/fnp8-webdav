@@ -1,5 +1,6 @@
 package nl.ecm.gateway.backend.filenet;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -9,6 +10,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import com.filenet.api.collection.FolderSet;
 import com.filenet.api.constants.AutoClassify;
 import com.filenet.api.constants.AutoUniqueName;
 import com.filenet.api.constants.CheckinType;
@@ -194,12 +196,10 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         VersioningPolicy policy = versioningPolicy();
 
         DavDocument saved = fnClient.execute(principal, os -> {
-            Optional<Document> existing = tryFetchCachedDocument(principal, os, documentPath);
-            Id parentId = null;
-            if (existing.isEmpty()) {
-                parentId = resolveFolderIdOrConflict(principal, os, documentPath.parent());
-                existing = findDocumentInFolder(os, parentId, documentPath.name());
-            }
+            // Always resolve write target via parent folder + RCR (never a stale pod-local GUID cache
+            // that could overwrite a moved document on another pod).
+            Id parentId = resolveFolderIdOrConflict(principal, os, documentPath.parent());
+            Optional<Document> existing = findDocumentInFolder(os, parentId, documentPath.name());
 
             if (existing.isPresent()) {
                 Document doc = mapper.resolveCurrentVersion(os, existing.get());
@@ -210,35 +210,46 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
                 }
 
                 Document reservation;
+                boolean createdNewReservation = false;
                 if (reserved) {
                     reservation = (Document) doc.get_Reservation();
+                    if (reservation == null) {
+                        throw DavException.conflict("Document is checked out but reservation is not accessible: " + documentPath);
+                    }
                 } else {
                     doc.checkout(ReservationType.EXCLUSIVE, null, null, null);
                     doc.save(RefreshMode.REFRESH);
                     reservation = (Document) doc.get_Reservation();
+                    if (reservation == null) {
+                        throw DavException.internalError("FileNet checkout did not return a Reservation for " + documentPath, null);
+                    }
+                    createdNewReservation = true;
                 }
-                if (contentLength > 0) {
-                    mapper.attachContent(reservation, content, mime, documentPath.name());
-                } else {
-                    reservation.set_MimeType(mime);
+                try {
+                    attachContentForLength(reservation, content, contentLength, mime, documentPath.name());
+                    CheckinType checkinType = (policy == VersioningPolicy.MINOR_ON_PUT)
+                            ? CheckinType.MINOR_VERSION
+                            : (config.versioning().checkinAsMajorVersion()
+                                    ? CheckinType.MAJOR_VERSION : CheckinType.MINOR_VERSION);
+                    reservation.checkin(AutoClassify.DO_NOT_AUTO_CLASSIFY, checkinType);
+                    reservation.save(RefreshMode.REFRESH);
+                    return mapper.toDocument(documentPath, documentPath.name(), reservation);
+                } catch (RuntimeException e) {
+                    if (createdNewReservation) {
+                        try {
+                            reservation.delete();
+                            reservation.save(RefreshMode.NO_REFRESH);
+                        } catch (Exception cleanupErr) {
+                            LOG.warn("Failed cleaning up dangling Reservation on {}: {}", documentPath, cleanupErr.getMessage());
+                        }
+                    }
+                    throw e;
                 }
-
-                CheckinType checkinType = (policy == VersioningPolicy.MINOR_ON_PUT)
-                        ? CheckinType.MINOR_VERSION
-                        : (config.versioning().checkinAsMajorVersion()
-                                ? CheckinType.MAJOR_VERSION : CheckinType.MINOR_VERSION);
-                reservation.checkin(AutoClassify.DO_NOT_AUTO_CLASSIFY, checkinType);
-                reservation.save(RefreshMode.REFRESH);
-                return mapper.toDocument(documentPath, documentPath.name(), reservation);
             }
 
             Document created = Factory.Document.createInstance(os, config.filenet().defaultDocumentClass());
             created.getProperties().putValue("DocumentTitle", documentPath.name());
-            if (contentLength > 0) {
-                mapper.attachContent(created, content, mime, documentPath.name());
-            } else {
-                created.set_MimeType(mime);
-            }
+            attachContentForLength(created, content, contentLength, mime, documentPath.name());
             CheckinType initialCheckin = (policy == VersioningPolicy.MINOR_ON_PUT
                     && (contentLength == 0 || heldLockToken != null))
                     ? CheckinType.MINOR_VERSION : CheckinType.MAJOR_VERSION;
@@ -255,8 +266,25 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
             batch.updateBatch();
             return mapper.toDocument(documentPath, documentPath.name(), created);
         });
+        fnClient.invalidatePath(documentPath, toFileNetPath(documentPath));
         fnClient.putCachedNode(principal, documentPath, saved);
         return saved;
+    }
+
+    private void attachContentForLength(
+            Document target,
+            InputStream content,
+            long contentLength,
+            String mime,
+            String fileName
+    ) {
+        if (content != null && contentLength != 0) {
+            // Handles both known positive length (>0) AND chunked/unknown length (<0) without discarding content
+            mapper.attachContent(target, content, mime, fileName);
+        } else {
+            // Explicit 0-byte upload or truncation: replace ContentElements with empty 0-byte ContentTransfer
+            mapper.attachContent(target, new ByteArrayInputStream(new byte[0]), mime, fileName);
+        }
     }
 
     @Override
@@ -299,23 +327,53 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
             ReferentialContainmentRelationship rcr = fnClient.findRcr(os, parentId, path.name())
                     .orElseThrow(() -> DavException.notFound("Resource not found: " + path));
             IndependentObject head = rcr.get_Head();
-            UpdatingBatch batch = fnClient.createUpdatingBatch(os, RefreshMode.NO_REFRESH);
-            rcr.delete();
-            batch.add(rcr, null);
+            boolean deleteVersionSeries = false;
+            VersionSeries vs = null;
             if (head instanceof Document headDoc) {
                 Document doc = Factory.Document.fetchInstance(os, headDoc.get_Id(), FNClient.documentDeleteFilter());
-                VersionSeries vs = doc.get_VersionSeries();
-                if (vs != null) {
-                    vs.delete();
-                    batch.add(vs, null);
+                // Multi-filed document safety: only delete the VersionSeries when filed in <= 1 folder.
+                // When filed in multiple folders, delete ONLY this folder's RCR (unlink)!
+                int folderCount = countFiledFolders(doc);
+                if (folderCount <= 1) {
+                    vs = doc.get_VersionSeries();
+                    deleteVersionSeries = vs != null;
+                } else {
+                    LOG.info("Document '{}' is multi-filed in {} folders — unlinking RCR only without deleting VersionSeries",
+                            path, folderCount);
                 }
             }
-            if (batch.hasPendingExecute()) {
-                batch.updateBatch();
+            if (deleteVersionSeries) {
+                vs.delete();
+                vs.save(RefreshMode.NO_REFRESH);
+            } else {
+                rcr.delete();
+                rcr.save(RefreshMode.NO_REFRESH);
             }
             return null;
         });
         fnClient.invalidatePath(path, toFileNetPath(path));
+    }
+
+    private static int countFiledFolders(Document doc) {
+        try {
+            FolderSet folders = doc.get_FoldersFiledIn();
+            if (folders == null) {
+                return 1;
+            }
+            int count = 0;
+            var it = folders.iterator();
+            while (it.hasNext()) {
+                it.next();
+                count++;
+                if (count > 1) {
+                    return count;
+                }
+            }
+            return count;
+        } catch (Exception e) {
+            // Fail safe: if FoldersFiledIn cannot be read, unlink RCR only rather than destroying VersionSeries
+            return 2;
+        }
     }
 
     @Override
@@ -510,7 +568,8 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     public DavDocument checkout(GatewayPrincipal principal, DavPath documentPath) {
         requireWritable();
         DavDocument updated = fnClient.execute(principal, os ->
-                versions.checkout(documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath)));
+                versions.checkout(documentPath, resolveDocumentByPath(principal, os, documentPath)));
+        fnClient.invalidatePath(documentPath, toFileNetPath(documentPath));
         fnClient.putCachedNode(principal, documentPath, updated);
         return updated;
     }
@@ -526,8 +585,9 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         requireWritable();
         String mime = MimeTypeResolver.resolve(contentType, documentPath.name());
         DavDocument updated = fnClient.execute(principal, os -> versions.updateReservationContent(
-                documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath), content, contentLength, mime
+                documentPath, resolveDocumentByPath(principal, os, documentPath), content, contentLength, mime
         ));
+        fnClient.invalidatePath(documentPath, toFileNetPath(documentPath));
         fnClient.putCachedNode(principal, documentPath, updated);
         return updated;
     }
@@ -536,7 +596,8 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     public DavDocument checkin(GatewayPrincipal principal, DavPath documentPath, boolean majorVersion) {
         requireWritable();
         DavDocument updated = fnClient.execute(principal, os ->
-                versions.checkin(documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath), majorVersion));
+                versions.checkin(documentPath, resolveDocumentByPath(principal, os, documentPath), majorVersion));
+        fnClient.invalidatePath(documentPath, toFileNetPath(documentPath));
         fnClient.putCachedNode(principal, documentPath, updated);
         return updated;
     }
@@ -545,7 +606,8 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     public DavDocument uncheckout(GatewayPrincipal principal, DavPath documentPath) {
         requireWritable();
         DavDocument updated = fnClient.execute(principal, os ->
-                versions.uncheckout(documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath)));
+                versions.uncheckout(documentPath, resolveDocumentByPath(principal, os, documentPath)));
+        fnClient.invalidatePath(documentPath, toFileNetPath(documentPath));
         fnClient.putCachedNode(principal, documentPath, updated);
         return updated;
     }
@@ -554,14 +616,15 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     public DavDocument promoteVersion(GatewayPrincipal principal, DavPath documentPath) {
         requireWritable();
         DavDocument updated = fnClient.execute(principal, os ->
-                versions.promoteVersion(os, documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath)));
+                versions.promoteVersion(os, documentPath, resolveDocumentByPath(principal, os, documentPath)));
+        fnClient.invalidatePath(documentPath, toFileNetPath(documentPath));
         fnClient.putCachedNode(principal, documentPath, updated);
         return updated;
     }
 
     @Override
     public List<DavVersion> listVersions(GatewayPrincipal principal, DavPath documentPath) {
-        return fnClient.execute(principal, os -> versions.listVersions(resolveDocumentByCacheOrPath(principal, os, documentPath)));
+        return fnClient.execute(principal, os -> versions.listVersions(resolveDocumentByPath(principal, os, documentPath)));
     }
 
     private Optional<DavNode> resolveNode(GatewayPrincipal principal, ObjectStore os, DavPath path) {
@@ -602,35 +665,18 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         return folder.isPresent() ? folder.get() : resolveDocumentOrThrow(os, path);
     }
 
-    private Document resolveDocumentByCacheOrPath(GatewayPrincipal principal, ObjectStore os, DavPath path) {
+    private Document resolveDocumentByPath(GatewayPrincipal principal, ObjectStore os, DavPath path) {
         if (path.isRoot()) {
             throw DavException.methodNotAllowed("Root path is a collection, not a document");
-        }
-        Optional<Document> cachedDoc = tryFetchCachedDocument(principal, os, path);
-        if (cachedDoc.isPresent()) {
-            return cachedDoc.get();
         }
         Id parentId = resolveFolderIdOrThrow(principal, os, path.parent());
         return findDocumentInFolder(os, parentId, path.name())
                 .orElseThrow(() -> DavException.notFound("Document not found: " + path));
     }
 
-    private Optional<Document> tryFetchCachedDocument(GatewayPrincipal principal, ObjectStore os, DavPath path) {
-        Optional<DavNode> cached = fnClient.getCachedNode(principal, path);
-        if (cached.isPresent() && cached.get() instanceof DavDocument docNode
-                && docNode.id() != null && !docNode.id().isBlank()) {
-            try {
-                Document doc = Factory.Document.fetchInstance(os, new Id(docNode.id()), null);
-                return Optional.of(mapper.resolveCurrentVersion(os, doc));
-            } catch (RuntimeException e) {
-                if (FNClient.isNotFound(e)) {
-                    fnClient.invalidatePath(path, toFileNetPath(path));
-                    return Optional.empty();
-                }
-                throw FNClient.mapFileNetException(e);
-            }
-        }
-        return Optional.empty();
+    private Document resolveDocumentByCacheOrPath(GatewayPrincipal principal, ObjectStore os, DavPath path) {
+        // Always resolve via folder + RCR to eliminate cross-pod stale-GUID misdirection after MOVE
+        return resolveDocumentByPath(principal, os, path);
     }
 
     private Document resolveDocumentOrThrow(ObjectStore os, DavPath path) {
@@ -705,17 +751,10 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     }
 
     private String toFileNetPath(DavPath davPath) {
-        String root = config.filenet().rootFolder();
-        if (root == null || root.isBlank() || "/".equals(root.trim())) {
-            return davPath.value();
-        }
-        DavPath rootPath = DavPath.of(root);
-        return davPath.isRoot() ? rootPath.value() : DavPath.of(rootPath.value() + davPath.value()).value();
+        return fnClient.toFileNetPath(davPath);
     }
 
     private void requireWritable() {
-        if (isReadOnly()) {
-            throw DavException.forbidden("FileNet environment [" + fnClient.environmentConfig().environment() + "] is read-only");
-        }
+        fnClient.requireWritable();
     }
 }

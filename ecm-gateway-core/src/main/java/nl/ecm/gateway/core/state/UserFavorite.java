@@ -3,6 +3,7 @@ package nl.ecm.gateway.core.state;
 import java.time.Instant;
 
 import io.vertx.core.json.JsonObject;
+import nl.ecm.gateway.core.domain.DavPath;
 
 /**
  * Per-user favorite/pinned ECM node stored strictly in the external App State Store (Filesystem or
@@ -25,7 +26,7 @@ public record UserFavorite(
             throw new IllegalArgumentException("nodePath is required");
         }
         userId = userId.trim();
-        nodePath = nodePath.trim();
+        nodePath = DavPath.of(nodePath).value();
         nodeId = (nodeId == null || nodeId.isBlank()) ? nodePath : nodeId.trim();
         label = (label == null || label.isBlank()) ? nodePath : label.trim();
         createdAt = createdAt == null ? Instant.now() : createdAt;

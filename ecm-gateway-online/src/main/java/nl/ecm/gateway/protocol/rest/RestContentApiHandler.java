@@ -56,11 +56,16 @@ import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
 @ApplicationScoped
 public class RestContentApiHandler {
 
+    private static final int MAX_TREE_NODES = 500;
+
     @Inject
     GatewayConfig config;
 
     @Inject
     RepositoryRegistry repositoryRegistry;
+
+    @Inject
+    RestRbacAdminApiHandler rbacAdminApi;
 
     @Inject
     AppStateStoreRegistry stateRegistry;
@@ -171,6 +176,7 @@ public class RestContentApiHandler {
     }
 
     public void reindexOpenSearch(RoutingContext ctx, GatewayPrincipal principal) {
+        rbacAdminApi.requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen een OpenSearch-herindexatie starten.");
         DavPath root = parsePathParam(ctx, "/");
         JsonObject summary = openSearchIndexer.reindexTree(principal, root);
         int status = Boolean.TRUE.equals(summary.getBoolean("ok")) ? 200 : 400;
@@ -178,11 +184,13 @@ public class RestContentApiHandler {
     }
 
     public void fileNetCbrStatus(RoutingContext ctx, GatewayPrincipal principal) {
+        rbacAdminApi.requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen de FileNet CBR-status opvragen.");
         JsonObject status = fileNetCbrSetup.inspectStatus(principal);
         RestApiRouterRegistrar.sendJson(ctx, 200, status);
     }
 
     public void setupFileNetCbr(RoutingContext ctx, GatewayPrincipal principal, JsonObject body) {
+        rbacAdminApi.requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen FileNet CBR/OpenSearch configureren.");
         List<String> nodes = new java.util.ArrayList<>();
         JsonArray nodesArr = body.getJsonArray("clusterNodes");
         if (nodesArr != null) {
@@ -265,12 +273,19 @@ public class RestContentApiHandler {
         DavPath rootPath = parsePathParam(ctx, "/");
         int maxDepth = parseIntParam(ctx, "maxDepth", 4, 1, 8);
         FilteringDavRepository repo = repositoryRegistry.active();
+        EffectivePermissions rootPerms = permissionEvaluator.evaluate(principal, rootPath);
+        enforceIfEnabled(rootPerms, EcmCapability.NODE_VIEW_META, true);
+
         AppStateStore state = stateRegistry.active();
         Map<String, RoleDefinition> roles = roleIndex();
 
         DavNode rootNode = repo.find(principal, rootPath)
                 .orElseThrow(() -> DavException.notFound("Folder not found: " + rootPath));
-        JsonObject tree = buildTreeNode(repo, state, principal, rootNode, roles, 0, maxDepth);
+        int[] visited = {0};
+        boolean[] truncated = {false};
+        JsonObject tree = buildTreeNode(repo, state, principal, rootNode, roles, 0, maxDepth, visited, truncated);
+        tree.put("truncated", truncated[0]);
+        tree.put("visitedFolderCount", visited[0]);
         RestApiRouterRegistrar.sendJson(ctx, 200, tree);
     }
 
@@ -298,16 +313,15 @@ public class RestContentApiHandler {
         }
         EffectivePermissions perms = permissionEvaluator.evaluate(principal, path);
         enforceIfEnabled(perms, EcmCapability.CONTENT_READ, false);
-        if ("true".equalsIgnoreCase(ctx.request().getParam("download"))) {
-            enforceIfEnabled(perms, EcmCapability.CONTENT_DOWNLOAD, false);
-            FolderWritePolicy parentPolicy = repositoryRegistry.active().find(principal, path.parent())
-                    .map(FolderWritePolicy::fromNode)
-                    .orElse(FolderWritePolicy.UNRESTRICTED);
-            if (parentPolicy.blockDownload()) {
-                throw DavException.forbidden(parentPolicy.reason().isEmpty()
-                        ? "Downloaden/exporteren is geblokkeerd door DLP-beleid op map '" + path.parent().value() + "'."
-                        : parentPolicy.reason());
-            }
+        // Enforce DLP blockDownload & CONTENT_DOWNLOAD on raw binary retrieval regardless of ?download=true
+        enforceIfEnabled(perms, EcmCapability.CONTENT_DOWNLOAD, false);
+        FolderWritePolicy parentPolicy = repositoryRegistry.active().find(principal, path.parent())
+                .map(FolderWritePolicy::fromNode)
+                .orElse(FolderWritePolicy.UNRESTRICTED);
+        if (parentPolicy.blockDownload()) {
+            throw DavException.forbidden(parentPolicy.reason().isEmpty()
+                    ? "Downloaden/exporteren is geblokkeerd door DLP-beleid op map '" + path.parent().value() + "'."
+                    : parentPolicy.reason());
         }
         contentDownloadRateLimiter.enforce(ctx, principal, path);
 
@@ -410,6 +424,8 @@ public class RestContentApiHandler {
 
     public void getPolicy(RoutingContext ctx, GatewayPrincipal principal) {
         DavPath path = parsePathParam(ctx, "/");
+        EffectivePermissions perms = permissionEvaluator.evaluate(principal, path);
+        enforceIfEnabled(perms, EcmCapability.NODE_VIEW_META, true);
         DavNode node = repositoryRegistry.active().find(principal, path)
                 .orElseThrow(() -> DavException.notFound("Folder not found: " + path));
         FolderWritePolicy policy = FolderWritePolicy.fromNode(node);
@@ -499,8 +515,11 @@ public class RestContentApiHandler {
             DavNode node,
             Map<String, RoleDefinition> roles,
             int depth,
-            int maxDepth
+            int maxDepth,
+            int[] visited,
+            boolean[] truncated
     ) {
+        visited[0]++;
         FolderWritePolicy policy = FolderWritePolicy.fromNode(node);
         JsonObject out = new JsonObject()
                 .put("path", node.path().value())
@@ -517,8 +536,17 @@ public class RestContentApiHandler {
         int documentCount = 0;
         if (node.isCollection() && depth < maxDepth) {
             for (DavNode child : repo.listChildren(principal, node.path())) {
+                EffectivePermissions childPerms = permissionEvaluator.evaluate(principal, child.path());
+                if (config.rbac().enforce() && childPerms.aclConfiguredOnHierarchy()
+                        && !childPerms.allows(EcmCapability.NODE_VIEW_META, child.isCollection())) {
+                    continue;
+                }
                 if (child.isCollection()) {
-                    childFolders.add(buildTreeNode(repo, state, principal, child, roles, depth + 1, maxDepth));
+                    if (visited[0] >= MAX_TREE_NODES) {
+                        truncated[0] = true;
+                        break;
+                    }
+                    childFolders.add(buildTreeNode(repo, state, principal, child, roles, depth + 1, maxDepth, visited, truncated));
                 } else {
                     documentCount++;
                 }

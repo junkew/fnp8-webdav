@@ -217,8 +217,8 @@ public enum EcmCapability {
             "Legal Hold (Bewaarslot)",
             "Gateway-policy: objecten bevriezen tegen wijziging of vernietiging.",
             true, true,
-            AccessRight.MODIFY_RETENTION_AS_INT | AccessRight.WRITE_ACL_AS_INT,
-            "Gateway-policy (MODIFY_RETENTION + WRITE_ACL)"
+            AccessRight.MODIFY_RETENTION_AS_INT,
+            "Gateway-policy (MODIFY_RETENTION)"
     ),
     AUDIT_READ(
             CapabilityGroup.GOVERNANCE,

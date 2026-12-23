@@ -2,6 +2,7 @@ package nl.ecm.gateway.core.service;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -16,12 +17,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Shared Java 21 Virtual Thread executor with a configurable {@link Semaphore} bulkhead and
- * graceful shutdown draining.
- *
- * <p>Isolates blocking ECM backend calls (IBM FileNet CPE SOAP, OpenText REST, PostgreSQL,
- * Filesystem I/O) from the Vert.x event loop while preventing unbounded request bursts from
- * overwhelming downstream ECM servers during traffic spikes.
+ * Shared Java 21 Virtual Thread executor with a configurable {@link Semaphore} bulkhead, bounded
+ * wait-queue fast-fail gate (preventing unbounded virtual-thread pileup under sustained bursts),
+ * and graceful shutdown draining.
  */
 @ApplicationScoped
 public class VirtualThreadExecutor {
@@ -31,12 +29,16 @@ public class VirtualThreadExecutor {
     @Inject
     GatewayConfig config;
 
-    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService executor = Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("ecm-vt-", 0).factory()
+    );
     private final AtomicInteger activeTasks = new AtomicInteger(0);
+    private final AtomicInteger waitingTasks = new AtomicInteger(0);
     private final AtomicLong rejectedTasks = new AtomicLong(0);
 
     private volatile Semaphore bulkhead;
     private volatile int maxPermits = 128;
+    private volatile int maxQueuedTasks = 512;
     private volatile long acquireTimeoutMs = 5000L;
     private volatile int shutdownDrainSeconds = 15;
 
@@ -56,6 +58,7 @@ public class VirtualThreadExecutor {
 
     public void configureBulkhead(int maxConcurrent, long acquireTimeoutMillis, int drainSeconds) {
         this.maxPermits = maxConcurrent;
+        this.maxQueuedTasks = maxConcurrent > 0 ? Math.max(64, maxConcurrent * 4) : Integer.MAX_VALUE;
         this.acquireTimeoutMs = Math.max(10L, acquireTimeoutMillis);
         this.shutdownDrainSeconds = Math.max(1, drainSeconds);
         this.bulkhead = maxConcurrent > 0 ? new Semaphore(maxConcurrent, true) : null;
@@ -66,40 +69,62 @@ public class VirtualThreadExecutor {
     }
 
     /**
-     * Submits {@code task} onto a virtual thread, enforcing the backend concurrency bulkhead inside
-     * the virtual thread (never blocking the caller's Vert.x event loop). If no permit becomes
-     * available within {@code acquireTimeoutMs}, {@code onRejected} is invoked instead.
+     * Submits {@code task} onto a named virtual thread, enforcing both a bounded waiting queue
+     * (fast-failing before spawning threads under flood) and the concurrency bulkhead.
      */
     public void execute(Runnable task, Runnable onRejected) {
-        executor.execute(() -> {
-            Semaphore sem = this.bulkhead;
-            boolean acquired = false;
-            if (sem != null) {
-                try {
-                    acquired = sem.tryAcquire(acquireTimeoutMs, TimeUnit.MILLISECONDS);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
-                if (!acquired) {
-                    long totalRejected = rejectedTasks.incrementAndGet();
-                    LOG.warn("Backend concurrency bulkhead saturated (max={}, active={}, rejectedTotal={})",
-                            maxPermits, activeTasks.get(), totalRejected);
-                    if (onRejected != null) {
-                        onRejected.run();
+        Semaphore sem = this.bulkhead;
+        if (sem != null) {
+            int queued = waitingTasks.incrementAndGet();
+            if (queued > maxQueuedTasks) {
+                waitingTasks.decrementAndGet();
+                reject(onRejected, "wait-queue saturated");
+                return;
+            }
+        }
+        try {
+            executor.execute(() -> {
+                boolean acquired = false;
+                if (sem != null) {
+                    try {
+                        acquired = sem.tryAcquire(acquireTimeoutMs, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        waitingTasks.decrementAndGet();
                     }
-                    return;
+                    if (!acquired) {
+                        reject(onRejected, "acquire timeout");
+                        return;
+                    }
                 }
-            }
-            activeTasks.incrementAndGet();
-            try {
-                task.run();
-            } finally {
-                activeTasks.decrementAndGet();
-                if (acquired) {
-                    sem.release();
+                activeTasks.incrementAndGet();
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    LOG.error("Uncaught error in VirtualThreadExecutor task", t);
+                } finally {
+                    activeTasks.decrementAndGet();
+                    if (acquired) {
+                        sem.release();
+                    }
                 }
+            });
+        } catch (RejectedExecutionException rex) {
+            if (sem != null) {
+                waitingTasks.decrementAndGet();
             }
-        });
+            reject(onRejected, "executor shutting down");
+        }
+    }
+
+    private void reject(Runnable onRejected, String reason) {
+        long totalRejected = rejectedTasks.incrementAndGet();
+        LOG.warn("Backend concurrency bulkhead rejected task (reason={}, max={}, active={}, waiting={}, rejectedTotal={})",
+                reason, maxPermits, activeTasks.get(), waitingTasks.get(), totalRejected);
+        if (onRejected != null) {
+            onRejected.run();
+        }
     }
 
     public int activeCount() {
