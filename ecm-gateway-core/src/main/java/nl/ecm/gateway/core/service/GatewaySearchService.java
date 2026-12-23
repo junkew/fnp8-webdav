@@ -25,7 +25,8 @@ import nl.ecm.gateway.core.rbac.EcmCapability;
 import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
 import nl.ecm.gateway.core.search.OpenSearchClient;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Unified server-side search orchestrator: delegates to a backend-native {@link NodeSearchPort}
@@ -36,7 +37,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class GatewaySearchService {
 
-    private static final Logger LOG = Logger.getLogger(GatewaySearchService.class);
+    private static final Logger LOG = LoggerFactory.getLogger(GatewaySearchService.class);
     private static final int MAX_SCAN_NODES = 25_000;
 
     @Inject
@@ -74,7 +75,7 @@ public class GatewaySearchService {
                 SearchResult osRes = openSearchClient.search(principal, root, query, typeFilter, cappedLimit);
                 return filterByRbacIfEnforced(principal, osRes);
             } catch (Exception e) {
-                LOG.warnf("OpenSearch query failed, falling back to ECM native search: %s", e.getMessage());
+                LOG.warn("OpenSearch query failed, falling back to ECM native search: {}", e.getMessage());
             }
         }
 

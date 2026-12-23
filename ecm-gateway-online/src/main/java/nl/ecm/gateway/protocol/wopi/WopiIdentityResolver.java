@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import io.quarkus.runtime.LaunchMode;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import io.vertx.core.http.Cookie;
 import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -108,7 +108,7 @@ public class WopiIdentityResolver {
 
     public Optional<GatewayPrincipal> resolve(RoutingContext ctx) {
         String mode = config.authMode() == null ? "oidc" : config.authMode().trim().toLowerCase(Locale.ROOT);
-        boolean devPersonasAllowed = LaunchMode.current() != LaunchMode.NORMAL
+        boolean devPersonasAllowed = !RuntimeMode.current().isProduction()
                 && ("dev-users".equals(mode) || "hybrid".equals(mode));
 
         String explicitDevUser = ctx.request().getParam("user");

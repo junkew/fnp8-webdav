@@ -8,7 +8,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import io.quarkus.runtime.LaunchMode;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.WopiConfig;
@@ -56,7 +56,7 @@ public class WopiUiPage {
             boolean hasMetadataValidator
     ) {
         boolean isKeycloakUser = activeUser.isKeycloakOidc();
-        boolean showDevPersonas = LaunchMode.current() != LaunchMode.NORMAL
+        boolean showDevPersonas = !RuntimeMode.current().isProduction()
                 && !"oidc".equalsIgnoreCase(config.authMode());
         String userQuerySuffix = isKeycloakUser ? "" : "&user=" + enc(activeUser.userId());
         String apiUserQuery = isKeycloakUser ? "" : "?user=" + enc(activeUser.userId());

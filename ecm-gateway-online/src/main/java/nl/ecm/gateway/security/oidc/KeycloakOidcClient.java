@@ -20,7 +20,7 @@ import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
-import io.quarkus.runtime.LaunchMode;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -28,7 +28,8 @@ import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.WopiConfig;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.security.RedirectUrlValidator;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Keycloak / OpenID Connect Authorization Code Flow client delegating cryptographic JWT
@@ -38,7 +39,7 @@ import org.jboss.logging.Logger;
 public class KeycloakOidcClient {
 
     public static final String SESSION_COOKIE = "FNP8_WOPI_SID";
-    private static final Logger LOG = Logger.getLogger(KeycloakOidcClient.class);
+    private static final Logger LOG = LoggerFactory.getLogger(KeycloakOidcClient.class);
     private static final Duration DISCOVERY_TTL = Duration.ofMinutes(10);
 
     @Inject
@@ -125,7 +126,7 @@ public class KeycloakOidcClient {
                     principal, accessToken, idToken, expiresAt, accessClaims
             );
 
-            LOG.infof("OIDC login succeeded: user=%s roles=%s groups=%s",
+            LOG.info("OIDC login succeeded: user={} roles={} groups={}",
                     principal.userId(), principal.roles(), principal.groups());
             return session;
         } catch (RuntimeException e) {
@@ -166,7 +167,7 @@ public class KeycloakOidcClient {
                 return url.toString();
             }
         } catch (Exception e) {
-            LOG.debugf("Could not resolve OIDC end_session_endpoint: %s", e.getMessage());
+            LOG.debug("Could not resolve OIDC end_session_endpoint: {}", e.getMessage());
         }
         return postLogout;
     }
@@ -224,7 +225,7 @@ public class KeycloakOidcClient {
             if (httpClient == null) {
                 HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5));
                 // Strictly refuse trust-all TLS in LaunchMode.NORMAL even if misconfigured
-                if (config.oidcDisableSslVerification() && LaunchMode.current() != LaunchMode.NORMAL) {
+                if (config.oidcDisableSslVerification() && !RuntimeMode.current().isProduction()) {
                     builder.sslContext(createNonProdTrustAllSslContext());
                     SSLParameters params = new SSLParameters();
                     params.setEndpointIdentificationAlgorithm("");
@@ -268,7 +269,7 @@ public class KeycloakOidcClient {
                         json.getString("end_session_endpoint")
                 );
                 discoveryFetchedAt = Instant.now();
-                LOG.infof("Loaded OIDC discovery from %s", url);
+                LOG.info("Loaded OIDC discovery from {}", url);
                 return cachedDiscovery;
             } catch (Exception e) {
                 throw new IllegalStateException("Failed loading OIDC discovery from " + url + ": " + e.getMessage(), e);

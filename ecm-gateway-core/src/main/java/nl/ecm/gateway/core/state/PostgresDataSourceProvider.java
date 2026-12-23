@@ -15,7 +15,8 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Shared, lazily initialized {@link HikariDataSource} and versioned schema migration runner for
@@ -28,7 +29,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class PostgresDataSourceProvider {
 
-    private static final Logger LOG = Logger.getLogger(PostgresDataSourceProvider.class);
+    private static final Logger LOG = LoggerFactory.getLogger(PostgresDataSourceProvider.class);
 
     private record Migration(int version, String description, List<String> statements) {
     }
@@ -217,7 +218,7 @@ public class PostgresDataSourceProvider {
              ResultSet rs = st.executeQuery("SELECT 1")) {
             return rs.next();
         } catch (Exception e) {
-            LOG.warnf("PostgreSQL readiness ping failed: %s", e.getMessage());
+            LOG.warn("PostgreSQL readiness ping failed: {}", e.getMessage());
             return false;
         }
     }
@@ -261,7 +262,7 @@ public class PostgresDataSourceProvider {
             hc.addDataSourceProperty("ApplicationName", "ecm-gateway");
 
             dataSource = new HikariDataSource(hc);
-            LOG.infof("Initialized HikariCP PostgreSQL pool (pool=%s, maxPoolSize=%d, minIdle=%d)",
+            LOG.info("Initialized HikariCP PostgreSQL pool (pool={}, maxPoolSize={}, minIdle={})",
                     hc.getPoolName(), hc.getMaximumPoolSize(), hc.getMinimumIdle());
             return dataSource;
         }
@@ -314,7 +315,7 @@ public class PostgresDataSourceProvider {
                             ps.executeUpdate();
                         }
                         conn.commit();
-                        LOG.infof("Applied PostgreSQL schema migration V%d: %s", m.version(), m.description());
+                        LOG.info("Applied PostgreSQL schema migration V{}: {}", m.version(), m.description());
                     } catch (SQLException e) {
                         try {
                             conn.rollback();

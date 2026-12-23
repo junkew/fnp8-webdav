@@ -3,15 +3,12 @@ package nl.ecm.gateway.backend.filenet;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import com.filenet.api.collection.FolderSet;
-import com.filenet.api.collection.ReferentialContainmentRelationshipSet;
 import com.filenet.api.constants.AutoClassify;
 import com.filenet.api.constants.AutoUniqueName;
 import com.filenet.api.constants.CheckinType;
@@ -26,11 +23,14 @@ import com.filenet.api.core.IndependentObject;
 import com.filenet.api.core.IndependentlyPersistableObject;
 import com.filenet.api.core.ObjectStore;
 import com.filenet.api.core.ReferentialContainmentRelationship;
+import com.filenet.api.core.UpdatingBatch;
 import com.filenet.api.core.VersionSeries;
 import com.filenet.api.property.Properties;
+import com.filenet.api.property.PropertyFilter;
+import com.filenet.api.util.Id;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import nl.ecm.gateway.backend.filenet.FileNetExecutionBridge.AuthenticatedScope;
+import nl.ecm.gateway.backend.filenet.FNClient.AuthenticatedScope;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
@@ -47,7 +47,8 @@ import nl.ecm.gateway.core.domain.VersioningPolicy;
 import nl.ecm.gateway.core.port.DavRepository;
 import nl.ecm.gateway.core.port.DavVersionRepository;
 import nl.ecm.gateway.core.service.MimeTypeResolver;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Slim IBM FileNet P8 5.7 {@link DavRepository} + {@link DavVersionRepository} adapter.
@@ -58,7 +59,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class FileNetDavRepository implements DavRepository, DavVersionRepository {
 
-    private static final Logger LOG = Logger.getLogger(FileNetDavRepository.class);
+    private static final Logger LOG = LoggerFactory.getLogger(FileNetDavRepository.class);
     private static final String DAV_NS = "DAV:";
     private static final String WIN32_NS = "urn:schemas-microsoft-com:";
 
@@ -66,7 +67,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     GatewayConfig config;
 
     @Inject
-    FileNetExecutionBridge bridge;
+    FNClient fnClient;
 
     @Inject
     FileNetNodeMapper mapper;
@@ -86,7 +87,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
 
     @Override
     public boolean isReadOnly() {
-        return bridge.environmentConfig().readOnly();
+        return fnClient.environmentConfig().readOnly();
     }
 
     @Override
@@ -96,33 +97,43 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
 
     @Override
     public Optional<DavNode> find(GatewayPrincipal principal, DavPath path) {
-        return bridge.execute(principal, os -> resolveNode(os, path));
+        Optional<DavNode> cached = fnClient.getCachedNode(principal, path);
+        if (cached.isPresent()) {
+            return cached;
+        }
+        Optional<DavNode> resolved = fnClient.execute(principal, os -> resolveNode(principal, os, path));
+        resolved.ifPresent(node -> fnClient.putCachedNode(principal, path, node));
+        return resolved;
     }
 
     @Override
     public List<DavNode> listChildren(GatewayPrincipal principal, DavPath collectionPath) {
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             Folder folder = fetchFolderOrThrow(os, collectionPath);
+            fnClient.putCachedFolderId(principal, toFileNetPath(collectionPath), folder.get_Id());
             List<DavNode> children = new ArrayList<>();
 
-            FolderSet subFolders = folder.get_SubFolders();
-            Iterator<?> fIt = subFolders.iterator();
-            while (fIt.hasNext()) {
-                Folder sub = (Folder) fIt.next();
-                children.add(mapper.toCollection(collectionPath.resolve(sub.get_FolderName()), sub));
-            }
+            FNClient.stream(folder.get_SubFolders(), Folder.class)
+                    .forEach(sub -> {
+                        DavPath subPath = collectionPath.resolve(sub.get_FolderName());
+                        DavCollection col = mapper.toCollection(subPath, sub);
+                        fnClient.putCachedFolderId(principal, toFileNetPath(subPath), sub.get_Id());
+                        fnClient.putCachedNode(principal, subPath, col);
+                        children.add(col);
+                    });
 
-            ReferentialContainmentRelationshipSet containees = folder.get_Containees();
-            Iterator<?> rIt = containees.iterator();
-            while (rIt.hasNext()) {
-                ReferentialContainmentRelationship rcr = (ReferentialContainmentRelationship) rIt.next();
-                String containmentName = rcr.get_ContainmentName();
-                IndependentObject head = rcr.get_Head();
-                if (head instanceof Document doc && containmentName != null && !containmentName.isBlank()) {
-                    Document current = mapper.resolveCurrentVersion(os, doc);
-                    children.add(mapper.toDocument(collectionPath.resolve(containmentName), containmentName, current));
-                }
-            }
+            FNClient.stream(folder.get_Containees(), ReferentialContainmentRelationship.class)
+                    .forEach(rcr -> {
+                        String containmentName = rcr.get_ContainmentName();
+                        IndependentObject head = rcr.get_Head();
+                        if (head instanceof Document doc && containmentName != null && !containmentName.isBlank()) {
+                            Document current = mapper.resolveCurrentVersion(os, doc);
+                            DavPath docPath = collectionPath.resolve(containmentName);
+                            DavDocument mapped = mapper.toDocument(docPath, containmentName, current);
+                            fnClient.putCachedNode(principal, docPath, mapped);
+                            children.add(mapped);
+                        }
+                    });
 
             children.sort(Comparator.comparing(DavNode::path));
             return children;
@@ -131,10 +142,10 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
 
     @Override
     public DavContentStream openContent(GatewayPrincipal principal, DavPath documentPath) {
-        AuthenticatedScope scope = bridge.openScope(principal);
+        AuthenticatedScope scope = fnClient.openScope(principal);
         try {
             ObjectStore os = scope.objectStore();
-            Document doc = resolveDocumentOrThrow(os, documentPath);
+            Document doc = resolveDocumentByCacheOrPath(principal, os, documentPath);
             Document activeDoc = mapper.resolveReadableDocument(doc);
             ContentTransfer ct = mapper.findFirstContentTransfer(activeDoc);
             if (ct == null) {
@@ -162,7 +173,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
             );
         } catch (RuntimeException e) {
             scope.close();
-            throw FileNetExecutionBridge.mapFileNetException(e);
+            throw FNClient.mapFileNetException(e);
         }
     }
 
@@ -182,9 +193,13 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         String mime = MimeTypeResolver.resolve(contentType, documentPath.name());
         VersioningPolicy policy = versioningPolicy();
 
-        return bridge.execute(principal, os -> {
-            Folder parent = fetchFolderOrConflict(os, documentPath.parent());
-            Optional<Document> existing = findDocumentInFolder(os, parent, documentPath.name());
+        DavDocument saved = fnClient.execute(principal, os -> {
+            Optional<Document> existing = tryFetchCachedDocument(principal, os, documentPath);
+            Id parentId = null;
+            if (existing.isEmpty()) {
+                parentId = resolveFolderIdOrConflict(principal, os, documentPath.parent());
+                existing = findDocumentInFolder(os, parentId, documentPath.name());
+            }
 
             if (existing.isPresent()) {
                 Document doc = mapper.resolveCurrentVersion(os, existing.get());
@@ -228,15 +243,20 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
                     && (contentLength == 0 || heldLockToken != null))
                     ? CheckinType.MINOR_VERSION : CheckinType.MAJOR_VERSION;
             created.checkin(AutoClassify.DO_NOT_AUTO_CLASSIFY, initialCheckin);
-            created.save(RefreshMode.REFRESH);
 
-            ReferentialContainmentRelationship rcr = parent.file(
+            Folder parentRef = Factory.Folder.getInstance(os, null, parentId);
+            ReferentialContainmentRelationship rcr = parentRef.file(
                     created, AutoUniqueName.NOT_AUTO_UNIQUE, documentPath.name(),
                     DefineSecurityParentage.DEFINE_SECURITY_PARENTAGE
             );
-            rcr.save(RefreshMode.NO_REFRESH);
+            UpdatingBatch batch = fnClient.createUpdatingBatch(os, RefreshMode.REFRESH);
+            batch.add(created, null);
+            batch.add(rcr, null);
+            batch.updateBatch();
             return mapper.toDocument(documentPath, documentPath.name(), created);
         });
+        fnClient.putCachedNode(principal, documentPath, saved);
+        return saved;
     }
 
     @Override
@@ -245,17 +265,21 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         if (collectionPath.isRoot()) {
             throw DavException.methodNotAllowed("Root collection already exists");
         }
-        return bridge.execute(principal, os -> {
-            if (tryFetchFolder(os, collectionPath).isPresent()) {
+        DavCollection createdCol = fnClient.execute(principal, os -> {
+            if (tryFetchFolder(os, collectionPath, FNClient.folderNavigationFilter()).isPresent()) {
                 throw DavException.methodNotAllowed("Collection already exists: " + collectionPath);
             }
-            Folder parent = fetchFolderOrConflict(os, collectionPath.parent());
+            Id parentId = resolveFolderIdOrConflict(principal, os, collectionPath.parent());
+            Folder parentRef = Factory.Folder.getInstance(os, null, parentId);
             Folder created = Factory.Folder.createInstance(os, null);
-            created.set_Parent(parent);
+            created.set_Parent(parentRef);
             created.set_FolderName(collectionPath.name());
             created.save(RefreshMode.REFRESH);
+            fnClient.putCachedFolderId(principal, toFileNetPath(collectionPath), created.get_Id());
             return mapper.toCollection(collectionPath, created);
         });
+        fnClient.putCachedNode(principal, collectionPath, createdCol);
+        return createdCol;
     }
 
     @Override
@@ -264,28 +288,34 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         if (path.isRoot()) {
             throw DavException.forbidden("Cannot delete root folder");
         }
-        bridge.execute(principal, os -> {
-            Optional<Folder> folder = tryFetchFolder(os, path);
+        fnClient.execute(principal, os -> {
+            Optional<Folder> folder = tryFetchFolder(os, path, FNClient.folderNavigationFilter());
             if (folder.isPresent()) {
                 folder.get().delete();
                 folder.get().save(RefreshMode.NO_REFRESH);
                 return null;
             }
-            Folder parent = fetchFolderOrThrow(os, path.parent());
-            ReferentialContainmentRelationship rcr = findRcrInFolder(parent, path.name())
+            Id parentId = resolveFolderIdOrThrow(principal, os, path.parent());
+            ReferentialContainmentRelationship rcr = fnClient.findRcr(os, parentId, path.name())
                     .orElseThrow(() -> DavException.notFound("Resource not found: " + path));
             IndependentObject head = rcr.get_Head();
+            UpdatingBatch batch = fnClient.createUpdatingBatch(os, RefreshMode.NO_REFRESH);
             rcr.delete();
-            rcr.save(RefreshMode.NO_REFRESH);
-            if (head instanceof Document doc) {
+            batch.add(rcr, null);
+            if (head instanceof Document headDoc) {
+                Document doc = Factory.Document.fetchInstance(os, headDoc.get_Id(), FNClient.documentDeleteFilter());
                 VersionSeries vs = doc.get_VersionSeries();
                 if (vs != null) {
                     vs.delete();
-                    vs.save(RefreshMode.NO_REFRESH);
+                    batch.add(vs, null);
                 }
+            }
+            if (batch.hasPendingExecute()) {
+                batch.updateBatch();
             }
             return null;
         });
+        fnClient.invalidatePath(path, toFileNetPath(path));
     }
 
     @Override
@@ -294,11 +324,12 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         if (source.equals(destination) || source.isAncestorOf(destination)) {
             throw DavException.forbidden("Cannot copy resource into itself");
         }
-        bridge.execute(principal, os -> {
-            Document srcDoc = resolveDocumentOrThrow(os, source);
-            Folder destParent = fetchFolderOrConflict(os, destination.parent());
+        fnClient.execute(principal, os -> {
+            Document srcDoc = resolveDocumentByCacheOrPath(principal, os, source);
+            Id destParentId = resolveFolderIdOrConflict(principal, os, destination.parent());
+            Folder destParent = Factory.Folder.getInstance(os, null, destParentId);
 
-            Optional<ReferentialContainmentRelationship> existingDest = findRcrInFolder(destParent, destination.name());
+            Optional<ReferentialContainmentRelationship> existingDest = fnClient.findRcr(os, destParentId, destination.name());
             if (existingDest.isPresent()) {
                 if (!overwrite) {
                     throw DavException.preconditionFailed("Destination exists", null);
@@ -330,6 +361,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
             rcr.save(RefreshMode.NO_REFRESH);
             return null;
         });
+        fnClient.invalidatePath(destination, toFileNetPath(destination));
     }
 
     @Override
@@ -338,9 +370,10 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         if (source.isRoot()) {
             throw DavException.forbidden("Cannot move root folder");
         }
-        bridge.execute(principal, os -> {
-            Optional<Folder> srcFolder = tryFetchFolder(os, source);
-            Folder destParent = fetchFolderOrConflict(os, destination.parent());
+        fnClient.execute(principal, os -> {
+            Optional<Folder> srcFolder = tryFetchFolder(os, source, FNClient.folderNavigationFilter());
+            Id destParentId = resolveFolderIdOrConflict(principal, os, destination.parent());
+            Folder destParent = Factory.Folder.getInstance(os, null, destParentId);
             if (srcFolder.isPresent()) {
                 Folder f = srcFolder.get();
                 f.set_Parent(destParent);
@@ -349,42 +382,48 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
                 return null;
             }
 
-            Folder srcParent = fetchFolderOrThrow(os, source.parent());
-            ReferentialContainmentRelationship srcRcr = findRcrInFolder(srcParent, source.name())
+            Id srcParentId = resolveFolderIdOrThrow(principal, os, source.parent());
+            ReferentialContainmentRelationship srcRcr = fnClient.findRcr(os, srcParentId, source.name())
                     .orElseThrow(() -> DavException.notFound("Source not found: " + source));
             IndependentObject head = srcRcr.get_Head();
             if (!(head instanceof IndependentlyPersistableObject persistableHead)) {
                 throw DavException.conflict("Source object cannot be re-filed: " + source);
             }
 
-            Optional<ReferentialContainmentRelationship> existingDest = findRcrInFolder(destParent, destination.name());
+            Optional<ReferentialContainmentRelationship> existingDest = fnClient.findRcr(os, destParentId, destination.name());
+            UpdatingBatch batch = fnClient.createUpdatingBatch(os, RefreshMode.NO_REFRESH);
             if (existingDest.isPresent()) {
                 if (!overwrite) {
                     throw DavException.preconditionFailed("Destination already exists", null);
                 }
                 existingDest.get().delete();
-                existingDest.get().save(RefreshMode.NO_REFRESH);
+                batch.add(existingDest.get(), null);
             }
 
             ReferentialContainmentRelationship newRcr = destParent.file(
                     persistableHead, AutoUniqueName.NOT_AUTO_UNIQUE, destination.name(),
                     DefineSecurityParentage.DEFINE_SECURITY_PARENTAGE
             );
-            newRcr.save(RefreshMode.NO_REFRESH);
+            batch.add(newRcr, null);
             srcRcr.delete();
-            srcRcr.save(RefreshMode.NO_REFRESH);
+            batch.add(srcRcr, null);
+            if (batch.hasPendingExecute()) {
+                batch.updateBatch();
+            }
 
             if (persistableHead instanceof Document doc) {
                 try {
-                    Document refreshed = Factory.Document.fetchInstance(os, doc.get_Id(), null);
+                    Document refreshed = Factory.Document.fetchInstance(os, doc.get_Id(), FNClient.documentTitleFilter());
                     refreshed.getProperties().putValue("DocumentTitle", destination.name());
                     refreshed.save(RefreshMode.NO_REFRESH);
                 } catch (Exception e) {
-                    LOG.debugf("Could not update DocumentTitle on rename to %s: %s", destination.name(), e.getMessage());
+                    LOG.debug("Could not update DocumentTitle on rename to {}: {}", destination.name(), e.getMessage());
                 }
             }
             return null;
         });
+        fnClient.invalidatePath(source, toFileNetPath(source));
+        fnClient.invalidatePath(destination, toFileNetPath(destination));
     }
 
     @Override
@@ -414,7 +453,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
             }
             return results;
         }
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             IndependentObject target = resolveFolderOrDocumentOrThrow(os, path);
             Properties props = target.getProperties();
             Map<DavPropertyName, Integer> results = new LinkedHashMap<>();
@@ -435,7 +474,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
                         results.put(u.name(), 200);
                         dirty = true;
                     } catch (Exception e) {
-                        LOG.warnf("Failed updating FileNet property %s on %s: %s", u.name().localName(), path, e.getMessage());
+                        LOG.warn("Failed updating FileNet property {} on {}: {}", u.name().localName(), path, e.getMessage());
                         results.put(u.name(), 409);
                     }
                 }
@@ -447,6 +486,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
                 } else if (target instanceof Folder folder) {
                     folder.save(RefreshMode.REFRESH);
                 }
+                fnClient.invalidatePath(path, toFileNetPath(path));
             }
             return results;
         });
@@ -469,7 +509,10 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     @Override
     public DavDocument checkout(GatewayPrincipal principal, DavPath documentPath) {
         requireWritable();
-        return bridge.execute(principal, os -> versions.checkout(documentPath, resolveDocumentOrThrow(os, documentPath)));
+        DavDocument updated = fnClient.execute(principal, os ->
+                versions.checkout(documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath)));
+        fnClient.putCachedNode(principal, documentPath, updated);
+        return updated;
     }
 
     @Override
@@ -482,85 +525,170 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     ) {
         requireWritable();
         String mime = MimeTypeResolver.resolve(contentType, documentPath.name());
-        return bridge.execute(principal, os -> versions.updateReservationContent(
-                documentPath, resolveDocumentOrThrow(os, documentPath), content, contentLength, mime
+        DavDocument updated = fnClient.execute(principal, os -> versions.updateReservationContent(
+                documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath), content, contentLength, mime
         ));
+        fnClient.putCachedNode(principal, documentPath, updated);
+        return updated;
     }
 
     @Override
     public DavDocument checkin(GatewayPrincipal principal, DavPath documentPath, boolean majorVersion) {
         requireWritable();
-        return bridge.execute(principal, os -> versions.checkin(documentPath, resolveDocumentOrThrow(os, documentPath), majorVersion));
+        DavDocument updated = fnClient.execute(principal, os ->
+                versions.checkin(documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath), majorVersion));
+        fnClient.putCachedNode(principal, documentPath, updated);
+        return updated;
     }
 
     @Override
     public DavDocument uncheckout(GatewayPrincipal principal, DavPath documentPath) {
         requireWritable();
-        return bridge.execute(principal, os -> versions.uncheckout(documentPath, resolveDocumentOrThrow(os, documentPath)));
+        DavDocument updated = fnClient.execute(principal, os ->
+                versions.uncheckout(documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath)));
+        fnClient.putCachedNode(principal, documentPath, updated);
+        return updated;
     }
 
     @Override
     public DavDocument promoteVersion(GatewayPrincipal principal, DavPath documentPath) {
         requireWritable();
-        return bridge.execute(principal, os -> versions.promoteVersion(os, documentPath, resolveDocumentOrThrow(os, documentPath)));
+        DavDocument updated = fnClient.execute(principal, os ->
+                versions.promoteVersion(os, documentPath, resolveDocumentByCacheOrPath(principal, os, documentPath)));
+        fnClient.putCachedNode(principal, documentPath, updated);
+        return updated;
     }
 
     @Override
     public List<DavVersion> listVersions(GatewayPrincipal principal, DavPath documentPath) {
-        return bridge.execute(principal, os -> versions.listVersions(resolveDocumentOrThrow(os, documentPath)));
+        return fnClient.execute(principal, os -> versions.listVersions(resolveDocumentByCacheOrPath(principal, os, documentPath)));
     }
 
-    private Optional<DavNode> resolveNode(ObjectStore os, DavPath path) {
-        Optional<Folder> folder = tryFetchFolder(os, path);
+    private Optional<DavNode> resolveNode(GatewayPrincipal principal, ObjectStore os, DavPath path) {
+        if (path.isRoot()) {
+            return tryFetchFolder(os, path, null).map(f -> {
+                fnClient.putCachedFolderId(principal, toFileNetPath(path), f.get_Id());
+                return mapper.toCollection(path, f);
+            });
+        }
+        if (looksLikeFileName(path.name()) && fnClient.getCachedFolderId(principal, toFileNetPath(path)).isEmpty()) {
+            Optional<Id> parentId = tryResolveFolderId(principal, os, path.parent());
+            if (parentId.isPresent()) {
+                Optional<Document> doc = findDocumentInFolder(os, parentId.get(), path.name());
+                if (doc.isPresent()) {
+                    return Optional.of(mapper.toDocument(path, path.name(), doc.get()));
+                }
+            }
+            return tryFetchFolder(os, path, null).map(f -> {
+                fnClient.putCachedFolderId(principal, toFileNetPath(path), f.get_Id());
+                return mapper.toCollection(path, f);
+            });
+        }
+        Optional<Folder> folder = tryFetchFolder(os, path, null);
         if (folder.isPresent()) {
+            fnClient.putCachedFolderId(principal, toFileNetPath(path), folder.get().get_Id());
             return Optional.of(mapper.toCollection(path, folder.get()));
         }
-        if (path.isRoot()) {
+        Optional<Id> parentId = tryResolveFolderId(principal, os, path.parent());
+        if (parentId.isEmpty()) {
             return Optional.empty();
         }
-        Optional<Folder> parent = tryFetchFolder(os, path.parent());
-        if (parent.isEmpty()) {
-            return Optional.empty();
-        }
-        return findDocumentInFolder(os, parent.get(), path.name())
+        return findDocumentInFolder(os, parentId.get(), path.name())
                 .map(doc -> mapper.toDocument(path, path.name(), doc));
     }
 
     IndependentObject resolveFolderOrDocumentOrThrow(ObjectStore os, DavPath path) {
-        Optional<Folder> folder = tryFetchFolder(os, path);
+        Optional<Folder> folder = tryFetchFolder(os, path, null);
         return folder.isPresent() ? folder.get() : resolveDocumentOrThrow(os, path);
+    }
+
+    private Document resolveDocumentByCacheOrPath(GatewayPrincipal principal, ObjectStore os, DavPath path) {
+        if (path.isRoot()) {
+            throw DavException.methodNotAllowed("Root path is a collection, not a document");
+        }
+        Optional<Document> cachedDoc = tryFetchCachedDocument(principal, os, path);
+        if (cachedDoc.isPresent()) {
+            return cachedDoc.get();
+        }
+        Id parentId = resolveFolderIdOrThrow(principal, os, path.parent());
+        return findDocumentInFolder(os, parentId, path.name())
+                .orElseThrow(() -> DavException.notFound("Document not found: " + path));
+    }
+
+    private Optional<Document> tryFetchCachedDocument(GatewayPrincipal principal, ObjectStore os, DavPath path) {
+        Optional<DavNode> cached = fnClient.getCachedNode(principal, path);
+        if (cached.isPresent() && cached.get() instanceof DavDocument docNode
+                && docNode.id() != null && !docNode.id().isBlank()) {
+            try {
+                Document doc = Factory.Document.fetchInstance(os, new Id(docNode.id()), null);
+                return Optional.of(mapper.resolveCurrentVersion(os, doc));
+            } catch (RuntimeException e) {
+                if (FNClient.isNotFound(e)) {
+                    fnClient.invalidatePath(path, toFileNetPath(path));
+                    return Optional.empty();
+                }
+                throw FNClient.mapFileNetException(e);
+            }
+        }
+        return Optional.empty();
     }
 
     private Document resolveDocumentOrThrow(ObjectStore os, DavPath path) {
         if (path.isRoot()) {
             throw DavException.methodNotAllowed("Root path is a collection, not a document");
         }
-        Folder parent = fetchFolderOrThrow(os, path.parent());
-        return findDocumentInFolder(os, parent, path.name())
+        Folder parent = fetchFolderForNavigationOrThrow(os, path.parent());
+        return findDocumentInFolder(os, parent.get_Id(), path.name())
                 .orElseThrow(() -> DavException.notFound("Document not found: " + path));
     }
 
+    private Optional<Id> tryResolveFolderId(GatewayPrincipal principal, ObjectStore os, DavPath path) {
+        String fnPath = toFileNetPath(path);
+        Optional<Id> cached = fnClient.getCachedFolderId(principal, fnPath);
+        if (cached.isPresent()) {
+            return cached;
+        }
+        Optional<Folder> folder = tryFetchFolder(os, path, FNClient.folderNavigationFilter());
+        if (folder.isPresent()) {
+            Id id = folder.get().get_Id();
+            fnClient.putCachedFolderId(principal, fnPath, id);
+            return Optional.of(id);
+        }
+        return Optional.empty();
+    }
+
+    private Id resolveFolderIdOrThrow(GatewayPrincipal principal, ObjectStore os, DavPath path) {
+        return tryResolveFolderId(principal, os, path)
+                .orElseThrow(() -> DavException.notFound("Collection not found: " + path));
+    }
+
+    private Id resolveFolderIdOrConflict(GatewayPrincipal principal, ObjectStore os, DavPath path) {
+        return tryResolveFolderId(principal, os, path)
+                .orElseThrow(() -> DavException.conflict("Parent collection does not exist: " + path));
+    }
+
     private Folder fetchFolderOrThrow(ObjectStore os, DavPath path) {
-        return tryFetchFolder(os, path).orElseThrow(() -> DavException.notFound("Collection not found: " + path));
+        return tryFetchFolder(os, path, null).orElseThrow(() -> DavException.notFound("Collection not found: " + path));
     }
 
-    private Folder fetchFolderOrConflict(ObjectStore os, DavPath path) {
-        return tryFetchFolder(os, path).orElseThrow(() -> DavException.conflict("Parent collection does not exist: " + path));
+    private Folder fetchFolderForNavigationOrThrow(ObjectStore os, DavPath path) {
+        return tryFetchFolder(os, path, FNClient.folderNavigationFilter())
+                .orElseThrow(() -> DavException.notFound("Collection not found: " + path));
     }
 
-    private Optional<Folder> tryFetchFolder(ObjectStore os, DavPath path) {
+    private Optional<Folder> tryFetchFolder(ObjectStore os, DavPath path, PropertyFilter filter) {
         try {
-            return Optional.of(Factory.Folder.fetchInstance(os, toFileNetPath(path), null));
+            return Optional.of(Factory.Folder.fetchInstance(os, toFileNetPath(path), filter));
         } catch (RuntimeException e) {
-            if (FileNetExecutionBridge.isNotFound(e)) {
+            if (FNClient.isNotFound(e)) {
                 return Optional.empty();
             }
-            throw FileNetExecutionBridge.mapFileNetException(e);
+            throw FNClient.mapFileNetException(e);
         }
     }
 
-    private Optional<Document> findDocumentInFolder(ObjectStore os, Folder parent, String containmentName) {
-        return findRcrInFolder(parent, containmentName)
+    private Optional<Document> findDocumentInFolder(ObjectStore os, Id parentFolderId, String containmentName) {
+        return fnClient.findRcr(os, parentFolderId, containmentName)
                 .map(ReferentialContainmentRelationship::get_Head)
                 .filter(Document.class::isInstance)
                 .map(Document.class::cast)
@@ -568,16 +696,12 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
                 .map(doc -> mapper.resolveCurrentVersion(os, doc));
     }
 
-    private Optional<ReferentialContainmentRelationship> findRcrInFolder(Folder parent, String containmentName) {
-        ReferentialContainmentRelationshipSet set = parent.get_Containees();
-        Iterator<?> it = set.iterator();
-        while (it.hasNext()) {
-            ReferentialContainmentRelationship rcr = (ReferentialContainmentRelationship) it.next();
-            if (containmentName.equals(rcr.get_ContainmentName())) {
-                return Optional.of(rcr);
-            }
+    private static boolean looksLikeFileName(String name) {
+        if (name == null) {
+            return false;
         }
-        return Optional.empty();
+        int dot = name.lastIndexOf('.');
+        return dot > 0 && dot < name.length() - 1 && (name.length() - dot - 1) <= 8;
     }
 
     private String toFileNetPath(DavPath davPath) {
@@ -591,7 +715,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
 
     private void requireWritable() {
         if (isReadOnly()) {
-            throw DavException.forbidden("FileNet environment [" + bridge.environmentConfig().environment() + "] is read-only");
+            throw DavException.forbidden("FileNet environment [" + fnClient.environmentConfig().environment() + "] is read-only");
         }
     }
 }

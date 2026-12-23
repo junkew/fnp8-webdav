@@ -7,7 +7,8 @@ import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.WopiConfig;
 import nl.ecm.gateway.observability.GatewayWireTapFilter;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Pure Vert.x route registrar for the WOPI Host module ({@code /wopi/*}), delegating execution to
@@ -16,7 +17,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class WopiRouterRegistrar {
 
-    private static final Logger LOG = Logger.getLogger(WopiRouterRegistrar.class);
+    private static final Logger LOG = LoggerFactory.getLogger(WopiRouterRegistrar.class);
 
     @Inject
     WopiConfig wopiConfig;
@@ -60,7 +61,7 @@ public class WopiRouterRegistrar {
         router.route(HttpMethod.POST, "/wopi/files/:fileId/contents").order(-50).handler(fileHandler::putFile);
         router.route(HttpMethod.POST, "/wopi/files/:fileId").order(-50).handler(fileHandler::lockOperation);
 
-        LOG.infof("WOPI Host Router initialized (collabora=%s, hostUrl=%s, auth=%s, checkpointInterval=%ds)",
+        LOG.info("WOPI Host Router initialized (collabora={}, hostUrl={}, auth={}, checkpointInterval={}s)",
                 wopiConfig.collaboraUrl(), wopiConfig.hostUrl(), wopiConfig.authMode(), wopiConfig.minorCheckpointIntervalSeconds());
     }
 }

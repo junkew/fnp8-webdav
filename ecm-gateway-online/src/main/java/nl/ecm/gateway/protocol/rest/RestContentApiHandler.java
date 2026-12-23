@@ -11,7 +11,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import io.quarkus.runtime.LaunchMode;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
@@ -19,6 +18,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.backend.filenet.FileNetCbrOpenSearchSetup;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
 import nl.ecm.gateway.core.domain.DavDocument;
@@ -115,7 +115,7 @@ public class RestContentApiHandler {
                 .put("oidcConfigured", oidcClient.isConfigured())
                 .put("principal", principalJson);
 
-        if (LaunchMode.current() != LaunchMode.NORMAL) {
+        if (!RuntimeMode.current().isProduction()) {
             JsonArray personas = new JsonArray();
             for (WopiIdentityResolver.DevPersona p : identityResolver.devPersonas().values()) {
                 personas.add(new JsonObject()
@@ -206,7 +206,7 @@ public class RestContentApiHandler {
         if (analyzers.isEmpty()) {
             analyzers = List.of("dutch", "english", "simple");
         }
-        boolean isProd = LaunchMode.current() == LaunchMode.NORMAL;
+        boolean isProd = RuntimeMode.current().isProduction();
         FileNetCbrOpenSearchSetup.CbrSetupRequest req = new FileNetCbrOpenSearchSetup.CbrSetupRequest(
                 body.getString("clusterDisplayName", "OpenSearch-Cluster"),
                 nodes,

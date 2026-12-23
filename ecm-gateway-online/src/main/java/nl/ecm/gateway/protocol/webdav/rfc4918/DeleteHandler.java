@@ -39,7 +39,7 @@ public class DeleteHandler implements WebDavMethodHandler {
         ctx.repository().delete(ctx.principal(), ctx.path());
         tokens.forEach(t -> lockManager.unlock(ctx.path(), t));
         if (OfficeTempFileClassifier.isOfficeTempOrLockFile(ctx.path())) {
-            ctx.routingContext().put(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
+            ctx.putAttribute(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
         }
         ctx.sendStatus(204);
     }

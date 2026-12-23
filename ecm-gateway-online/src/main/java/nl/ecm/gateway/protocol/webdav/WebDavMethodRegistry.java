@@ -16,7 +16,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.port.DavRepository;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Dynamically discovers all {@link WebDavMethodHandler} and {@link DavCapabilityProvider} CDI beans.
@@ -24,7 +25,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class WebDavMethodRegistry {
 
-    private static final Logger LOG = Logger.getLogger(WebDavMethodRegistry.class);
+    private static final Logger LOG = LoggerFactory.getLogger(WebDavMethodRegistry.class);
 
     @Inject
     Instance<WebDavMethodHandler> discoveredHandlers;
@@ -44,7 +45,7 @@ public class WebDavMethodRegistry {
         for (WebDavMethodHandler h : sorted) {
             handlers.put(h.method(), h);
         }
-        LOG.infof("Registered %d WebDAV method handlers: %s",
+        LOG.info("Registered {} WebDAV method handlers: {}",
                 handlers.size(), handlers.keySet().stream().map(HttpMethod::name).toList());
     }
 

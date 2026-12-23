@@ -32,7 +32,8 @@ import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Indexes ECM folders and documents (including IBM FileNet P8 5.7 native {@code AccessPermission}
@@ -43,7 +44,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class EcmOpenSearchIndexer {
 
-    private static final Logger LOG = Logger.getLogger(EcmOpenSearchIndexer.class);
+    private static final Logger LOG = LoggerFactory.getLogger(EcmOpenSearchIndexer.class);
     private static final int MAX_REINDEX_NODES = 50_000;
 
     @Inject
@@ -120,7 +121,7 @@ public class EcmOpenSearchIndexer {
                     }
                 } catch (Exception e) {
                     errors++;
-                    LOG.warnf("Failed indexing %s into OpenSearch: %s", current, e.getMessage());
+                    LOG.warn("Failed indexing {} into OpenSearch: {}", current, e.getMessage());
                 }
             }
 
@@ -133,14 +134,14 @@ public class EcmOpenSearchIndexer {
                     }
                 } catch (Exception e) {
                     errors++;
-                    LOG.warnf("Failed listing children of %s during OpenSearch reindex: %s", current, e.getMessage());
+                    LOG.warn("Failed listing children of {} during OpenSearch reindex: {}", current, e.getMessage());
                 }
             }
         }
 
         openSearch.refreshIndex();
         long durationMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
-        LOG.infof("OpenSearch reindex complete (backend=%s, root=%s, index=%s, folders=%d, documents=%d, errors=%d, ms=%d)",
+        LOG.info("OpenSearch reindex complete (backend={}, root={}, index={}, folders={}, documents={}, errors={}, ms={})",
                 repo.backendName(), root.value(), openSearch.indexName(), foldersIndexed, documentsIndexed, errors, durationMs);
 
         return new JsonObject()
@@ -169,7 +170,7 @@ public class EcmOpenSearchIndexer {
                     indexSingleNode(principal, repo, findNativeAclPort(repo.backendName()), node.get());
                 }
             } catch (Exception e) {
-                LOG.debugf("Async OpenSearch index skipped for %s: %s", path, e.getMessage());
+                LOG.debug("Async OpenSearch index skipped for {}: {}", path, e.getMessage());
             }
         });
     }
@@ -192,7 +193,7 @@ public class EcmOpenSearchIndexer {
             try {
                 reindexTree(principal, rootPath);
             } catch (Exception e) {
-                LOG.debugf("Async OpenSearch subtree index skipped for %s: %s", rootPath, e.getMessage());
+                LOG.debug("Async OpenSearch subtree index skipped for {}: {}", rootPath, e.getMessage());
             }
         });
     }
@@ -214,7 +215,7 @@ public class EcmOpenSearchIndexer {
                     reindexTree(principal, destination);
                 }
             } catch (Exception e) {
-                LOG.debugf("Async OpenSearch move sync skipped (%s -> %s): %s", source, destination, e.getMessage());
+                LOG.debug("Async OpenSearch move sync skipped ({} -> {}): {}", source, destination, e.getMessage());
             }
         });
     }
@@ -254,7 +255,7 @@ public class EcmOpenSearchIndexer {
                     classifyGrantee(grantee, granteeType, isDeny, allowedPrincipals, allowedGroups, deniedPrincipals);
                 }
             } catch (Exception e) {
-                LOG.debugf("Could not inspect native FileNet ACL for %s: %s", node.path(), e.getMessage());
+                LOG.debug("Could not inspect native FileNet ACL for {}: {}", node.path(), e.getMessage());
             }
         }
 
@@ -299,7 +300,7 @@ public class EcmOpenSearchIndexer {
                         doc.displayName(), doc.contentType(), stream.stream(), cap
                 );
             } catch (Exception e) {
-                LOG.debugf("Skipped text extraction for %s: %s", node.path(), e.getMessage());
+                LOG.debug("Skipped text extraction for {}: {}", node.path(), e.getMessage());
             }
         }
 

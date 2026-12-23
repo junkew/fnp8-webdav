@@ -33,7 +33,8 @@ import nl.ecm.gateway.security.SecurityAlertEmitter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
 import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
 import nl.ecm.gateway.security.oidc.OidcSessionStore;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Handles the WOPI browser launcher ({@code /wopi/ui}), folder policy management ({@code /wopi/folder/policy}),
@@ -43,7 +44,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class WopiUiHandler {
 
-    private static final Logger LOG = Logger.getLogger(WopiUiHandler.class);
+    private static final Logger LOG = LoggerFactory.getLogger(WopiUiHandler.class);
 
     @Inject
     WopiConfig wopiConfig;
@@ -125,7 +126,7 @@ public class WopiUiHandler {
             } catch (DavException e) {
                 WopiFileHandler.sendText(ctx, e.statusCode(), e.getMessage());
             } catch (Exception e) {
-                LOG.errorf(e, "Failed rendering /wopi/ui for folder %s", requestedPath);
+                LOG.error("Failed rendering /wopi/ui for folder {}", requestedPath, e);
                 WopiFileHandler.sendText(ctx, 500, "Failed listing folder: " + e.getMessage());
             }
         });
@@ -202,7 +203,7 @@ public class WopiUiHandler {
                         .put("ok", false)
                         .put("error", e.getMessage()));
             } catch (Exception e) {
-                LOG.errorf(e, "Failed updating folder policy");
+                LOG.error("Failed updating folder policy", e);
                 WopiFileHandler.sendJson(ctx, 500, new JsonObject()
                         .put("ok", false)
                         .put("error", "Opslaan van mapregels mislukt: " + e.getMessage()));
@@ -283,7 +284,7 @@ public class WopiUiHandler {
                         .put("status", e.statusCode())
                         .put("error", e.getMessage()));
             } catch (Exception e) {
-                LOG.errorf(e, "Failed creating item from /wopi/ui");
+                LOG.error("Failed creating item from /wopi/ui", e);
                 WopiFileHandler.sendJson(ctx, 500, new JsonObject()
                         .put("ok", false)
                         .put("error", "Aanmaken mislukt: " + e.getMessage()));
@@ -322,7 +323,7 @@ public class WopiUiHandler {
             } catch (DavException e) {
                 WopiFileHandler.sendText(ctx, e.statusCode(), e.getMessage());
             } catch (Exception e) {
-                LOG.errorf(e, "Failed launching Collabora editor for fileId=%s", fileId);
+                LOG.error("Failed launching Collabora editor for fileId={}", fileId, e);
                 WopiFileHandler.sendText(ctx, 500, "Failed opening document: " + e.getMessage());
             }
         });

@@ -42,7 +42,8 @@ import nl.ecm.gateway.core.state.DepartmentScope;
 import nl.ecm.gateway.core.state.UserFavorite;
 import nl.ecm.gateway.core.state.UserSubscription;
 import nl.ecm.gateway.security.ContentDownloadRateLimiter;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * REST/JSON v1 handlers for configurable RBAC Roles, Capabilities, Node ACLs, Effective Permission
@@ -51,7 +52,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class RestRbacAdminApiHandler {
 
-    private static final Logger LOG = Logger.getLogger(RestRbacAdminApiHandler.class);
+    private static final Logger LOG = LoggerFactory.getLogger(RestRbacAdminApiHandler.class);
     private static final Set<String> CENTRAL_ADMIN_TOKENS = Set.of(
             "p8admin", "p8admins", "ecm-admins", "ecm_admins", "ecm-admin", "ecm_admin", "role_admin", "admin"
     );
@@ -1855,7 +1856,7 @@ public class RestRbacAdminApiHandler {
                 afterState
         );
         stateRegistry.active().appendAclAudit(entry);
-        LOG.infof("ACL_AUDIT action=%s actor=%s auth=%s path=%s scope=%s reason=%s summary=%s",
+        LOG.info("ACL_AUDIT action={} actor={} auth={} path={} scope={} reason={} summary={}",
                 entry.action(), entry.actor(), entry.authMode(), entry.path(),
                 entry.scopeId(), entry.reason(), entry.summary());
     }

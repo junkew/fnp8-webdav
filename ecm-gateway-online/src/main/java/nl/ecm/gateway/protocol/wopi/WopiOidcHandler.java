@@ -15,7 +15,8 @@ import nl.ecm.gateway.security.TransportSecurityFilter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
 import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
 import nl.ecm.gateway.security.oidc.OidcSessionStore;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Handles the WOPI browser OIDC Authorization Code Flow endpoints ({@code /wopi/oidc/login},
@@ -24,7 +25,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class WopiOidcHandler {
 
-    private static final Logger LOG = Logger.getLogger(WopiOidcHandler.class);
+    private static final Logger LOG = LoggerFactory.getLogger(WopiOidcHandler.class);
     private static final String RETURN_TO_COOKIE = "FNP8_OIDC_RETURN";
 
     @Inject
@@ -65,7 +66,7 @@ public class WopiOidcHandler {
                         .putHeader("Location", redirectUrl)
                         .end();
             } catch (Exception e) {
-                LOG.errorf(e, "Failed starting OIDC login");
+                LOG.error("Failed starting OIDC login", e);
                 WopiFileHandler.sendText(ctx, 502, "Cannot reach OIDC provider: " + e.getMessage());
             }
         });
@@ -114,7 +115,7 @@ public class WopiOidcHandler {
                         .putHeader("Location", targetLocation)
                         .end();
             } catch (Exception e) {
-                LOG.errorf(e, "OIDC callback failed");
+                LOG.error("OIDC callback failed", e);
                 WopiFileHandler.sendText(ctx, 401, "OIDC callback failed: " + e.getMessage());
             }
         });

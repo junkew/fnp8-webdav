@@ -8,7 +8,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * CDI Plugin Registry selecting the active {@link AppStateStore} ({@code filesystem} for fast local
@@ -17,7 +18,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class AppStateStoreRegistry {
 
-    private static final Logger LOG = Logger.getLogger(AppStateStoreRegistry.class);
+    private static final Logger LOG = LoggerFactory.getLogger(AppStateStoreRegistry.class);
 
     @Inject
     GatewayConfig config;
@@ -59,7 +60,7 @@ public class AppStateStoreRegistry {
                             built.put(alias.toLowerCase(Locale.ROOT), store);
                         }
                     }
-                    LOG.infof("AppStateStoreRegistry discovered state backends=%s", built.keySet());
+                    LOG.info("AppStateStoreRegistry discovered state backends={}", built.keySet());
                     indexed = built;
                     map = built;
                 }

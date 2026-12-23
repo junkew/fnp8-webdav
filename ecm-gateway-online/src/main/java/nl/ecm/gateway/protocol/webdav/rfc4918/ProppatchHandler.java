@@ -50,7 +50,7 @@ public class ProppatchHandler implements WebDavMethodHandler {
 
         if (win32Only) {
             // Ephemeral Windows Win32 timestamps/attributes never alter ECM search index content or metadata.
-            ctx.routingContext().put(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
+            ctx.putAttribute(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
 
             // Fast path for FileNet when the client already holds an active lock on the file (e.g. Windows
             // MiniRedir's 2x PROPPATCH per uploaded file): FileNet does not persist Win32 dead properties,

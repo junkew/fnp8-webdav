@@ -29,7 +29,8 @@ import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Lightweight Backend-for-Frontend (BFF) proxy in {@code ecm-admin-portal} that forwards
@@ -41,7 +42,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class PortalGatewayProxy {
 
-    private static final Logger LOG = Logger.getLogger(PortalGatewayProxy.class);
+    private static final Logger LOG = LoggerFactory.getLogger(PortalGatewayProxy.class);
     private static final int STREAM_CHUNK_SIZE = 64 * 1024;
     private static final int IN_MEMORY_REQ_THRESHOLD = 1024 * 1024;
     private static final Set<String> FORWARDED_REQ_HEADERS = Set.of(
@@ -102,7 +103,7 @@ public class PortalGatewayProxy {
 
         router.route("/api/v1/*").order(20).handler(this::proxyToGateway);
 
-        LOG.infof("ECM Admin Portal BFF initialized (forwarding /api/v1/* -> %s)", normalizedGatewayUrl());
+        LOG.info("ECM Admin Portal BFF initialized (forwarding /api/v1/* -> {})", normalizedGatewayUrl());
     }
 
     public String normalizedGatewayUrl() {
@@ -225,7 +226,7 @@ public class PortalGatewayProxy {
             String detail = e.getMessage() != null && !e.getMessage().isBlank()
                     ? e.getClass().getSimpleName() + ": " + e.getMessage()
                     : e.getClass().getSimpleName();
-            LOG.warnf("Portal proxy could not reach gateway at %s: %s", normalizedGatewayUrl(), detail);
+            LOG.warn("Portal proxy could not reach gateway at {}: {}", normalizedGatewayUrl(), detail);
             sendGatewayError(ctx, 502,
                     "Kan ECM Gateway niet bereiken op " + normalizedGatewayUrl()
                             + ". Start ecm-gateway-online eerst over HTTPS (poort 8443). (" + detail + ")");
@@ -296,7 +297,7 @@ public class PortalGatewayProxy {
         }
         Path path = Path.of(trustStoreFile.get().trim());
         if (!Files.isRegularFile(path)) {
-            LOG.warnf("Configured portal.trust-store-file not found at %s; using JVM default truststore", path);
+            LOG.warn("Configured portal.trust-store-file not found at {}; using JVM default truststore", path);
             return Optional.empty();
         }
         try (InputStream in = Files.newInputStream(path)) {
@@ -306,7 +307,7 @@ public class PortalGatewayProxy {
             tmf.init(ks);
             SSLContext sc = SSLContext.getInstance("TLS");
             sc.init(null, tmf.getTrustManagers(), null);
-            LOG.infof("Loaded verified TLS truststore for gateway proxy from %s", path);
+            LOG.info("Loaded verified TLS truststore for gateway proxy from {}", path);
             return Optional.of(sc);
         } catch (Exception e) {
             throw new IllegalStateException("Failed loading portal TLS truststore " + path + ": " + e.getMessage(), e);

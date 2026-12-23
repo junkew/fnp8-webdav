@@ -23,7 +23,8 @@ import nl.ecm.gateway.core.port.NodeWritePolicy;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.core.state.StagedTempFile;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Plugin Registry (Open/Closed Principle) discovering all {@link DavRepository},
@@ -37,7 +38,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class RepositoryRegistry {
 
-    private static final Logger LOG = Logger.getLogger(RepositoryRegistry.class);
+    private static final Logger LOG = LoggerFactory.getLogger(RepositoryRegistry.class);
 
     @Inject
     GatewayConfig config;
@@ -98,7 +99,7 @@ public class RepositoryRegistry {
         for (DocumentMetadataValidator validator : discoveredMetadataValidators) {
             validatorsByBackend.put(validator.backendName().toLowerCase(Locale.ROOT), validator);
         }
-        LOG.infof("RepositoryRegistry discovered backends=%s, visibilityPolicies=%d, writePolicies=%d, namingRules=%d, metadataEnrichers=%d, metadataValidators=%s",
+        LOG.info("RepositoryRegistry discovered backends={}, visibilityPolicies={}, writePolicies={}, namingRules={}, metadataEnrichers={}, metadataValidators={}",
                 byNameOrAlias.keySet(), visibilityPolicies.size(), writePolicies.size(),
                 namingRules.size(), metadataEnrichers.size(), validatorsByBackend.keySet());
     }

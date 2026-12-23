@@ -20,7 +20,8 @@ import java.util.function.Supplier;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.context.ApplicationScoped;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Cryptographic RS256/RS384/RS512 JWT verifier backed by remote OIDC JWKS public keys.
@@ -31,7 +32,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class JwksJwtVerifier {
 
-    private static final Logger LOG = Logger.getLogger(JwksJwtVerifier.class);
+    private static final Logger LOG = LoggerFactory.getLogger(JwksJwtVerifier.class);
 
     private final Map<String, PublicKey> keysByKid = new ConcurrentHashMap<>();
 
@@ -69,14 +70,14 @@ public class JwksJwtVerifier {
                 default -> null;
             };
             if (jcaAlg == null) {
-                LOG.warnf("Rejected JWT with unsupported alg='%s'", alg);
+                LOG.warn("Rejected JWT with unsupported alg='{}'", alg);
                 return Optional.empty();
             }
 
             String kid = header.getString("kid");
             PublicKey key = resolveKey(kid, jwksUriSupplier, httpClient);
             if (key == null) {
-                LOG.warnf("No matching JWKS RSA public key found for kid=%s", kid);
+                LOG.warn("No matching JWKS RSA public key found for kid={}", kid);
                 return Optional.empty();
             }
 
@@ -98,14 +99,14 @@ public class JwksJwtVerifier {
                 String normExpected = stripTrailingSlash(expectedIssuer.trim());
                 String normActual = stripTrailingSlash(claims.getString("iss", ""));
                 if (!normExpected.equals(normActual)) {
-                    LOG.warnf("JWT issuer mismatch: expected=%s actual=%s", normExpected, normActual);
+                    LOG.warn("JWT issuer mismatch: expected={} actual={}", normExpected, normActual);
                     return Optional.empty();
                 }
             }
 
             return Optional.of(claims);
         } catch (Exception e) {
-            LOG.warnf("JWT verification error: %s", e.getMessage());
+            LOG.warn("JWT verification error: {}", e.getMessage());
             return Optional.empty();
         }
     }
@@ -158,10 +159,10 @@ public class JwksJwtVerifier {
                     keysByKid.put(kid, kf.generatePublic(new RSAPublicKeySpec(mod, exp)));
                     loaded++;
                 }
-                LOG.infof("Loaded %d RSA public key(s) from JWKS (%s)", loaded, jwksUri);
+                LOG.info("Loaded {} RSA public key(s) from JWKS ({})", loaded, jwksUri);
             }
         } catch (Exception e) {
-            LOG.warnf("Could not refresh JWKS from %s: %s", jwksUri, e.getMessage());
+            LOG.warn("Could not refresh JWKS from {}: {}", jwksUri, e.getMessage());
         }
     }
 

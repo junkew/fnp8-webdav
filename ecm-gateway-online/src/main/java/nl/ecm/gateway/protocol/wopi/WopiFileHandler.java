@@ -26,7 +26,8 @@ import nl.ecm.gateway.core.service.VirtualThreadExecutor;
 import nl.ecm.gateway.protocol.http.TempFileUploadStreamer;
 import nl.ecm.gateway.security.ContentDownloadRateLimiter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Handles the core WOPI Host REST protocol endpoints: {@code CheckFileInfo}, {@code GetFile},
@@ -36,7 +37,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class WopiFileHandler {
 
-    private static final Logger LOG = Logger.getLogger(WopiFileHandler.class);
+    private static final Logger LOG = LoggerFactory.getLogger(WopiFileHandler.class);
     private static final int STREAM_CHUNK = 64 * 1024;
 
     @Inject
@@ -105,7 +106,7 @@ public class WopiFileHandler {
             } catch (DavException e) {
                 sendText(ctx, e.statusCode(), e.getMessage());
             } catch (Exception e) {
-                LOG.errorf(e, "WOPI CheckFileInfo failed for %s", fileId);
+                LOG.error("WOPI CheckFileInfo failed for {}", fileId, e);
                 sendText(ctx, 500, e.getMessage());
             }
         });
@@ -148,7 +149,7 @@ public class WopiFileHandler {
             } catch (DavException e) {
                 sendText(ctx, e.statusCode(), e.getMessage());
             } catch (Exception e) {
-                LOG.errorf(e, "WOPI GetFile failed for %s", fileId);
+                LOG.error("WOPI GetFile failed for {}", fileId, e);
                 sendText(ctx, 500, e.getMessage());
             }
         });
@@ -221,7 +222,7 @@ public class WopiFileHandler {
             } catch (DavException e) {
                 sendText(ctx, e.statusCode(), e.getMessage());
             } catch (Exception e) {
-                LOG.errorf(e, "WOPI PutFile failed for %s", fileId);
+                LOG.error("WOPI PutFile failed for {}", fileId, e);
                 sendText(ctx, 500, e.getMessage());
             } finally {
                 TempFileUploadStreamer.deleteQuietly(tempFile);
@@ -285,7 +286,7 @@ public class WopiFileHandler {
             } catch (DavException e) {
                 sendText(ctx, e.statusCode(), e.getMessage());
             } catch (Exception e) {
-                LOG.errorf(e, "WOPI %s failed for %s", op, fileId);
+                LOG.error("WOPI {} failed for {}", op, fileId, e);
                 sendText(ctx, 500, e.getMessage());
             }
         });

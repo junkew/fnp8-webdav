@@ -46,7 +46,8 @@ import nl.ecm.gateway.core.rbac.EcmCapability;
 import nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Native IBM FileNet P8 5.7 CPE ACL adapter translating Gateway RBAC {@link NodeAcl} assignments
@@ -56,10 +57,10 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class FileNetAclAdapter implements NativeAclSyncPort {
 
-    private static final Logger LOG = Logger.getLogger(FileNetAclAdapter.class);
+    private static final Logger LOG = LoggerFactory.getLogger(FileNetAclAdapter.class);
 
     @Inject
-    FileNetExecutionBridge bridge;
+    FNClient fnClient;
 
     @Inject
     FileNetDavRepository fileNetRepo;
@@ -71,7 +72,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
 
     @Override
     public JsonObject inspectNativeAcl(GatewayPrincipal principal, DavPath path) {
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
             return buildInspectionPayload(obj, path.value());
         });
@@ -85,7 +86,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             boolean inheritParentPermissions,
             List<NativePermissionEntry> directEntries
     ) {
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
             boolean isFolder = obj instanceof Folder;
             AccessPermissionList existing = extractPermissions(obj);
@@ -155,7 +156,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             boolean recursive,
             boolean dryRun
     ) {
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             Folder rootFolder = Factory.Folder.fetchInstance(os, folderPath.value(), null);
             List<Folder> foldersToProcess = new ArrayList<>();
             foldersToProcess.add(rootFolder);
@@ -276,7 +277,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
     @Override
     public JsonObject scanSubtreeNativeAcls(GatewayPrincipal principal, DavPath rootPath, int maxFolders) {
         int cap = Math.max(1, Math.min(maxFolders <= 0 ? 500 : maxFolders, 2000));
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             PropertyFilter pf = new PropertyFilter();
             pf.setMaxRecursion(2);
             pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.ID, null));
@@ -399,7 +400,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             rolesById.put(r.roleId(), r);
         }
 
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
             boolean isFolder = obj instanceof Folder;
             AccessPermissionList existing = extractPermissions(obj);
@@ -495,7 +496,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
         int maxResults = Math.max(1, Math.min(limit, 200));
         String pattern = query == null ? "" : query.trim();
         try {
-            return bridge.execute(principal, os -> {
+            return fnClient.execute(principal, os -> {
                 EntireNetwork network = Factory.EntireNetwork.fetchInstance(os.getConnection(), null);
                 Realm realm = network.get_MyRealm();
                 if (realm == null) {
@@ -537,7 +538,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 return out;
             });
         } catch (Exception e) {
-            LOG.warnf("FileNet realm group lookup failed (pattern='%s'): %s", pattern, e.getMessage());
+            LOG.warn("FileNet realm group lookup failed (pattern='{}'): {}", pattern, e.getMessage());
             return List.of();
         }
     }
@@ -547,7 +548,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
         int maxResults = Math.max(1, Math.min(limit, 200));
         String pattern = query == null ? "" : query.trim();
         try {
-            return bridge.execute(principal, os -> {
+            return fnClient.execute(principal, os -> {
                 EntireNetwork network = Factory.EntireNetwork.fetchInstance(os.getConnection(), null);
                 Realm realm = network.get_MyRealm();
                 if (realm == null) {
@@ -591,7 +592,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 return out;
             });
         } catch (Exception e) {
-            LOG.warnf("FileNet realm user lookup failed (pattern='%s'): %s", pattern, e.getMessage());
+            LOG.warn("FileNet realm user lookup failed (pattern='{}'): {}", pattern, e.getMessage());
             return List.of();
         }
     }
@@ -603,7 +604,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
         }
         String target = userName.trim();
         try {
-            return bridge.execute(principal, os -> {
+            return fnClient.execute(principal, os -> {
                 PropertyFilter pf = new PropertyFilter();
                 pf.setMaxRecursion(2);
                 pf.addIncludeProperty(new FilterElement(null, null, Boolean.TRUE, PropertyNames.SHORT_NAME, null));
@@ -656,7 +657,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 return List.copyOf(groups);
             });
         } catch (Exception e) {
-            LOG.warnf("FileNet user group-membership lookup failed (user='%s'): %s", target, e.getMessage());
+            LOG.warn("FileNet user group-membership lookup failed (user='{}'): {}", target, e.getMessage());
             return List.of();
         }
     }

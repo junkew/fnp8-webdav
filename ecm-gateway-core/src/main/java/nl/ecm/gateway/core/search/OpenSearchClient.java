@@ -35,7 +35,8 @@ import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.domain.SearchHit;
 import nl.ecm.gateway.core.domain.SearchResult;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Pure JDK 21 HTTPS client for OpenSearch 2.x supporting verified PEM Root CA trust, Keycloak
@@ -45,7 +46,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class OpenSearchClient {
 
-    private static final Logger LOG = Logger.getLogger(OpenSearchClient.class);
+    private static final Logger LOG = LoggerFactory.getLogger(OpenSearchClient.class);
     private static final Set<String> ADMIN_BYPASS_GROUPS = Set.of(
             "admin", "p8admins", "grp_platformadmins", "grp_compliance", "fnp8-admin"
     );
@@ -77,7 +78,7 @@ public class OpenSearchClient {
             HttpResponse<String> res = sendServiceRequest("GET", "/_cluster/health", null);
             return res.statusCode() == 200;
         } catch (Exception e) {
-            LOG.warnf("OpenSearch ping failed (%s): %s", baseUrl(), e.getMessage());
+            LOG.warn("OpenSearch ping failed ({}): {}", baseUrl(), e.getMessage());
             return false;
         }
     }
@@ -133,14 +134,14 @@ public class OpenSearchClient {
                                 ));
                 HttpResponse<String> created = sendServiceRequest("PUT", "/" + urlEncode(indexName()), mapping.encode());
                 if (created.statusCode() >= 200 && created.statusCode() < 300) {
-                    LOG.infof("Created OpenSearch index '%s' with ECM DLS/FLS mappings", indexName());
+                    LOG.info("Created OpenSearch index '{}' with ECM DLS/FLS mappings", indexName());
                     indexEnsured = true;
                 } else {
-                    LOG.warnf("Failed creating OpenSearch index '%s': HTTP %d %s",
+                    LOG.warn("Failed creating OpenSearch index '{}': HTTP {} {}",
                             indexName(), created.statusCode(), created.body());
                 }
             } catch (Exception e) {
-                LOG.warnf("OpenSearch ensureIndex failed: %s", e.getMessage());
+                LOG.warn("OpenSearch ensureIndex failed: {}", e.getMessage());
             }
         }
     }
@@ -157,10 +158,10 @@ public class OpenSearchClient {
             if (res.statusCode() >= 200 && res.statusCode() < 300) {
                 return true;
             }
-            LOG.warnf("OpenSearch index failed for %s: HTTP %d %s", docId, res.statusCode(), res.body());
+            LOG.warn("OpenSearch index failed for {}: HTTP {} {}", docId, res.statusCode(), res.body());
             return false;
         } catch (Exception e) {
-            LOG.warnf("OpenSearch index error for %s: %s", docId, e.getMessage());
+            LOG.warn("OpenSearch index error for {}: {}", docId, e.getMessage());
             return false;
         }
     }
@@ -177,7 +178,7 @@ public class OpenSearchClient {
                                     path.isRoot() ? "/" : path.value() + "/"))))));
             sendServiceRequest("POST", "/" + urlEncode(indexName()) + "/_delete_by_query?conflicts=proceed", body.encode());
         } catch (Exception e) {
-            LOG.debugf("OpenSearch deleteByPath(%s) failed: %s", path, e.getMessage());
+            LOG.debug("OpenSearch deleteByPath({}) failed: {}", path, e.getMessage());
         }
     }
 
@@ -431,10 +432,10 @@ public class OpenSearchClient {
             tmf.init(ks);
             SSLContext sc = SSLContext.getInstance("TLS");
             sc.init(null, tmf.getTrustManagers(), null);
-            LOG.infof("Loaded verified OpenSearch Root CA from %s (%d cert(s))", caPath, idx);
+            LOG.info("Loaded verified OpenSearch Root CA from {} ({} cert(s))", caPath, idx);
             return sc;
         } catch (Exception e) {
-            LOG.warnf("Failed loading OpenSearch CA cert %s: %s", caPath, e.getMessage());
+            LOG.warn("Failed loading OpenSearch CA cert {}: {}", caPath, e.getMessage());
             return null;
         }
     }

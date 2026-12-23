@@ -39,7 +39,7 @@ nb-configuration.xml
 # Local environment & overrides
 .env
 .env.opensearch
-config/
+/config/
 
 # Plugin directory
 /.quarkus/cli/plugins/

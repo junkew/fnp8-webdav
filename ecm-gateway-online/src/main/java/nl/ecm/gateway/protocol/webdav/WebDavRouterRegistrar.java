@@ -26,7 +26,8 @@ import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
 import nl.ecm.gateway.security.SecurityAlertEmitter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
 import nl.ecm.gateway.security.WebDavRbacEnforcer;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Mounts the WebDAV wire-tap filter, auth filter, MS-WDVME headers, and all discovered
@@ -35,7 +36,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class WebDavRouterRegistrar {
 
-    private static final Logger LOG = Logger.getLogger(WebDavRouterRegistrar.class);
+    private static final Logger LOG = LoggerFactory.getLogger(WebDavRouterRegistrar.class);
     public static final String CTX_SKIP_OPENSEARCH_INDEX = "gateway.opensearch.skipIndex";
     public static final String CTX_DESTINATION_PATH = "gateway.webdav.destinationPath";
 
@@ -107,7 +108,7 @@ public class WebDavRouterRegistrar {
             });
         }
 
-        LOG.infof("WebDAV Router initialized (backend=%s, auth=%s, versioning=%s, msWdvme=%s)",
+        LOG.info("WebDAV Router initialized (backend={}, auth={}, versioning={}, msWdvme={})",
                 config.backend(), config.webdav().authMode(), config.versioning().policy(), config.webdav().msWdvmeEnabled());
     }
 
@@ -221,7 +222,7 @@ public class WebDavRouterRegistrar {
                 emitSecurityAlertIfRelevant(ctx, e);
                 sendError(ctx, e);
             } catch (Exception e) {
-                LOG.errorf(e, "Unhandled error processing %s %s", ctx.request().method(), ctx.request().uri());
+                LOG.error("Unhandled error processing {} {}", ctx.request().method(), ctx.request().uri(), e);
                 sendError(ctx, DavException.internalError(e.getMessage(), e));
             } finally {
                 TempFileUploadStreamer.deleteQuietly(streamedBodyFile);

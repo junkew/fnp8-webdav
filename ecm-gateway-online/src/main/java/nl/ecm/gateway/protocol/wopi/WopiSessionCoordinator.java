@@ -21,7 +21,8 @@ import nl.ecm.gateway.core.port.DavLock;
 import nl.ecm.gateway.core.port.LockManager;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.observability.GatewayWireTapFilter;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Coordinates WOPI locks (bridged to the shared {@link LockManager}) and 5-minute Reservation-throttled
@@ -31,7 +32,7 @@ import org.jboss.logging.Logger;
 public class WopiSessionCoordinator {
 
     public static final String WOPI_TOKEN_PREFIX = "wopi:";
-    private static final Logger AUDIT_LOG = Logger.getLogger(GatewayWireTapFilter.WIRE_LOGGER_NAME);
+    private static final Logger AUDIT_LOG = LoggerFactory.getLogger(GatewayWireTapFilter.WIRE_LOGGER_NAME);
 
     @Inject
     LockManager lockManager;
@@ -171,7 +172,7 @@ public class WopiSessionCoordinator {
                 finalized = repo.promoteVersion(user, path);
             }
             if (session.saveCount > 0) {
-                AUDIT_LOG.infof("WOPI SESSION CLOSED path=%s saves=%d contributors=%s finalVersion=%s",
+                AUDIT_LOG.info("WOPI SESSION CLOSED path={} saves={} contributors={} finalVersion={}",
                         path, session.saveCount, session.contributors,
                         finalized != null ? finalized.versionLabel() : "unchanged");
             }

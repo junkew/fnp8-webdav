@@ -24,7 +24,8 @@ import nl.ecm.gateway.observability.GatewayMetrics;
 import nl.ecm.gateway.protocol.http.TempFileUploadStreamer;
 import nl.ecm.gateway.protocol.wopi.WopiIdentityResolver;
 import nl.ecm.gateway.security.WebDavAuthFilter;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Mounts the headless REST/JSON + OpenAPI v1 API ({@code /api/v1/*}) on top of the exact same
@@ -34,7 +35,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class RestApiRouterRegistrar {
 
-    private static final Logger LOG = Logger.getLogger(RestApiRouterRegistrar.class);
+    private static final Logger LOG = LoggerFactory.getLogger(RestApiRouterRegistrar.class);
     private static final int MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
     private static final Set<String> ALLOWED_DEV_ORIGINS = Set.of(
             "https://localhost:8444",
@@ -131,7 +132,7 @@ public class RestApiRouterRegistrar {
         router.post("/api/v1/subscriptions").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::saveSubscription));
         router.delete("/api/v1/subscriptions").order(10).handler(ctx -> runAuth(ctx, rbacApi::removeSubscription));
 
-        LOG.infof("REST/JSON v1 API initialized (/api/v1/*, stateBackend=%s, rbacEnforce=%s)",
+        LOG.info("REST/JSON v1 API initialized (/api/v1/*, stateBackend={}, rbacEnforce={})",
                 config.state().backend(), config.rbac().enforce());
     }
 
@@ -175,7 +176,7 @@ public class RestApiRouterRegistrar {
             } catch (IllegalArgumentException e) {
                 sendError(ctx, DavException.badRequest(e.getMessage()));
             } catch (Exception e) {
-                LOG.errorf(e, "Unhandled REST API error on %s %s", ctx.request().method(), ctx.request().path());
+                LOG.error("Unhandled REST API error on {} {}", ctx.request().method(), ctx.request().path(), e);
                 sendError(ctx, DavException.internalError(e.getMessage(), e));
             }
         }, () -> sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly.")));

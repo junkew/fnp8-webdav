@@ -95,7 +95,7 @@ public class PutHandler implements WebDavMethodHandler {
         if ((effectiveLength == 0 && outcome.created())
                 || OfficeTempFileClassifier.isOfficeTempOrLockFile(ctx.path())) {
             // Skip redundant OpenSearch indexing for 0-byte placeholders and staged Office temp/lock files
-            ctx.routingContext().put(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
+            ctx.putAttribute(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
         }
 
         if (effectiveLength > 0 && !lockTokens.isEmpty()) {

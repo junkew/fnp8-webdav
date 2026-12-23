@@ -51,8 +51,8 @@ public class PropfindHandler implements WebDavMethodHandler {
             alertEmitter.emit(
                     SecurityAlertEmitter.AlertType.PROPFIND_LIMIT_EXCEEDED,
                     SecurityAlertEmitter.Severity.MEDIUM,
-                    ctx.routingContext().get(RateLimitAndAbuseFilter.CTX_REMOTE_IP),
-                    ctx.routingContext().get(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
+                    ctx.attribute(RateLimitAndAbuseFilter.CTX_REMOTE_IP),
+                    ctx.attribute(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
                     "PROPFIND",
                     ctx.path().value(),
                     "Rejected PROPFIND Depth: infinity (RFC 4918 propfind-finite-depth)"
@@ -84,8 +84,8 @@ public class PropfindHandler implements WebDavMethodHandler {
             alertEmitter.emit(
                     SecurityAlertEmitter.AlertType.PROPFIND_LIMIT_EXCEEDED,
                     SecurityAlertEmitter.Severity.MEDIUM,
-                    ctx.routingContext().get(RateLimitAndAbuseFilter.CTX_REMOTE_IP),
-                    ctx.routingContext().get(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
+                    ctx.attribute(RateLimitAndAbuseFilter.CTX_REMOTE_IP),
+                    ctx.attribute(WebDavAuthFilter.CTX_PRINCIPAL_NAME),
                     "PROPFIND",
                     ctx.path().value(),
                     "PROPFIND exceeded maxPropfindEntries=" + maxEntries

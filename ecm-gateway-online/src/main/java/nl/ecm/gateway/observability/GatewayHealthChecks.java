@@ -3,7 +3,7 @@ package nl.ecm.gateway.observability;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Produces;
 import jakarta.inject.Inject;
-import nl.ecm.gateway.backend.filenet.FileNetExecutionBridge;
+import nl.ecm.gateway.backend.filenet.FNClient;
 import nl.ecm.gateway.core.lock.DelegatingLockManager;
 import nl.ecm.gateway.core.search.OpenSearchClient;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
@@ -30,7 +30,7 @@ public class GatewayHealthChecks {
     RepositoryRegistry repositoryRegistry;
 
     @Inject
-    FileNetExecutionBridge fileNetExecutionBridge;
+    FNClient fnClient;
 
     @Inject
     PostgresDataSourceProvider postgresProvider;
@@ -72,7 +72,7 @@ public class GatewayHealthChecks {
                 backendName = repo.backendName();
                 builder.withData("ecmBackend", backendName);
                 if ("filenet".equalsIgnoreCase(backendName)) {
-                    boolean cpeOk = fileNetExecutionBridge.probeReadiness();
+                    boolean cpeOk = fnClient.probeReadiness();
                     builder.withData("filenetCpe", cpeOk ? "UP" : "DOWN");
                     if (!cpeOk) {
                         ready = false;

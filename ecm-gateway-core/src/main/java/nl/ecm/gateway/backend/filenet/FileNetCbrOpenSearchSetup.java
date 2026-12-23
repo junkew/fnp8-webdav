@@ -34,14 +34,15 @@ import com.filenet.api.property.PropertyFilter;
 import com.filenet.api.query.SearchSQL;
 import com.filenet.api.query.SearchScope;
 import com.filenet.api.sweep.CmQueueSweep;
-import io.quarkus.runtime.LaunchMode;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Automates the official IBM FileNet P8 5.7 native OpenSearch / Elasticsearch CBR configuration
@@ -56,10 +57,10 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class FileNetCbrOpenSearchSetup {
 
-    private static final Logger LOG = Logger.getLogger(FileNetCbrOpenSearchSetup.class);
+    private static final Logger LOG = LoggerFactory.getLogger(FileNetCbrOpenSearchSetup.class);
 
     @Inject
-    FileNetExecutionBridge bridge;
+    FNClient fnClient;
 
     @Inject
     GatewayConfig config;
@@ -83,7 +84,7 @@ public class FileNetCbrOpenSearchSetup {
     }
 
     public JsonObject inspectStatus(GatewayPrincipal principal) {
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             Domain domain = Factory.Domain.fetchInstance(os.getConnection(), null, null);
             domain.refresh(new String[]{"ElasticSearchClusters"});
             os.refresh(new String[]{
@@ -257,10 +258,10 @@ public class FileNetCbrOpenSearchSetup {
 
     @SuppressWarnings("unchecked")
     public JsonObject configureOpenSearchCbr(GatewayPrincipal principal, CbrSetupRequest req) {
-        if (LaunchMode.current() == LaunchMode.NORMAL
+        if (RuntimeMode.current().isProduction()
                 && (!req.validateServerCertificate() || !req.validateCertificateHost())) {
             throw new IllegalStateException(
-                    "Refusing to disable OpenSearch TLS certificate verification in production (LaunchMode.NORMAL)"
+                    "Refusing to disable OpenSearch TLS certificate verification in production"
             );
         }
         String effectivePrincipal = (req.principal() == null || req.principal().isBlank())
@@ -270,7 +271,7 @@ public class FileNetCbrOpenSearchSetup {
                 ? resolveOpenSearchPassword()
                 : req.credential();
 
-        return bridge.execute(principal, os -> {
+        return fnClient.execute(principal, os -> {
             Domain domain = Factory.Domain.fetchInstance(os.getConnection(), null, null);
             domain.refresh(new String[]{"ElasticSearchClusters", "DefaultSite", "Sites"});
             JsonArray actions = new JsonArray();
@@ -403,7 +404,7 @@ public class FileNetCbrOpenSearchSetup {
                 actions.add("Submitted IndexJob for Document (incl. subclasses): " + indexJobId);
             }
 
-            LOG.infof("Configured FileNet P8 native OpenSearch CBR on %s: %s", os.get_DisplayName(), actions.encode());
+            LOG.info("Configured FileNet P8 native OpenSearch CBR on {}: {}", os.get_DisplayName(), actions.encode());
             return new JsonObject()
                     .put("ok", true)
                     .put("actions", actions)

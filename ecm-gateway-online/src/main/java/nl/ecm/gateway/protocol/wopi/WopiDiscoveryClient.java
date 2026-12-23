@@ -17,7 +17,8 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.WopiConfig;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -30,7 +31,7 @@ import org.xml.sax.InputSource;
 @ApplicationScoped
 public class WopiDiscoveryClient {
 
-    private static final Logger LOG = Logger.getLogger(WopiDiscoveryClient.class);
+    private static final Logger LOG = LoggerFactory.getLogger(WopiDiscoveryClient.class);
     private static final Duration CACHE_TTL = Duration.ofMinutes(5);
 
     private final HttpClient http = HttpClient.newBuilder()
@@ -79,12 +80,12 @@ public class WopiDiscoveryClient {
                     if (!parsed.isEmpty()) {
                         actionUrlsByExt = parsed;
                         lastFetchedAt = Instant.now();
-                        LOG.infof("Loaded Collabora Online WOPI discovery (%d extensions) from %s",
+                        LOG.info("Loaded Collabora Online WOPI discovery ({} extensions) from {}",
                                 parsed.size(), discoveryUrl);
                     }
                 }
             } catch (Exception e) {
-                LOG.debugf("Collabora Online discovery unavailable at %s: %s", discoveryUrl, e.getMessage());
+                LOG.debug("Collabora Online discovery unavailable at {}: {}", discoveryUrl, e.getMessage());
             }
         }
     }

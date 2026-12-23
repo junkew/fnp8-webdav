@@ -34,7 +34,8 @@ import nl.ecm.gateway.core.port.NodeVisibilityPolicy;
 import nl.ecm.gateway.core.port.NodeWritePolicy;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.StagedTempFile;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Decorator Pattern around any {@link DavRepository} that enforces all CDI
@@ -43,7 +44,7 @@ import org.jboss.logging.Logger;
  */
 public final class FilteringDavRepository implements DavRepository, DavVersionRepository {
 
-    private static final Logger LOG = Logger.getLogger(FilteringDavRepository.class);
+    private static final Logger LOG = LoggerFactory.getLogger(FilteringDavRepository.class);
     private static final long FOLDER_CACHE_TTL_MS = 5_000L;
     private static final int MAX_FOLDER_CACHE_ENTRIES = 512;
 
@@ -251,7 +252,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         // report empty so Explorer can cleanly DELETE the ghost entry without stumbling over read-only
         // _INFO_*.txt files or attempting to delete real documents inside the canonical folder.
         if (conventionFallback.isPresent() && delegate.find(principal, collectionPath).isEmpty()) {
-            LOG.debugf("Serving empty listing for stale ghost convention folder '%s' (canonical '%s' preserved)",
+            LOG.debug("Serving empty listing for stale ghost convention folder '{}' (canonical '{}' preserved)",
                     collectionPath.value(), effectivePath.value());
             return List.of();
         }
@@ -382,7 +383,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             );
             saveStagedTemp(staged);
             boolean created = !knownExisting && existing.isEmpty();
-            LOG.debugf("Staged Office %s file '%s' (%d bytes, created=%s, backend untouched)",
+            LOG.debug("Staged Office {} file '{}' ({} bytes, created={}, backend untouched)",
                     OfficeTempFileClassifier.isOfficeLockFile(documentPath) ? "lock" : "safe-save temp",
                     documentPath.value(), bytes.length, created);
             return new PutOutcome(staged.toDavDocument(), created);
@@ -426,7 +427,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (fileMatch.isPresent()) {
             applyConventionToFile(principal, targetPath, fileMatch.get(), creatingNew);
             registerAlias(documentPath, targetPath);
-            LOG.infof("Applied file convention on PUT: '%s' -> '%s' (%s)",
+            LOG.info("Applied file convention on PUT: '{}' -> '{}' ({})",
                     documentPath.value(), targetPath.value(), fileMatch.get().summary());
             DavDocument refreshed = delegate.find(principal, targetPath)
                     .filter(DavDocument.class::isInstance)
@@ -485,7 +486,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             applyConventionToFolder(principal, targetPath, match.get());
             registerAlias(collectionPath, targetPath);
             metadataUpdated = true;
-            LOG.infof("Applied folder convention on MKCOL: '%s' -> '%s' (%s)",
+            LOG.info("Applied folder convention on MKCOL: '{}' -> '{}' ({})",
                     collectionPath.value(), targetPath.value(), match.get().summary());
         } else {
             if (!collectionPath.equals(targetPath)) {
@@ -518,7 +519,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
             boolean removed = deleteStagedTemp(path);
             if (removed || OfficeTempFileClassifier.isOfficeLockFile(path)) {
-                LOG.debugf("Cleaned up staged Office temp/lock file '%s' (removed=%s, backend untouched)",
+                LOG.debug("Cleaned up staged Office temp/lock file '{}' (removed={}, backend untouched)",
                         path.value(), removed);
                 return;
             }
@@ -529,7 +530,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         Optional<DavPath> conventionTarget = resolveConventionPath(path, true);
         if (conventionTarget.isPresent() && delegate.find(principal, path).isEmpty()) {
             removeAlias(path);
-            LOG.infof("No-op DELETE on ghost convention path '%s' (backend '%s' untouched so Windows Explorer clears its stale cache)",
+            LOG.info("No-op DELETE on ghost convention path '{}' (backend '{}' untouched so Windows Explorer clears its stale cache)",
                     path.value(), conventionTarget.get().value());
             return;
         }
@@ -631,7 +632,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                         now,
                         now.plusSeconds(StagedTempFile.DEFAULT_TTL_SECONDS)
                 ));
-                LOG.infof("Safe-Save backup intercepted: '%s' -> virtual backup '%s' (ECM document preserved untouched)",
+                LOG.info("Safe-Save backup intercepted: '{}' -> virtual backup '{}' (ECM document preserved untouched)",
                         effectiveSrc.value(), destination.value());
                 return;
             }
@@ -652,7 +653,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                 // 2a. Rollback of a virtual backup: MOVE /6764208E.tmp -> /real.docx
                 if (staged.isVirtualBackup()) {
                     deleteStagedTemp(source);
-                    LOG.infof("Safe-Save rollback intercepted: discarded virtual backup '%s' (original '%s' intact)",
+                    LOG.info("Safe-Save rollback intercepted: discarded virtual backup '{}' (original '{}' intact)",
                             source.value(), normalizedDest.value());
                     return;
                 }
@@ -710,7 +711,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                 } else if (creatingNew) {
                     applyInheritedMetadata(principal, targetDest, false, Map.of());
                 }
-                LOG.infof("Safe-Save committed: '%s' -> '%s' (%d bytes, %s — ECM VersionSeries preserved)",
+                LOG.info("Safe-Save committed: '{}' -> '{}' ({} bytes, {} — ECM VersionSeries preserved)",
                         source.value(), targetDest.value(), staged.contentLength(),
                         creatingNew ? "created new document" : "checked in new version");
                 return;
@@ -785,13 +786,13 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         if (folderMatch.isPresent()) {
             applyConventionToFolder(principal, targetDest, folderMatch.get());
             registerAlias(destination, targetDest);
-            LOG.infof("Applied folder convention on MOVE: '%s' -> '%s' (alias '%s' active) (%s)",
+            LOG.info("Applied folder convention on MOVE: '{}' -> '{}' (alias '{}' active) ({})",
                     effectiveSource.value(), targetDest.value(), destination.value(), folderMatch.get().summary());
         } else if (fileMatch.isPresent()) {
             boolean movedAcrossFolders = !effectiveSource.parent().equals(targetDest.parent());
             applyConventionToFile(principal, targetDest, fileMatch.get(), movedAcrossFolders);
             registerAlias(destination, targetDest);
-            LOG.infof("Applied file convention on MOVE: '%s' -> '%s' (alias '%s' active) (%s)",
+            LOG.info("Applied file convention on MOVE: '{}' -> '{}' (alias '{}' active) ({})",
                     effectiveSource.value(), targetDest.value(), destination.value(), fileMatch.get().summary());
         } else {
             if (!destination.equals(targetDest)) {
@@ -896,7 +897,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             try {
                 delegate.updateProperties(principal, folderPath, updates);
             } catch (Exception e) {
-                LOG.warnf("Could not persist all convention properties on %s: %s", folderPath, e.getMessage());
+                LOG.warn("Could not persist all convention properties on {}: {}", folderPath, e.getMessage());
             }
         }
         applyInheritedMetadata(principal, folderPath, true, match.extraProperties());
@@ -918,7 +919,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                 }
                 applyInheritedMetadata(principal, subPath, true, sub.extraProperties());
             } catch (Exception e) {
-                LOG.warnf("Could not provision template subfolder %s: %s", subPath, e.getMessage());
+                LOG.warn("Could not provision template subfolder {}: {}", subPath, e.getMessage());
             }
         }
     }
@@ -938,7 +939,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             try {
                 delegate.updateProperties(principal, filePath, updates);
             } catch (Exception e) {
-                LOG.warnf("Could not persist all file convention properties on %s: %s", filePath, e.getMessage());
+                LOG.warn("Could not persist all file convention properties on {}: {}", filePath, e.getMessage());
             }
         }
         if (includeParentInheritance) {
@@ -981,7 +982,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         try {
             delegate.updateProperties(principal, nodePath, updates);
         } catch (Exception e) {
-            LOG.debugf("Skipped persisting inherited metadata on %s: %s", nodePath, e.getMessage());
+            LOG.debug("Skipped persisting inherited metadata on {}: {}", nodePath, e.getMessage());
         }
         return true;
     }
@@ -1121,7 +1122,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                 metadataOverlayStore.saveNodeMetadata(path, current);
             }
         } catch (Exception e) {
-            LOG.debugf("Skipped persisting metadata overlay for %s: %s", path, e.getMessage());
+            LOG.debug("Skipped persisting metadata overlay for {}: {}", path, e.getMessage());
         }
     }
 
@@ -1132,7 +1133,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         try {
             metadataOverlayStore.deleteNodeMetadata(path);
         } catch (Exception e) {
-            LOG.debugf("Skipped deleting metadata overlay for %s: %s", path, e.getMessage());
+            LOG.debug("Skipped deleting metadata overlay for {}: {}", path, e.getMessage());
         }
     }
 

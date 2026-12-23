@@ -69,6 +69,19 @@ public final class DavContext {
         return routingContext;
     }
 
+    public void putAttribute(String key, Object value) {
+        routingContext.put(key, value);
+    }
+
+    public <T> T attribute(String key) {
+        return routingContext.get(key);
+    }
+
+    public DavContext putHeader(String name, String value) {
+        response().putHeader(name, value);
+        return this;
+    }
+
     public DavPath path() {
         return path;
     }

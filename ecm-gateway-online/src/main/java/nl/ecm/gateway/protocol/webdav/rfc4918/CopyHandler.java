@@ -37,7 +37,7 @@ public class CopyHandler implements WebDavMethodHandler {
 
         boolean existed = ctx.repository().find(ctx.principal(), dest).isPresent();
         ctx.repository().copy(ctx.principal(), ctx.path(), dest, overwrite);
-        ctx.routingContext().put(WebDavRouterRegistrar.CTX_DESTINATION_PATH, dest);
+        ctx.putAttribute(WebDavRouterRegistrar.CTX_DESTINATION_PATH, dest);
         ctx.sendStatus(existed ? 204 : 201);
     }
 }

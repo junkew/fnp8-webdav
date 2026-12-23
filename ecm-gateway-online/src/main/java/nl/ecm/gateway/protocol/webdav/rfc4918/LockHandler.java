@@ -50,7 +50,7 @@ public class LockHandler implements WebDavMethodHandler {
             String token = ctx.submittedLockToken()
                     .orElseThrow(() -> DavException.badRequest("LOCK refresh requires an If header with a lock token"));
             DavLock refreshed = lockManager.refresh(ctx.path(), token, req.timeoutSeconds());
-            ctx.response().putHeader("Lock-Token", "<" + refreshed.token() + ">");
+            ctx.putHeader("Lock-Token", "<" + refreshed.token() + ">");
             ctx.sendXml(200, LockResponseWriter.writeLockResponse(refreshed));
             return;
         }
@@ -82,7 +82,7 @@ public class LockHandler implements WebDavMethodHandler {
             ctx.versionRepository().ifPresent(vr -> vr.checkout(ctx.principal(), ctx.path()));
         }
 
-        ctx.response().putHeader("Lock-Token", "<" + lock.token() + ">");
+        ctx.putHeader("Lock-Token", "<" + lock.token() + ">");
         ctx.sendXml(createdEmpty ? 201 : 200, LockResponseWriter.writeLockResponse(lock));
     }
 }

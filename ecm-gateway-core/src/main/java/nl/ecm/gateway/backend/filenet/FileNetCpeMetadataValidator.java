@@ -32,7 +32,7 @@ import nl.ecm.gateway.core.port.DocumentMetadataValidator;
 public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
 
     @Inject
-    FileNetExecutionBridge bridge;
+    FNClient fnClient;
 
     @Inject
     FileNetDavRepository fileNetRepo;
@@ -47,7 +47,7 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
 
     @Override
     public JsonObject validateDocument(GatewayPrincipal principal, DavPath path) {
-        String objectStore = bridge.environmentConfig().objectStoreName();
+        String objectStore = fnClient.environmentConfig().objectStoreName();
         JsonObject result = new JsonObject()
                 .put("backend", backendName())
                 .put("source", "CPE-CE-API")
@@ -55,7 +55,7 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
                 .put("path", path.value());
 
         try {
-            return bridge.execute(principal, os -> {
+            return fnClient.execute(principal, os -> {
                 IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
                 if (obj instanceof Document doc) {
                     DavDocument mapped = mapper.toDocument(path, path.name(), doc);

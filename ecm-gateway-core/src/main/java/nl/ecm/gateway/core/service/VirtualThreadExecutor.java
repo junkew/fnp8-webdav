@@ -12,7 +12,8 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Shared Java 21 Virtual Thread executor with a configurable {@link Semaphore} bulkhead and
@@ -25,7 +26,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class VirtualThreadExecutor {
 
-    private static final Logger LOG = Logger.getLogger(VirtualThreadExecutor.class);
+    private static final Logger LOG = LoggerFactory.getLogger(VirtualThreadExecutor.class);
 
     @Inject
     GatewayConfig config;
@@ -81,7 +82,7 @@ public class VirtualThreadExecutor {
                 }
                 if (!acquired) {
                     long totalRejected = rejectedTasks.incrementAndGet();
-                    LOG.warnf("Backend concurrency bulkhead saturated (max=%d, active=%d, rejectedTotal=%d)",
+                    LOG.warn("Backend concurrency bulkhead saturated (max={}, active={}, rejectedTotal={})",
                             maxPermits, activeTasks.get(), totalRejected);
                     if (onRejected != null) {
                         onRejected.run();
@@ -123,7 +124,7 @@ public class VirtualThreadExecutor {
         executor.shutdown();
         try {
             if (!executor.awaitTermination(shutdownDrainSeconds, TimeUnit.SECONDS)) {
-                LOG.warnf("VirtualThreadExecutor did not drain within %ds (%d active); forcing shutdown",
+                LOG.warn("VirtualThreadExecutor did not drain within {}s ({} active); forcing shutdown",
                         shutdownDrainSeconds, activeTasks.get());
                 executor.shutdownNow();
             }

@@ -46,9 +46,9 @@ public class MoveHandler implements WebDavMethodHandler {
         tokens.forEach(t -> lockManager.unlock(ctx.path(), t));
         if (OfficeTempFileClassifier.isOfficeTempOrLockFile(dest)) {
             // Virtual Safe-Save backup MOVE (e.g. doc.docx -> 6764208E.tmp): keep OpenSearch entry intact
-            ctx.routingContext().put(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
+            ctx.putAttribute(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
         } else {
-            ctx.routingContext().put(WebDavRouterRegistrar.CTX_DESTINATION_PATH, dest);
+            ctx.putAttribute(WebDavRouterRegistrar.CTX_DESTINATION_PATH, dest);
         }
         ctx.sendStatus(existed ? 204 : 201);
     }

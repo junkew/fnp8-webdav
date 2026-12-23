@@ -14,8 +14,9 @@ import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
-import org.jboss.logging.Logger;
-import org.jboss.logging.MDC;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 /**
  * Unified structured Wire-Tap &amp; Audit Logger for both WebDAV and WOPI traffic, exporting to
@@ -25,7 +26,7 @@ import org.jboss.logging.MDC;
 public class GatewayWireTapFilter {
 
     public static final String WIRE_LOGGER_NAME = "nl.ecm.gateway.WIRE";
-    private static final Logger AUDIT_LOG = Logger.getLogger(WIRE_LOGGER_NAME);
+    private static final Logger AUDIT_LOG = LoggerFactory.getLogger(WIRE_LOGGER_NAME);
 
     private static final Set<String> SENSITIVE_HEADERS = Set.of(
             "authorization",

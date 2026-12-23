@@ -14,8 +14,9 @@ import io.opentelemetry.api.trace.Span;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
-import org.jboss.logging.Logger;
-import org.jboss.logging.MDC;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 /**
  * Dedicated structured security alerting &amp; anomaly signaling emitter exporting to Grafana Loki
@@ -29,7 +30,7 @@ import org.jboss.logging.MDC;
 public class SecurityAlertEmitter {
 
     public static final String SECURITY_LOGGER_NAME = "nl.ecm.gateway.SECURITY";
-    private static final Logger SEC_LOG = Logger.getLogger(SECURITY_LOGGER_NAME);
+    private static final Logger SEC_LOG = LoggerFactory.getLogger(SECURITY_LOGGER_NAME);
 
     public enum Severity {
         MEDIUM, HIGH, CRITICAL

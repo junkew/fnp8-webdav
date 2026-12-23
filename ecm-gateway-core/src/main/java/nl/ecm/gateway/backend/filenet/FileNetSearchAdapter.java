@@ -2,7 +2,6 @@ package nl.ecm.gateway.backend.filenet;
 
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -22,7 +21,8 @@ import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.domain.SearchHit;
 import nl.ecm.gateway.core.domain.SearchResult;
 import nl.ecm.gateway.core.port.NodeSearchPort;
-import org.jboss.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Native IBM FileNet P8 5.7 CPE {@link SearchSQL} + {@link SearchScope} implementation of
@@ -35,14 +35,14 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class FileNetSearchAdapter implements NodeSearchPort {
 
-    private static final Logger LOG = Logger.getLogger(FileNetSearchAdapter.class);
+    private static final Logger LOG = LoggerFactory.getLogger(FileNetSearchAdapter.class);
     private static final int QUERY_TIME_LIMIT_SECONDS = 10;
 
     @Inject
     GatewayConfig config;
 
     @Inject
-    FileNetExecutionBridge bridge;
+    FNClient fnClient;
 
     @Inject
     FileNetNodeMapper mapper;
@@ -67,7 +67,7 @@ public class FileNetSearchAdapter implements NodeSearchPort {
         boolean wantDocuments = !"folder".equalsIgnoreCase(typeFilter);
         String fnFolderScope = toFileNetFolderScope(basePath);
 
-        List<SearchHit> hits = bridge.execute(principal, os -> {
+        List<SearchHit> hits = fnClient.execute(principal, os -> {
             List<SearchHit> found = new ArrayList<>();
             SearchScope scope = new SearchScope(os);
 
@@ -75,26 +75,25 @@ public class FileNetSearchAdapter implements NodeSearchPort {
                 int remaining = cappedLimit - found.size();
                 SearchSQL folderSql = buildFolderSearchSql(safeTerm, fnFolderScope, remaining);
                 IndependentObjectSet fSet = scope.fetchObjects(folderSql, remaining, null, Boolean.FALSE);
-                Iterator<?> it = fSet.iterator();
-                while (it.hasNext() && found.size() < cappedLimit) {
-                    Object item = it.next();
-                    if (item instanceof Folder folder) {
-                        String pathName = folder.get_PathName();
-                        DavPath davPath = DavPath.of(pathName == null ? "/" : pathName);
-                        found.add(new SearchHit(
-                                folder.get_Id() == null ? davPath.value() : folder.get_Id().toString(),
-                                davPath.value(),
-                                davPath.parent().value(),
-                                folder.get_FolderName() == null ? davPath.name() : folder.get_FolderName(),
-                                true,
-                                "",
-                                0L,
-                                "",
-                                mapper.toInstant(folder.get_DateLastModified()),
-                                "folderName",
-                                Map.of()
-                        ));
+                for (Folder folder : FNClient.toList(fSet, Folder.class)) {
+                    if (found.size() >= cappedLimit) {
+                        break;
                     }
+                    String pathName = folder.get_PathName();
+                    DavPath davPath = DavPath.of(pathName == null ? "/" : pathName);
+                    found.add(new SearchHit(
+                            folder.get_Id() == null ? davPath.value() : folder.get_Id().toString(),
+                            davPath.value(),
+                            davPath.parent().value(),
+                            folder.get_FolderName() == null ? davPath.name() : folder.get_FolderName(),
+                            true,
+                            "",
+                            0L,
+                            "",
+                            mapper.toInstant(folder.get_DateLastModified()),
+                            "folderName",
+                            Map.of()
+                    ));
                 }
             }
 
@@ -107,7 +106,7 @@ public class FileNetSearchAdapter implements NodeSearchPort {
                         SearchSQL cbrSql = buildCbrDocumentSearchSql(safeTerm, fnFolderScope, remaining);
                         collectDocuments(scope.fetchObjects(cbrSql, remaining, null, Boolean.FALSE), found, seenIds, cappedLimit, "filenet-cbr-fulltext");
                     } catch (Exception e) {
-                        LOG.warnf("FileNet CBR CONTAINS query failed (falling back to DocumentTitle LIKE): %s", e.getMessage());
+                        LOG.warn("FileNet CBR CONTAINS query failed (falling back to DocumentTitle LIKE): {}", e.getMessage());
                     }
                 }
                 if (found.size() < cappedLimit) {
@@ -139,35 +138,34 @@ public class FileNetSearchAdapter implements NodeSearchPort {
             int cappedLimit,
             String matchedIn
     ) {
-        Iterator<?> it = dSet.iterator();
-        while (it.hasNext() && found.size() < cappedLimit) {
-            Object item = it.next();
-            if (item instanceof Document doc) {
-                String title = doc.get_Name() != null ? doc.get_Name() : "document";
-                String folderPath = resolveFirstParentPath(doc);
-                DavPath docPath = DavPath.of(folderPath).resolve(title);
-                String id = doc.get_Id() == null ? docPath.value() : doc.get_Id().toString();
-                if (!seenIds.add(id)) {
-                    continue;
-                }
-                String verLabel = (doc.get_MajorVersionNumber() != null ? doc.get_MajorVersionNumber() : 1)
-                        + "." + (doc.get_MinorVersionNumber() != null ? doc.get_MinorVersionNumber() : 0);
-                long size = doc.get_ContentSize() != null ? doc.get_ContentSize().longValue() : 0L;
-                Instant mod = mapper.toInstant(doc.get_DateLastModified());
-                found.add(new SearchHit(
-                        id,
-                        docPath.value(),
-                        docPath.parent().value(),
-                        title,
-                        false,
-                        mapper.safeString(doc.get_MimeType(), "application/octet-stream"),
-                        size,
-                        verLabel,
-                        mod,
-                        matchedIn,
-                        Map.of()
-                ));
+        for (Document doc : FNClient.toList(dSet, Document.class)) {
+            if (found.size() >= cappedLimit) {
+                break;
             }
+            String title = doc.get_Name() != null ? doc.get_Name() : "document";
+            String folderPath = resolveFirstParentPath(doc);
+            DavPath docPath = DavPath.of(folderPath).resolve(title);
+            String id = doc.get_Id() == null ? docPath.value() : doc.get_Id().toString();
+            if (!seenIds.add(id)) {
+                continue;
+            }
+            String verLabel = (doc.get_MajorVersionNumber() != null ? doc.get_MajorVersionNumber() : 1)
+                    + "." + (doc.get_MinorVersionNumber() != null ? doc.get_MinorVersionNumber() : 0);
+            long size = doc.get_ContentSize() != null ? doc.get_ContentSize().longValue() : 0L;
+            Instant mod = mapper.toInstant(doc.get_DateLastModified());
+            found.add(new SearchHit(
+                    id,
+                    docPath.value(),
+                    docPath.parent().value(),
+                    title,
+                    false,
+                    mapper.safeString(doc.get_MimeType(), "application/octet-stream"),
+                    size,
+                    verLabel,
+                    mod,
+                    matchedIn,
+                    Map.of()
+            ));
         }
     }
 
@@ -243,12 +241,11 @@ public class FileNetSearchAdapter implements NodeSearchPort {
     private static String resolveFirstParentPath(Document doc) {
         try {
             FolderSet folders = doc.get_FoldersFiledIn();
-            if (folders != null) {
-                Iterator<?> it = folders.iterator();
-                if (it.hasNext() && it.next() instanceof Folder parent && parent.get_PathName() != null) {
-                    return parent.get_PathName();
-                }
-            }
+            return FNClient.stream(folders, Folder.class)
+                    .map(Folder::get_PathName)
+                    .filter(p -> p != null && !p.isBlank())
+                    .findFirst()
+                    .orElse("/");
         } catch (Exception ignored) {
             // Fall back to root if FoldersFiledIn is unavailable
         }

@@ -10,8 +10,11 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.config.WopiConfig;
-import org.jboss.logging.Logger;
+import nl.ecm.gateway.observability.QuarkusRuntimeModeBridge;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Fail-Fast production startup guard preventing accidental deployment of development-only
@@ -21,7 +24,7 @@ import org.jboss.logging.Logger;
 @ApplicationScoped
 public class SecurityPostureValidator {
 
-    private static final Logger LOG = Logger.getLogger(SecurityPostureValidator.class);
+    private static final Logger LOG = LoggerFactory.getLogger(SecurityPostureValidator.class);
 
     @Inject
     GatewayConfig gatewayConfig;
@@ -30,18 +33,23 @@ public class SecurityPostureValidator {
     WopiConfig wopiConfig;
 
     void onStartup(@Observes StartupEvent event) {
-        LaunchMode mode = LaunchMode.current();
+        QuarkusRuntimeModeBridge.register();
+        RuntimeMode mode = RuntimeMode.current();
         List<String> violations = evaluateViolations(mode, gatewayConfig, wopiConfig);
         if (!violations.isEmpty()) {
             String summary = String.join("; ", violations);
             throw new IllegalStateException("Refusing to start in " + mode + " mode due to insecure configuration: " + summary);
         }
-        LOG.infof("Security posture validated (launchMode=%s, requireHttps=%s, webdavAuth=%s, wopiAuth=%s)",
+        LOG.info("Security posture validated (launchMode={}, requireHttps={}, webdavAuth={}, wopiAuth={})",
                 mode, gatewayConfig.security().requireHttps(), gatewayConfig.webdav().authMode(), wopiConfig.authMode());
     }
 
     public List<String> evaluateViolations(LaunchMode mode, GatewayConfig gw, WopiConfig wopi) {
-        if (mode != LaunchMode.NORMAL || gw.security().allowInsecureDevModes()) {
+        return evaluateViolations(QuarkusRuntimeModeBridge.toRuntimeMode(mode), gw, wopi);
+    }
+
+    public List<String> evaluateViolations(RuntimeMode mode, GatewayConfig gw, WopiConfig wopi) {
+        if (mode != RuntimeMode.PRODUCTION || gw.security().allowInsecureDevModes()) {
             return List.of();
         }
         List<String> violations = new ArrayList<>();
