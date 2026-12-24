@@ -26,6 +26,7 @@ import com.filenet.api.core.Factory;
 import com.filenet.api.core.Folder;
 import com.filenet.api.core.IndependentObject;
 import com.filenet.api.core.ReferentialContainmentRelationship;
+import com.filenet.api.core.UpdatingBatch;
 import com.filenet.api.property.FilterElement;
 import com.filenet.api.property.PropertyFilter;
 import com.filenet.api.query.SearchSQL;
@@ -211,20 +212,19 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             int errorCount = 0;
             JsonArray samples = new JsonArray();
             JsonArray errors = new JsonArray();
+            final int batchChunkSize = 50;
+            List<Document> pendingBatchDocs = new ArrayList<>(batchChunkSize);
+            PropertyFilter folderLinkPf = FNClient.folderContaineeLinkFilter();
 
             for (Folder folder : foldersToProcess) {
-                Folder hydratedFolder = Factory.Folder.fetchInstance(os, folder.get_Id(), null);
+                Folder hydratedFolder = Factory.Folder.fetchInstance(os, folder.get_Id(), folderLinkPf);
                 String currentPath = safeNonBlank(hydratedFolder.get_PathName(), folderPath.value());
                 ReferentialContainmentRelationshipSet containees = hydratedFolder.get_Containees();
                 if (containees == null) {
                     continue;
                 }
-                Iterator<?> docIt = containees.iterator();
-                while (docIt.hasNext()) {
-                    Object r = docIt.next();
-                    if (!(r instanceof ReferentialContainmentRelationship rcr)) {
-                        continue;
-                    }
+                for (ReferentialContainmentRelationship rcr : FNClient.toListBounded(
+                        containees, ReferentialContainmentRelationship.class, fnClient.defaultPageSize(), 5_000)) {
                     IndependentObject head = rcr.get_Head();
                     if (!(head instanceof Document doc)) {
                         continue;
@@ -250,8 +250,13 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                         }
                         if (!dryRun) {
                             hydrated.set_SecurityFolder(hydratedFolder);
-                            hydrated.save(RefreshMode.NO_REFRESH);
-                            linkedNow++;
+                            pendingBatchDocs.add(hydrated);
+                            if (pendingBatchDocs.size() >= batchChunkSize) {
+                                int[] counts = flushSecurityFolderBatch(os, pendingBatchDocs, currentPath, errors);
+                                linkedNow += counts[0];
+                                errorCount += counts[1];
+                                pendingBatchDocs.clear();
+                            }
                         }
                     } catch (Exception e) {
                         errorCount++;
@@ -260,6 +265,12 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                         }
                     }
                 }
+            }
+            if (!dryRun && !pendingBatchDocs.isEmpty()) {
+                int[] counts = flushSecurityFolderBatch(os, pendingBatchDocs, folderPath.value(), errors);
+                linkedNow += counts[0];
+                errorCount += counts[1];
+                pendingBatchDocs.clear();
             }
 
             return new JsonObject()
@@ -711,8 +722,39 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
         return out;
     }
 
-    private static String escapeSqlLiteral(String raw) {
-        return raw == null ? "" : raw.replace("'", "''");
+    private int[] flushSecurityFolderBatch(
+            com.filenet.api.core.ObjectStore os,
+            List<Document> docs,
+            String contextPath,
+            JsonArray errors
+    ) {
+        try {
+            UpdatingBatch batch = fnClient.createUpdatingBatch(os, RefreshMode.NO_REFRESH);
+            for (Document doc : docs) {
+                batch.add(doc, null);
+            }
+            if (batch.hasPendingExecute()) {
+                batch.updateBatch();
+            }
+            return new int[]{docs.size(), 0};
+        } catch (Exception batchErr) {
+            LOG.warn("UpdatingBatch security-folder link failed on {} ({} docs), falling back to per-doc save: {}",
+                    contextPath, docs.size(), batchErr.getMessage());
+            int ok = 0;
+            int err = 0;
+            for (Document doc : docs) {
+                try {
+                    doc.save(RefreshMode.NO_REFRESH);
+                    ok++;
+                } catch (Exception e) {
+                    err++;
+                    if (errors.size() < 15) {
+                        errors.add(contextPath + ": " + e.getMessage());
+                    }
+                }
+            }
+            return new int[]{ok, err};
+        }
     }
 
     private static String safeNonBlank(String primary, String fallback) {

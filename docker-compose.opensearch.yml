@@ -27,8 +27,8 @@ services:
         soft: 65536
         hard: 65536
     ports:
-      - "9200:9200"
-      - "9600:9600"
+      - "127.0.0.1:9200:9200"
+      - "127.0.0.1:9600:9600"
     volumes:
       - opensearch-data:/usr/share/opensearch/data
       - ./deploy/opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro
@@ -57,6 +57,7 @@ services:
         condition: service_healthy
     environment:
       - OPENSEARCH_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD}
+      - OPENSEARCH_DASHBOARDS_PASSWORD=${OPENSEARCH_DASHBOARDS_PASSWORD:-kibanaserver}
     volumes:
       - ${OPENSEARCH_CERTS_DIR}/admin.pem:/usr/share/opensearch/config/admin.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/admin-key.pem:/usr/share/opensearch/config/admin-key.pem:ro
@@ -72,7 +73,7 @@ services:
         HASH="/usr/share/opensearch/plugins/opensearch-security/tools/hash.sh"
         COMMON="-h opensearch -p 9200 -icl -nhnv -cacert /usr/share/opensearch/config/root-ca.pem -cert /usr/share/opensearch/config/admin.pem -key /usr/share/opensearch/config/admin-key.pem"
         ADMIN_HASH=$$(OPENSEARCH_JAVA_HOME=/usr/share/opensearch/jdk $$HASH -p "$$OPENSEARCH_ADMIN_PASSWORD" | tail -n 1 | tr -d '\r\n')
-        KIBANA_HASH=$$(OPENSEARCH_JAVA_HOME=/usr/share/opensearch/jdk $$HASH -p "kibanaserver" | tail -n 1 | tr -d '\r\n')
+        KIBANA_HASH=$$(OPENSEARCH_JAVA_HOME=/usr/share/opensearch/jdk $$HASH -p "$$OPENSEARCH_DASHBOARDS_PASSWORD" | tail -n 1 | tr -d '\r\n')
         cat > /tmp/internal_users.yml <<EOF
         _meta:
           type: "internalusers"
@@ -108,7 +109,7 @@ services:
     environment:
       - NODE_EXTRA_CA_CERTS=/usr/share/opensearch-dashboards/config/trusted-cas.pem
     ports:
-      - "5601:5601"
+      - "127.0.0.1:5601:5601"
     volumes:
       - ${OPENSEARCH_CERTS_DIR}/opensearch_dashboards.yml:/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml:ro
       - ${OPENSEARCH_CERTS_DIR}/dashboards.pem:/usr/share/opensearch-dashboards/config/dashboards.pem:ro

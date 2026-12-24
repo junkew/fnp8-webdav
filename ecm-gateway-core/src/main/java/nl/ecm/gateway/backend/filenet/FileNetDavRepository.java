@@ -64,6 +64,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     private static final Logger LOG = LoggerFactory.getLogger(FileNetDavRepository.class);
     private static final String DAV_NS = "DAV:";
     private static final String WIN32_NS = "urn:schemas-microsoft-com:";
+    private static final int MAX_LIST_CHILDREN = 5_000;
 
     @Inject
     GatewayConfig config;
@@ -114,28 +115,29 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
             Folder folder = fetchFolderOrThrow(os, collectionPath);
             fnClient.putCachedFolderId(principal, toFileNetPath(collectionPath), folder.get_Id());
             List<DavNode> children = new ArrayList<>();
+            int pageSize = fnClient.defaultPageSize();
 
-            FNClient.stream(folder.get_SubFolders(), Folder.class)
-                    .forEach(sub -> {
-                        DavPath subPath = collectionPath.resolve(sub.get_FolderName());
-                        DavCollection col = mapper.toCollection(subPath, sub);
-                        fnClient.putCachedFolderId(principal, toFileNetPath(subPath), sub.get_Id());
-                        fnClient.putCachedNode(principal, subPath, col);
-                        children.add(col);
-                    });
+            for (Folder sub : FNClient.toListBounded(folder.get_SubFolders(), Folder.class, pageSize, MAX_LIST_CHILDREN)) {
+                DavPath subPath = collectionPath.resolve(sub.get_FolderName());
+                DavCollection col = mapper.toCollection(subPath, sub);
+                fnClient.putCachedFolderId(principal, toFileNetPath(subPath), sub.get_Id());
+                fnClient.putCachedNode(principal, subPath, col);
+                children.add(col);
+            }
 
-            FNClient.stream(folder.get_Containees(), ReferentialContainmentRelationship.class)
-                    .forEach(rcr -> {
-                        String containmentName = rcr.get_ContainmentName();
-                        IndependentObject head = rcr.get_Head();
-                        if (head instanceof Document doc && containmentName != null && !containmentName.isBlank()) {
-                            Document current = mapper.resolveCurrentVersion(os, doc);
-                            DavPath docPath = collectionPath.resolve(containmentName);
-                            DavDocument mapped = mapper.toDocument(docPath, containmentName, current);
-                            fnClient.putCachedNode(principal, docPath, mapped);
-                            children.add(mapped);
-                        }
-                    });
+            int remaining = Math.max(0, MAX_LIST_CHILDREN - children.size());
+            for (ReferentialContainmentRelationship rcr : FNClient.toListBounded(
+                    folder.get_Containees(), ReferentialContainmentRelationship.class, pageSize, remaining)) {
+                String containmentName = rcr.get_ContainmentName();
+                IndependentObject head = rcr.get_Head();
+                if (head instanceof Document doc && containmentName != null && !containmentName.isBlank()) {
+                    Document current = mapper.resolveCurrentVersion(os, doc);
+                    DavPath docPath = collectionPath.resolve(containmentName);
+                    DavDocument mapped = mapper.toDocument(docPath, containmentName, current);
+                    fnClient.putCachedNode(principal, docPath, mapped);
+                    children.add(mapped);
+                }
+            }
 
             children.sort(Comparator.comparing(DavNode::path));
             return children;

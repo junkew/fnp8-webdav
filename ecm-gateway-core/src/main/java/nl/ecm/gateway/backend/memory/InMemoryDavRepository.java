@@ -13,6 +13,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -44,6 +45,7 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
     GatewayConfig config;
 
     private final Map<DavPath, Entry> entries = new ConcurrentHashMap<>();
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     private volatile boolean readOnly;
     private volatile VersioningPolicy versioningPolicyOverride;
 
@@ -52,9 +54,14 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
         reset();
     }
 
-    public synchronized void reset() {
-        entries.clear();
-        entries.put(DavPath.ROOT, Entry.collection(DavPath.ROOT, Instant.now()));
+    public void reset() {
+        rwLock.writeLock().lock();
+        try {
+            entries.clear();
+            entries.put(DavPath.ROOT, Entry.collection(DavPath.ROOT, Instant.now()));
+        } finally {
+            rwLock.writeLock().unlock();
+        }
     }
 
     public void setReadOnly(boolean readOnly) {
@@ -127,7 +134,23 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
     }
 
     @Override
-    public synchronized DavDocument putDocument(
+    public DavDocument putDocument(
+            GatewayPrincipal principal,
+            DavPath documentPath,
+            InputStream content,
+            long contentLength,
+            String contentType,
+            String heldLockToken
+    ) {
+        rwLock.writeLock().lock();
+        try {
+            return putDocumentLocked(principal, documentPath, content, contentLength, contentType, heldLockToken);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    private DavDocument putDocumentLocked(
             GatewayPrincipal principal,
             DavPath documentPath,
             InputStream content,
@@ -188,22 +211,36 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
     }
 
     @Override
-    public synchronized DavCollection createCollection(GatewayPrincipal principal, DavPath collectionPath) {
-        requireWritable();
-        if (collectionPath.isRoot() || entries.containsKey(collectionPath)) {
-            throw DavException.methodNotAllowed("Resource already exists: " + collectionPath);
+    public DavCollection createCollection(GatewayPrincipal principal, DavPath collectionPath) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            if (collectionPath.isRoot() || entries.containsKey(collectionPath)) {
+                throw DavException.methodNotAllowed("Resource already exists: " + collectionPath);
+            }
+            Entry parent = entries.get(collectionPath.parent());
+            if (parent == null || !parent.collection) {
+                throw DavException.conflict("Parent collection does not exist: " + collectionPath.parent());
+            }
+            Entry col = Entry.collection(collectionPath, Instant.now());
+            entries.put(collectionPath, col);
+            return (DavCollection) col.toNode();
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        Entry parent = entries.get(collectionPath.parent());
-        if (parent == null || !parent.collection) {
-            throw DavException.conflict("Parent collection does not exist: " + collectionPath.parent());
-        }
-        Entry col = Entry.collection(collectionPath, Instant.now());
-        entries.put(collectionPath, col);
-        return (DavCollection) col.toNode();
     }
 
     @Override
-    public synchronized void delete(GatewayPrincipal principal, DavPath path) {
+    public void delete(GatewayPrincipal principal, DavPath path) {
+        rwLock.writeLock().lock();
+        try {
+            deleteLocked(path);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    private void deleteLocked(DavPath path) {
         requireWritable();
         if (path.isRoot()) {
             throw DavException.forbidden("Cannot delete root collection");
@@ -221,7 +258,16 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
     }
 
     @Override
-    public synchronized void copy(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
+    public void copy(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
+        rwLock.writeLock().lock();
+        try {
+            copyLocked(source, destination, overwrite);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    private void copyLocked(DavPath source, DavPath destination, boolean overwrite) {
         requireWritable();
         Entry src = entries.get(source);
         if (src == null) {
@@ -238,7 +284,7 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
             if (!overwrite) {
                 throw DavException.preconditionFailed("Destination already exists", null);
             }
-            delete(principal, destination);
+            deleteLocked(destination);
         }
 
         List<DavPath> subtree = entries.keySet().stream()
@@ -253,178 +299,218 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
     }
 
     @Override
-    public synchronized void move(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
-        requireWritable();
-        if (source.isRoot()) {
-            throw DavException.forbidden("Cannot move root collection");
+    public void move(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            if (source.isRoot()) {
+                throw DavException.forbidden("Cannot move root collection");
+            }
+            copyLocked(source, destination, overwrite);
+            deleteLocked(source);
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        copy(principal, source, destination, overwrite);
-        delete(principal, source);
     }
 
     @Override
-    public synchronized Map<DavPropertyName, Integer> updateProperties(
+    public Map<DavPropertyName, Integer> updateProperties(
             GatewayPrincipal principal,
             DavPath path,
             List<DavPropertyUpdate> updates
     ) {
-        requireWritable();
-        Entry entry = entries.get(path);
-        if (entry == null) {
-            throw DavException.notFound("Resource not found: " + path);
-        }
-
-        Map<DavPropertyName, Integer> results = new LinkedHashMap<>();
-        for (DavPropertyUpdate u : updates) {
-            if ("DAV:".equals(u.name().namespaceUri())) {
-                results.put(u.name(), 403);
-            } else if (u.operation() == DavPropertyUpdate.Operation.SET) {
-                entry.customProperties.put(u.name(), u.value() == null ? "" : u.value());
-                entry.lastModifiedAt = Instant.now();
-                results.put(u.name(), 200);
-            } else {
-                entry.customProperties.remove(u.name());
-                entry.lastModifiedAt = Instant.now();
-                results.put(u.name(), 200);
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Entry entry = entries.get(path);
+            if (entry == null) {
+                throw DavException.notFound("Resource not found: " + path);
             }
+
+            Map<DavPropertyName, Integer> results = new LinkedHashMap<>();
+            for (DavPropertyUpdate u : updates) {
+                if ("DAV:".equals(u.name().namespaceUri())) {
+                    results.put(u.name(), 403);
+                } else if (u.operation() == DavPropertyUpdate.Operation.SET) {
+                    entry.customProperties.put(u.name(), u.value() == null ? "" : u.value());
+                    entry.lastModifiedAt = Instant.now();
+                    results.put(u.name(), 200);
+                } else {
+                    entry.customProperties.remove(u.name());
+                    entry.lastModifiedAt = Instant.now();
+                    results.put(u.name(), 200);
+                }
+            }
+            return results;
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        return results;
     }
 
     @Override
-    public synchronized DavDocument checkout(GatewayPrincipal principal, DavPath documentPath) {
-        requireWritable();
-        Entry entry = requireDocument(documentPath);
-        if (!entry.checkedOut) {
-            entry.checkedOut = true;
-            entry.reservationBytes = entry.bytes.clone();
-            entry.lastModifiedAt = Instant.now();
+    public DavDocument checkout(GatewayPrincipal principal, DavPath documentPath) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Entry entry = requireDocument(documentPath);
+            if (!entry.checkedOut) {
+                entry.checkedOut = true;
+                entry.reservationBytes = entry.bytes.clone();
+                entry.lastModifiedAt = Instant.now();
+            }
+            return (DavDocument) entry.toNode();
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        return (DavDocument) entry.toNode();
     }
 
     @Override
-    public synchronized DavDocument updateReservationContent(
+    public DavDocument updateReservationContent(
             GatewayPrincipal principal,
             DavPath documentPath,
             InputStream content,
             long contentLength,
             String contentType
     ) {
-        requireWritable();
-        Entry entry = requireDocument(documentPath);
-        byte[] data = readAllBytes(content);
-        if (!entry.checkedOut) {
-            entry.checkedOut = true;
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Entry entry = requireDocument(documentPath);
+            byte[] data = readAllBytes(content);
+            if (!entry.checkedOut) {
+                entry.checkedOut = true;
+            }
+            entry.reservationBytes = data;
+            entry.contentType = MimeTypeResolver.resolve(contentType, documentPath.name());
+            entry.lastModifiedAt = Instant.now();
+            return (DavDocument) entry.toNode();
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        entry.reservationBytes = data;
-        entry.contentType = MimeTypeResolver.resolve(contentType, documentPath.name());
-        entry.lastModifiedAt = Instant.now();
-        return (DavDocument) entry.toNode();
     }
 
     @Override
-    public synchronized DavDocument checkin(GatewayPrincipal principal, DavPath documentPath, boolean majorVersion) {
-        requireWritable();
-        Entry entry = requireDocument(documentPath);
-        if (!entry.checkedOut) {
-            throw DavException.conflict("Document is not checked out: " + documentPath);
-        }
-        if (entry.reservationBytes != null) {
-            entry.bytes = entry.reservationBytes;
-            entry.reservationBytes = null;
-        }
-        entry.checkedOut = false;
-        if (majorVersion) {
-            entry.majorVersion++;
-            entry.minorVersion = 0;
-        } else {
-            entry.minorVersion++;
-        }
-        Instant now = Instant.now();
-        entry.lastModifiedAt = now;
-        entry.recordVersion(principal != null ? principal.userId() : "anonymous", now);
-        return (DavDocument) entry.toNode();
-    }
-
-    @Override
-    public synchronized DavDocument uncheckout(GatewayPrincipal principal, DavPath documentPath) {
-        requireWritable();
-        Entry entry = requireDocument(documentPath);
-        if (!entry.checkedOut) {
-            throw DavException.conflict("Document is not checked out: " + documentPath);
-        }
-        entry.checkedOut = false;
-        entry.reservationBytes = null;
-        entry.lastModifiedAt = Instant.now();
-        return (DavDocument) entry.toNode();
-    }
-
-    @Override
-    public synchronized DavDocument promoteVersion(GatewayPrincipal principal, DavPath documentPath) {
-        requireWritable();
-        Entry entry = requireDocument(documentPath);
-        if (entry.minorVersion > 0) {
-            entry.majorVersion++;
-            entry.minorVersion = 0;
+    public DavDocument checkin(GatewayPrincipal principal, DavPath documentPath, boolean majorVersion) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Entry entry = requireDocument(documentPath);
+            if (!entry.checkedOut) {
+                throw DavException.conflict("Document is not checked out: " + documentPath);
+            }
+            if (entry.reservationBytes != null) {
+                entry.bytes = entry.reservationBytes;
+                entry.reservationBytes = null;
+            }
+            entry.checkedOut = false;
+            if (majorVersion) {
+                entry.majorVersion++;
+                entry.minorVersion = 0;
+            } else {
+                entry.minorVersion++;
+            }
             Instant now = Instant.now();
             entry.lastModifiedAt = now;
-            if (!entry.versions.isEmpty()) {
-                DavVersion last = entry.versions.get(entry.versions.size() - 1);
-                entry.versions.set(entry.versions.size() - 1, new DavVersion(
-                        last.versionId(),
-                        entry.majorVersion + ".0",
-                        entry.majorVersion,
-                        0,
-                        now,
-                        last.creator(),
-                        last.contentLength(),
-                        last.contentType(),
-                        true,
+            entry.recordVersion(principal != null ? principal.userId() : "anonymous", now);
+            return (DavDocument) entry.toNode();
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public DavDocument uncheckout(GatewayPrincipal principal, DavPath documentPath) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Entry entry = requireDocument(documentPath);
+            if (!entry.checkedOut) {
+                throw DavException.conflict("Document is not checked out: " + documentPath);
+            }
+            entry.checkedOut = false;
+            entry.reservationBytes = null;
+            entry.lastModifiedAt = Instant.now();
+            return (DavDocument) entry.toNode();
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public DavDocument promoteVersion(GatewayPrincipal principal, DavPath documentPath) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Entry entry = requireDocument(documentPath);
+            if (entry.minorVersion > 0) {
+                entry.majorVersion++;
+                entry.minorVersion = 0;
+                Instant now = Instant.now();
+                entry.lastModifiedAt = now;
+                if (!entry.versions.isEmpty()) {
+                    DavVersion last = entry.versions.get(entry.versions.size() - 1);
+                    entry.versions.set(entry.versions.size() - 1, new DavVersion(
+                            last.versionId(),
+                            entry.majorVersion + ".0",
+                            entry.majorVersion,
+                            0,
+                            now,
+                            last.creator(),
+                            last.contentLength(),
+                            last.contentType(),
+                            true,
+                            false
+                    ));
+                }
+            }
+            return (DavDocument) entry.toNode();
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public List<DavVersion> listVersions(GatewayPrincipal principal, DavPath documentPath) {
+        rwLock.readLock().lock();
+        try {
+            Entry entry = requireDocument(documentPath);
+            List<DavVersion> result = new ArrayList<>();
+            int count = entry.versions.size();
+            for (int i = 0; i < count; i++) {
+                DavVersion v = entry.versions.get(i);
+                boolean isCurrent = (i == count - 1);
+                result.add(new DavVersion(
+                        v.versionId(),
+                        v.versionLabel(),
+                        v.majorVersion(),
+                        v.minorVersion(),
+                        v.createdAt(),
+                        v.creator(),
+                        v.contentLength(),
+                        v.contentType(),
+                        isCurrent,
                         false
                 ));
             }
+            if (entry.checkedOut) {
+                byte[] resBytes = entry.activeBytes();
+                result.add(new DavVersion(
+                        "reservation-" + entry.id,
+                        "Reservation",
+                        entry.majorVersion,
+                        entry.minorVersion,
+                        entry.lastModifiedAt,
+                        principal != null ? principal.userId() : "anonymous",
+                        resBytes.length,
+                        entry.contentType,
+                        false,
+                        true
+                ));
+            }
+            return result;
+        } finally {
+            rwLock.readLock().unlock();
         }
-        return (DavDocument) entry.toNode();
-    }
-
-    @Override
-    public synchronized List<DavVersion> listVersions(GatewayPrincipal principal, DavPath documentPath) {
-        Entry entry = requireDocument(documentPath);
-        List<DavVersion> result = new ArrayList<>();
-        int count = entry.versions.size();
-        for (int i = 0; i < count; i++) {
-            DavVersion v = entry.versions.get(i);
-            boolean isCurrent = (i == count - 1);
-            result.add(new DavVersion(
-                    v.versionId(),
-                    v.versionLabel(),
-                    v.majorVersion(),
-                    v.minorVersion(),
-                    v.createdAt(),
-                    v.creator(),
-                    v.contentLength(),
-                    v.contentType(),
-                    isCurrent,
-                    false
-            ));
-        }
-        if (entry.checkedOut) {
-            byte[] resBytes = entry.activeBytes();
-            result.add(new DavVersion(
-                    "reservation-" + entry.id,
-                    "Reservation",
-                    entry.majorVersion,
-                    entry.minorVersion,
-                    entry.lastModifiedAt,
-                    principal != null ? principal.userId() : "anonymous",
-                    resBytes.length,
-                    entry.contentType,
-                    false,
-                    true
-            ));
-        }
-        return result;
     }
 
     private void requireWritable() {

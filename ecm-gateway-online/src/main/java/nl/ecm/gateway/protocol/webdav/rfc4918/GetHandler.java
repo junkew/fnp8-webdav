@@ -90,8 +90,10 @@ public class GetHandler implements WebDavMethodHandler {
         try (DavContentStream content = ctx.repository().openContent(ctx.principal(), node.path())) {
             long total = content.contentLength();
             String rangeHeader = ctx.header("Range");
+            String ifRangeHeader = ctx.header("If-Range");
 
-            if (rangeHeader != null && rangeHeader.startsWith("bytes=") && total > 0) {
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=") && total > 0
+                    && matchesIfRange(ifRangeHeader, content.etag(), content.lastModifiedAt())) {
                 streamByteRange(ctx, node, content, rangeHeader, total);
                 return;
             }
@@ -135,13 +137,27 @@ public class GetHandler implements WebDavMethodHandler {
         String startPart = spec.substring(0, dash).trim();
         String endPart = spec.substring(dash + 1).trim();
 
-        if (startPart.isEmpty()) {
-            long suffix = Long.parseLong(endPart);
-            start = Math.max(0L, total - suffix);
-            end = total - 1;
-        } else {
-            start = Long.parseLong(startPart);
-            end = endPart.isEmpty() ? total - 1 : Math.min(Long.parseLong(endPart), total - 1);
+        try {
+            if (startPart.isEmpty()) {
+                if (endPart.isEmpty()) {
+                    throw DavException.badRequest("Invalid Range header: " + rangeHeader);
+                }
+                long suffix = Long.parseLong(endPart);
+                if (suffix <= 0) {
+                    ctx.response()
+                            .setStatusCode(416)
+                            .putHeader("Content-Range", "bytes */" + total)
+                            .end();
+                    return;
+                }
+                start = Math.max(0L, total - suffix);
+                end = total - 1;
+            } else {
+                start = Long.parseLong(startPart);
+                end = endPart.isEmpty() ? total - 1 : Math.min(Long.parseLong(endPart), total - 1);
+            }
+        } catch (NumberFormatException e) {
+            throw DavException.badRequest("Invalid Range header: " + rangeHeader);
         }
 
         if (start < 0 || start >= total || end < start) {
@@ -218,6 +234,25 @@ public class GetHandler implements WebDavMethodHandler {
     private static boolean isVirtualSystemFile(DavNode node) {
         return node.customProperties() != null
                 && "true".equalsIgnoreCase(node.customProperties().get(FolderWritePolicy.PROP_INTERNAL_VIRTUAL_INFO));
+    }
+
+    static boolean matchesIfRange(String ifRangeHeader, String currentEtag, java.time.Instant lastModified) {
+        if (ifRangeHeader == null || ifRangeHeader.isBlank()) {
+            return true;
+        }
+        String trimmed = ifRangeHeader.trim();
+        if (trimmed.startsWith("\"") || trimmed.startsWith("W/") || trimmed.startsWith("w/")) {
+            // RFC 9110 §13.1.5 requires strong comparison for ETag in If-Range (weak ETags must not match)
+            if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) {
+                return false;
+            }
+            return currentEtag != null && trimmed.equals(currentEtag.trim());
+        }
+        if (lastModified != null) {
+            String formatted = DavContext.formatHttpDate(lastModified);
+            return trimmed.equals(formatted);
+        }
+        return false;
     }
 
     static boolean matchesIfNoneMatch(String ifNoneMatchHeader, String currentEtag) {

@@ -1,0 +1,55 @@
+name: Enterprise CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Markdown Eclipse Mylyn safety (no pipe tables)
+        run: |
+          if grep -rnE '^\|\s*-{3,}\s*\|' --include='*.md' .; then
+            echo "ERROR: Markdown pipe tables break Eclipse Mylyn WikiText TableBlock."
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ecm-admin-portal/src/main/webui/package-lock.json
+
+      - name: Build Admin Portal React/TypeScript UI
+        working-directory: ecm-admin-portal/src/main/webui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build, Test, Checkstyle, JaCoCo, SpotBugs & CycloneDX SBOM
+        if: hashFiles('local-repo/com/ibm/filenet/jace/5.7.0/jace-5.7.0.jar') != ''
+        run: ./mvnw verify -Pquality -B
+
+      - name: Upload CycloneDX SBOM
+        if: hashFiles('target/bom.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyclonedx-sbom
+          path: target/bom.*

@@ -35,6 +35,8 @@ public final class DavContext {
 
     public static final DateTimeFormatter RFC_1123 = DateTimeFormatter.RFC_1123_DATE_TIME.withZone(ZoneOffset.UTC);
     private static final Pattern LOCK_TOKEN_PATTERN = Pattern.compile("<([^>]+)>");
+    private static final Pattern NEGATED_LOCK_TOKEN_PATTERN = Pattern.compile(
+            "(?i)\\bNot\\s+<([^>]+)>");
 
     private final RoutingContext routingContext;
     private final DavPath path;
@@ -214,8 +216,8 @@ public final class DavContext {
 
     public Set<String> submittedLockTokens() {
         Set<String> tokens = new LinkedHashSet<>();
-        extractTokens(header("Lock-Token"), tokens);
-        extractTokens(header("If"), tokens);
+        extractTokens(header("Lock-Token"), tokens, false);
+        extractTokens(header("If"), tokens, true);
         return tokens;
     }
 
@@ -229,11 +231,14 @@ public final class DavContext {
         return tokens.stream().findFirst();
     }
 
-    private static void extractTokens(String headerValue, Set<String> out) {
+    static void extractTokens(String headerValue, Set<String> out, boolean honorNotClauses) {
         if (headerValue == null || headerValue.isBlank()) {
             return;
         }
-        Matcher m = LOCK_TOKEN_PATTERN.matcher(headerValue);
+        String effective = honorNotClauses
+                ? NEGATED_LOCK_TOKEN_PATTERN.matcher(headerValue).replaceAll(" ")
+                : headerValue;
+        Matcher m = LOCK_TOKEN_PATTERN.matcher(effective);
         boolean found = false;
         while (m.find()) {
             String candidate = stripAngleBrackets(m.group(1));
@@ -242,8 +247,8 @@ public final class DavContext {
                 found = true;
             }
         }
-        if (!found) {
-            String plain = stripAngleBrackets(headerValue);
+        if (!found && !honorNotClauses) {
+            String plain = stripAngleBrackets(effective);
             if (!plain.isEmpty()) {
                 out.add(plain);
             }

@@ -1,6 +1,5 @@
 package nl.ecm.gateway.ingest.sidecar;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -40,13 +39,13 @@ public class MdtoJsonSidecarParser implements MetadataSidecarParser {
         if (!lower.endsWith(".mdto") && !lower.endsWith(".mtdo") && !lower.endsWith(".mdto.json")) {
             return false;
         }
-        String trimmed = new String(rawBytes, StandardCharsets.UTF_8).trim();
+        String trimmed = MdtoXmlSidecarParser.stripUtf8Bom(rawBytes).trim();
         return trimmed.startsWith("{");
     }
 
     @Override
     public CanonicalIngestMetadata parse(Path sidecarFile, byte[] rawBytes) {
-        String text = new String(rawBytes, StandardCharsets.UTF_8).trim();
+        String text = MdtoXmlSidecarParser.stripUtf8Bom(rawBytes).trim();
         JsonObject root = new JsonObject(text);
         JsonObject body = root.containsKey("mdto") && root.getValue("mdto") instanceof JsonObject nested
                 ? nested

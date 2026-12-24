@@ -181,23 +181,33 @@ public final class FileNetAccessMaskDecoder {
         if (mask == 0) {
             return new LevelMatch("NONE", "Geen FileNet-rechten");
         }
+        int adminOnlyBits = AccessRight.WRITE_ACL_AS_INT
+                | AccessRight.WRITE_OWNER_AS_INT
+                | AccessRight.PRIVILEGED_WRITE_AS_INT
+                | AccessRight.MODIFY_RETENTION_AS_INT;
+        int destructiveOrAdminBits = adminOnlyBits | AccessRight.DELETE_AS_INT;
         if (forFolder) {
             if (mask == FULL_CONTROL_FOLDER_MASK
                     || hasAll(mask, AccessRight.READ_AS_INT | AccessRight.WRITE_AS_INT
                     | AccessRight.DELETE_AS_INT | AccessRight.WRITE_ACL_AS_INT)) {
                 return new LevelMatch("FULL_CONTROL_FOLDER", "Volledig beheer (Folder)");
             }
-            if (mask == WRITE_FOLDER_MASK
-                    || hasAll(mask, AccessRight.READ_AS_INT | AccessRight.WRITE_AS_INT
-                    | AccessRight.CREATE_CHILD_AS_INT | AccessRight.LINK_AS_INT)) {
-                return new LevelMatch("WRITE_FOLDER", "Map bewerken & submappen");
+            if (!hasAny(mask, adminOnlyBits)) {
+                if (mask == WRITE_FOLDER_MASK
+                        || hasAll(mask, AccessRight.READ_AS_INT | AccessRight.WRITE_AS_INT
+                        | AccessRight.CREATE_CHILD_AS_INT | AccessRight.LINK_AS_INT)) {
+                    return new LevelMatch("WRITE_FOLDER", "Map bewerken & submappen");
+                }
             }
-            if (mask == LINK_FOLDER_MASK
-                    || hasAll(mask, AccessRight.READ_AS_INT | AccessRight.LINK_AS_INT)) {
-                return new LevelMatch("LINK_FOLDER", "In map plaatsen (Filing)");
-            }
-            if (mask == VIEW_PROPERTIES_MASK || mask == AccessRight.READ_AS_INT) {
-                return new LevelMatch("VIEW_PROPERTIES", "Alleen eigenschappen zien");
+            if (!hasAny(mask, destructiveOrAdminBits)) {
+                int folderWriteBits = AccessRight.WRITE_AS_INT | AccessRight.CREATE_CHILD_AS_INT | AccessRight.UNLINK_AS_INT;
+                if (mask == LINK_FOLDER_MASK
+                        || (hasAll(mask, AccessRight.READ_AS_INT | AccessRight.LINK_AS_INT) && !hasAny(mask, folderWriteBits))) {
+                    return new LevelMatch("LINK_FOLDER", "In map plaatsen (Filing)");
+                }
+                if (mask == VIEW_PROPERTIES_MASK || mask == AccessRight.READ_AS_INT) {
+                    return new LevelMatch("VIEW_PROPERTIES", "Alleen eigenschappen zien");
+                }
             }
         } else {
             if (mask == FULL_CONTROL_DOCUMENT_MASK
@@ -205,26 +215,34 @@ public final class FileNetAccessMaskDecoder {
                     | AccessRight.WRITE_AS_INT | AccessRight.DELETE_AS_INT | AccessRight.WRITE_ACL_AS_INT)) {
                 return new LevelMatch("FULL_CONTROL_DOCUMENT", "Volledig beheer (Document)");
             }
-            if (mask == MAJOR_VERSION_DOCUMENT_MASK
-                    || hasAll(mask, AccessRight.VIEW_CONTENT_AS_INT | AccessRight.WRITE_AS_INT
-                    | AccessRight.MAJOR_VERSION_AS_INT)) {
-                return new LevelMatch("MAJOR_VERSION_DOCUMENT", "Bewerken + Definitieve versies");
+            if (!hasAny(mask, adminOnlyBits)) {
+                if (mask == MAJOR_VERSION_DOCUMENT_MASK
+                        || hasAll(mask, AccessRight.VIEW_CONTENT_AS_INT | AccessRight.WRITE_AS_INT
+                        | AccessRight.MAJOR_VERSION_AS_INT)) {
+                    return new LevelMatch("MAJOR_VERSION_DOCUMENT", "Bewerken + Definitieve versies");
+                }
+                if (mask == MINOR_VERSION_DOCUMENT_MASK
+                        || (hasAll(mask, AccessRight.VIEW_CONTENT_AS_INT | AccessRight.WRITE_AS_INT
+                        | AccessRight.MINOR_VERSION_AS_INT) && !hasAny(mask, AccessRight.MAJOR_VERSION_AS_INT))) {
+                    return new LevelMatch("MINOR_VERSION_DOCUMENT", "Bewerken + Conceptversies");
+                }
+                int versionBits = AccessRight.MAJOR_VERSION_AS_INT | AccessRight.MINOR_VERSION_AS_INT;
+                if (mask == WRITE_DOCUMENT_MASK
+                        || (hasAll(mask, AccessRight.VIEW_CONTENT_AS_INT | AccessRight.WRITE_AS_INT) && !hasAny(mask, versionBits))) {
+                    return new LevelMatch("WRITE_DOCUMENT", "Eigenschappen bewerken");
+                }
             }
-            if (mask == MINOR_VERSION_DOCUMENT_MASK
-                    || hasAll(mask, AccessRight.VIEW_CONTENT_AS_INT | AccessRight.WRITE_AS_INT
-                    | AccessRight.MINOR_VERSION_AS_INT)) {
-                return new LevelMatch("MINOR_VERSION_DOCUMENT", "Bewerken + Conceptversies");
-            }
-            if (mask == WRITE_DOCUMENT_MASK
-                    || hasAll(mask, AccessRight.VIEW_CONTENT_AS_INT | AccessRight.WRITE_AS_INT)) {
-                return new LevelMatch("WRITE_DOCUMENT", "Eigenschappen bewerken");
-            }
-            if (mask == VIEW_CONTENT_MASK
-                    || hasAll(mask, AccessRight.READ_AS_INT | AccessRight.VIEW_CONTENT_AS_INT)) {
-                return new LevelMatch("VIEW_CONTENT", "Inhoud bekijken (Lezer)");
-            }
-            if (mask == VIEW_PROPERTIES_MASK || mask == AccessRight.READ_AS_INT) {
-                return new LevelMatch("VIEW_PROPERTIES", "Alleen zien (Geen inhoud)");
+            if (!hasAny(mask, destructiveOrAdminBits)) {
+                int mutationBits = AccessRight.WRITE_AS_INT | AccessRight.MAJOR_VERSION_AS_INT
+                        | AccessRight.MINOR_VERSION_AS_INT | AccessRight.LINK_AS_INT
+                        | AccessRight.UNLINK_AS_INT | AccessRight.CHANGE_STATE_AS_INT | AccessRight.PUBLISH_AS_INT;
+                if (mask == VIEW_CONTENT_MASK
+                        || (hasAll(mask, AccessRight.READ_AS_INT | AccessRight.VIEW_CONTENT_AS_INT) && !hasAny(mask, mutationBits))) {
+                    return new LevelMatch("VIEW_CONTENT", "Inhoud bekijken (Lezer)");
+                }
+                if (mask == VIEW_PROPERTIES_MASK || mask == AccessRight.READ_AS_INT) {
+                    return new LevelMatch("VIEW_PROPERTIES", "Alleen zien (Geen inhoud)");
+                }
             }
         }
         return new LevelMatch("CUSTOM", "Maatwerk (" + grantedCount + " rechten)");

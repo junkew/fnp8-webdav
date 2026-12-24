@@ -122,7 +122,7 @@ class RestRbacAndStateApiTest {
         HttpResponse<String> specRes = send("GET", "/api/v1/openapi.json", null, null);
         assertEquals(200, specRes.statusCode());
         JsonObject spec = new JsonObject(specRes.body());
-        assertEquals("3.0.3", spec.getString("openapi"));
+        assertEquals("3.1.0", spec.getString("openapi"));
         assertTrue(spec.getJsonObject("paths").containsKey("/api/v1/acl/simulate"));
 
         HttpResponse<String> infoRes = send("GET", "/api/v1/info", null, "elwin");

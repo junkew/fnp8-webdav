@@ -34,11 +34,15 @@ public class MoveHandler implements WebDavMethodHandler {
     @Override
     public void handle(DavContext ctx) {
         DavPath dest = ctx.destinationPath();
+        if (ctx.path().equals(dest) || ctx.path().isAncestorOf(dest)) {
+            throw nl.ecm.gateway.core.domain.DavException.forbidden("Cannot move a resource into itself or its descendant");
+        }
         boolean overwrite = ctx.overwrite();
         Set<String> tokens = ctx.submittedLockTokens();
 
-        lockManager.assertUnlockedOrTokenValid(ctx.path(), tokens);
-        lockManager.assertUnlockedOrTokenValid(dest, tokens);
+        lockManager.assertSubtreeUnlockedOrTokenValid(ctx.path(), tokens);
+        lockManager.assertUnlockedOrTokenValid(ctx.path().parent(), tokens);
+        lockManager.assertSubtreeUnlockedOrTokenValid(dest, tokens);
         lockManager.assertUnlockedOrTokenValid(dest.parent(), tokens);
 
         boolean existed = ctx.repository().find(ctx.principal(), dest).isPresent();

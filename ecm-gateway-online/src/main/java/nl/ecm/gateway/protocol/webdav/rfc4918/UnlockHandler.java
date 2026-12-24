@@ -40,6 +40,12 @@ public class UnlockHandler implements WebDavMethodHandler {
         String token = ctx.submittedLockToken()
                 .orElseThrow(() -> DavException.badRequest("UNLOCK requires a Lock-Token header"));
 
+        for (DavLock active : lockManager.activeLocksFor(ctx.path())) {
+            if (active.token().equals(token) && !LockHandler.isLockOwnerOrAdmin(active, ctx.principal())) {
+                throw DavException.forbidden("Only the lock owner or an administrator may unlock this resource");
+            }
+        }
+
         Optional<DavLock> unlocked = lockManager.unlock(ctx.path(), token);
         if (unlocked.isEmpty()) {
             throw DavException.conflict("No active lock matching token " + token + " on " + ctx.path());

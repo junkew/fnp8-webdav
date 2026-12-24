@@ -107,6 +107,11 @@ public class DelegatingLockManager implements LockManager {
     }
 
     @Override
+    public void assertSubtreeUnlockedOrTokenValid(DavPath rootPath, Set<String> submittedTokens) {
+        active().assertSubtreeUnlockedOrTokenValid(rootPath, submittedTokens);
+    }
+
+    @Override
     public void markModified(DavPath path, Set<String> submittedTokens) {
         active().markModified(path, submittedTokens);
     }

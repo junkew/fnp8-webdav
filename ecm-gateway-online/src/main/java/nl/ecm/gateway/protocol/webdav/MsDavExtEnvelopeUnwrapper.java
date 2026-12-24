@@ -28,12 +28,14 @@ public final class MsDavExtEnvelopeUnwrapper {
             throw new DavException(415, "Invalid MSDAVEXTPrefixEncoded payload (too short)");
         }
         long propLen = readHex16(in);
-        if (propLen < 0 || 16L + propLen + 16L > totalLength) {
+        // Subtract instead of adding so huge unsigned/signed 64-bit propLen cannot overflow
+        if (propLen < 0 || propLen > totalLength - 32L) {
             throw new DavException(415, "Invalid MSDAVEXTPrefixEncoded property length: " + propLen);
         }
         skipFully(in, propLen);
         long fileLen = readHex16(in);
-        if (fileLen < 0 || 16L + propLen + 16L + fileLen != totalLength) {
+        long expectedFileLen = totalLength - 32L - propLen;
+        if (fileLen < 0 || fileLen != expectedFileLen) {
             throw new DavException(415, "Invalid MSDAVEXTPrefixEncoded file length: " + fileLen);
         }
         return new UnwrappedPayload(in, fileLen);

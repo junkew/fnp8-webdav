@@ -1,5 +1,6 @@
 package nl.ecm.gateway.core.rbac;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -12,6 +13,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavPath;
@@ -27,8 +30,23 @@ import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 @ApplicationScoped
 public class EffectivePermissionEvaluator {
 
+    private static final Duration ROLE_CACHE_TTL = Duration.ofSeconds(30);
+
     @Inject
     AppStateStoreRegistry stateRegistry;
+
+    private final Cache<String, Map<String, RoleDefinition>> roleIndexCache = Caffeine.newBuilder()
+            .maximumSize(8)
+            .expireAfterWrite(ROLE_CACHE_TTL)
+            .build();
+
+    /**
+     * Invalidates the short-TTL role catalog cache immediately after role mutations
+     * ({@code saveRole}, {@code deleteRole}, {@code resetDefaultRoles}).
+     */
+    public void invalidateRoleCache() {
+        roleIndexCache.invalidateAll();
+    }
 
     /**
      * Resolves all active (local + inherited) ACL assignments for {@code targetPath}.
@@ -94,10 +112,7 @@ public class EffectivePermissionEvaluator {
     public EffectivePermissions evaluate(AppStateStore store, GatewayPrincipal principal, DavPath targetPath) {
         ResolvedHierarchy resolved = resolveHierarchy(store, targetPath);
         List<AclAssignment> assignments = resolved.assignments();
-        Map<String, RoleDefinition> roleIndex = new LinkedHashMap<>();
-        for (RoleDefinition role : store.listRoles()) {
-            roleIndex.put(role.roleId(), role);
-        }
+        Map<String, RoleDefinition> roleIndex = getCachedRoleIndex(store);
 
         Set<String> matchedRoles = new LinkedHashSet<>();
         EnumSet<EcmCapability> folderCaps = EnumSet.noneOf(EcmCapability.class);
@@ -188,21 +203,38 @@ public class EffectivePermissionEvaluator {
         );
     }
 
-    private static List<ChainEntry> hierarchyFromTargetUpToBreak(AppStateStore store, DavPath targetPath) {
-        List<ChainEntry> chain = new ArrayList<>();
-        DavPath cursor = targetPath == null ? DavPath.ROOT : targetPath;
-        int hops = 0;
-        while (cursor != null && hops < 64) {
-            Optional<NodeAcl> acl = store.findNodeAcl(cursor);
-            chain.add(new ChainEntry(cursor, acl, hops));
-            if (acl.isPresent() && !acl.get().inheritFromParent()) {
-                break;
+    private Map<String, RoleDefinition> getCachedRoleIndex(AppStateStore store) {
+        String key = store.backendName() + "@" + System.identityHashCode(store);
+        return roleIndexCache.get(key, k -> {
+            Map<String, RoleDefinition> map = new LinkedHashMap<>();
+            for (RoleDefinition role : store.listRoles()) {
+                map.put(role.roleId(), role);
             }
+            return Map.copyOf(map);
+        });
+    }
+
+    private static List<ChainEntry> hierarchyFromTargetUpToBreak(AppStateStore store, DavPath targetPath) {
+        List<DavPath> ancestorPaths = new ArrayList<>();
+        DavPath cursor = targetPath == null ? DavPath.ROOT : targetPath;
+        int guard = 0;
+        while (cursor != null && guard++ < 64) {
+            ancestorPaths.add(cursor);
             if (cursor.isRoot()) {
                 break;
             }
             cursor = cursor.parent();
-            hops++;
+        }
+        // Single batched lookup (WHERE node_path = ANY(?) on PostgreSQL) instead of 2*depth sequential queries
+        Map<DavPath, NodeAcl> aclsByPath = store.findNodeAcls(ancestorPaths);
+        List<ChainEntry> chain = new ArrayList<>(ancestorPaths.size());
+        for (int hops = 0; hops < ancestorPaths.size(); hops++) {
+            DavPath p = ancestorPaths.get(hops);
+            Optional<NodeAcl> acl = Optional.ofNullable(aclsByPath.get(p));
+            chain.add(new ChainEntry(p, acl, hops));
+            if (acl.isPresent() && !acl.get().inheritFromParent()) {
+                break;
+            }
         }
         Collections.reverse(chain);
         return chain;

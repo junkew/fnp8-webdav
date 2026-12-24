@@ -1,5 +1,11 @@
 package nl.ecm.gateway.protocol.webdav.xml;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
@@ -8,19 +14,26 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-import nl.ecm.gateway.protocol.webdav.props.DavPropertyValue;
-import nl.ecm.gateway.protocol.webdav.props.PropertyResolver.ResolvedProperties;
+import javax.xml.stream.XMLOutputFactory;
+import javax.xml.stream.XMLStreamException;
+import javax.xml.stream.XMLStreamWriter;
+
 import nl.ecm.gateway.core.domain.DavNode;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.DavPropertyName;
 import nl.ecm.gateway.core.domain.DavVersion;
+import nl.ecm.gateway.protocol.webdav.props.DavPropertyValue;
+import nl.ecm.gateway.protocol.webdav.props.PropertyResolver.ResolvedProperties;
 
 /**
- * Generates standards-compliant RFC 4918 & RFC 3253 {@code 207 Multi-Status} XML responses.
+ * Generates standards-compliant RFC 4918 &amp; RFC 3253 {@code 207 Multi-Status} XML responses
+ * using streaming JDK StAX ({@link XMLStreamWriter}) to avoid large intermediate string allocations
+ * on wide folder listings.
  */
 public final class MultiStatusWriter {
 
     private static final DateTimeFormatter ISO_8601 = DateTimeFormatter.ISO_INSTANT.withZone(ZoneOffset.UTC);
+    private static final XMLOutputFactory XML_OUTPUT_FACTORY = XMLOutputFactory.newFactory();
 
     private MultiStatusWriter() {
     }
@@ -29,42 +42,76 @@ public final class MultiStatusWriter {
     }
 
     public static String writePropfind(List<PropfindEntry> entries) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(1024, entries.size() * 512));
+        writePropfind(entries, out);
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    public static void writePropfind(List<PropfindEntry> entries, OutputStream out) {
         Map<String, String> nsPrefixes = initBaseNamespaces();
         for (PropfindEntry e : entries) {
             e.properties().found().keySet().forEach(n -> registerNamespace(nsPrefixes, n.namespaceUri()));
             e.properties().notFound().forEach(n -> registerNamespace(nsPrefixes, n.namespaceUri()));
         }
 
-        StringBuilder sb = new StringBuilder(1024);
-        writeMultistatusOpen(sb, nsPrefixes);
+        try (Writer rawWriter = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {
+            XMLStreamWriter xw = XML_OUTPUT_FACTORY.createXMLStreamWriter(rawWriter);
+            writeMultistatusOpen(xw, nsPrefixes);
 
-        for (PropfindEntry entry : entries) {
-            sb.append("  <D:response>\n");
-            sb.append("    <D:href>").append(XmlUtil.escape(entry.node().path().toHref(entry.node().isCollection()))).append("</D:href>\n");
+            for (PropfindEntry entry : entries) {
+                xw.writeCharacters("\n  ");
+                xw.writeStartElement("D", "response", DavNamespaces.DAV);
 
-            Map<DavPropertyName, DavPropertyValue> found = entry.properties().found();
-            if (!found.isEmpty()) {
-                sb.append("    <D:propstat>\n      <D:prop>\n");
-                for (Map.Entry<DavPropertyName, DavPropertyValue> pe : found.entrySet()) {
-                    writePropTag(sb, nsPrefixes, pe.getKey(), pe.getValue());
+                xw.writeCharacters("\n    ");
+                writeTextElement(xw, "D", "href", DavNamespaces.DAV,
+                        entry.node().path().toHref(entry.node().isCollection()));
+
+                Map<DavPropertyName, DavPropertyValue> found = entry.properties().found();
+                if (!found.isEmpty()) {
+                    xw.writeCharacters("\n    ");
+                    xw.writeStartElement("D", "propstat", DavNamespaces.DAV);
+                    xw.writeCharacters("\n      ");
+                    xw.writeStartElement("D", "prop", DavNamespaces.DAV);
+                    for (Map.Entry<DavPropertyName, DavPropertyValue> pe : found.entrySet()) {
+                        writePropTag(xw, rawWriter, nsPrefixes, pe.getKey(), pe.getValue());
+                    }
+                    xw.writeCharacters("\n      ");
+                    xw.writeEndElement(); // prop
+                    xw.writeCharacters("\n      ");
+                    writeTextElement(xw, "D", "status", DavNamespaces.DAV, "HTTP/1.1 200 OK");
+                    xw.writeCharacters("\n    ");
+                    xw.writeEndElement(); // propstat
                 }
-                sb.append("      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n");
+
+                List<DavPropertyName> notFound = entry.properties().notFound();
+                if (!notFound.isEmpty()) {
+                    xw.writeCharacters("\n    ");
+                    xw.writeStartElement("D", "propstat", DavNamespaces.DAV);
+                    xw.writeCharacters("\n      ");
+                    xw.writeStartElement("D", "prop", DavNamespaces.DAV);
+                    for (DavPropertyName missing : notFound) {
+                        writeEmptyPropTag(xw, nsPrefixes, missing);
+                    }
+                    xw.writeCharacters("\n      ");
+                    xw.writeEndElement(); // prop
+                    xw.writeCharacters("\n      ");
+                    writeTextElement(xw, "D", "status", DavNamespaces.DAV, "HTTP/1.1 404 Not Found");
+                    xw.writeCharacters("\n    ");
+                    xw.writeEndElement(); // propstat
+                }
+
+                xw.writeCharacters("\n  ");
+                xw.writeEndElement(); // response
             }
 
-            List<DavPropertyName> notFound = entry.properties().notFound();
-            if (!notFound.isEmpty()) {
-                sb.append("    <D:propstat>\n      <D:prop>\n");
-                for (DavPropertyName missing : notFound) {
-                    writeEmptyPropTag(sb, nsPrefixes, missing);
-                }
-                sb.append("      </D:prop>\n      <D:status>HTTP/1.1 404 Not Found</D:status>\n    </D:propstat>\n");
-            }
-
-            sb.append("  </D:response>\n");
+            xw.writeCharacters("\n");
+            xw.writeEndElement(); // multistatus
+            xw.writeEndDocument();
+            xw.flush();
+            xw.close();
+        } catch (XMLStreamException | IOException e) {
+            throw new IllegalStateException("Failed streaming PROPFIND Multi-Status XML", e);
         }
-
-        sb.append("</D:multistatus>");
-        return sb.toString();
     }
 
     public static String writeProppatch(DavPath path, boolean collection, Map<DavPropertyName, Integer> results) {
@@ -76,51 +123,93 @@ public final class MultiStatusWriter {
             grouped.computeIfAbsent(e.getValue(), k -> new ArrayList<>()).add(e.getKey());
         }
 
-        StringBuilder sb = new StringBuilder(512);
-        writeMultistatusOpen(sb, nsPrefixes);
-        sb.append("  <D:response>\n");
-        sb.append("    <D:href>").append(XmlUtil.escape(path.toHref(collection))).append("</D:href>\n");
+        ByteArrayOutputStream out = new ByteArrayOutputStream(512);
+        try (Writer rawWriter = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {
+            XMLStreamWriter xw = XML_OUTPUT_FACTORY.createXMLStreamWriter(rawWriter);
+            writeMultistatusOpen(xw, nsPrefixes);
+            xw.writeCharacters("\n  ");
+            xw.writeStartElement("D", "response", DavNamespaces.DAV);
+            xw.writeCharacters("\n    ");
+            writeTextElement(xw, "D", "href", DavNamespaces.DAV, path.toHref(collection));
 
-        for (Map.Entry<Integer, List<DavPropertyName>> group : grouped.entrySet()) {
-            sb.append("    <D:propstat>\n      <D:prop>\n");
-            for (DavPropertyName prop : group.getValue()) {
-                writeEmptyPropTag(sb, nsPrefixes, prop);
+            for (Map.Entry<Integer, List<DavPropertyName>> group : grouped.entrySet()) {
+                xw.writeCharacters("\n    ");
+                xw.writeStartElement("D", "propstat", DavNamespaces.DAV);
+                xw.writeCharacters("\n      ");
+                xw.writeStartElement("D", "prop", DavNamespaces.DAV);
+                for (DavPropertyName prop : group.getValue()) {
+                    writeEmptyPropTag(xw, nsPrefixes, prop);
+                }
+                xw.writeCharacters("\n      ");
+                xw.writeEndElement(); // prop
+                xw.writeCharacters("\n      ");
+                writeTextElement(xw, "D", "status", DavNamespaces.DAV, "HTTP/1.1 " + statusLine(group.getKey()));
+                xw.writeCharacters("\n    ");
+                xw.writeEndElement(); // propstat
             }
-            sb.append("      </D:prop>\n      <D:status>HTTP/1.1 ").append(statusLine(group.getKey())).append("</D:status>\n    </D:propstat>\n");
-        }
 
-        sb.append("  </D:response>\n</D:multistatus>");
-        return sb.toString();
+            xw.writeCharacters("\n  ");
+            xw.writeEndElement(); // response
+            xw.writeCharacters("\n");
+            xw.writeEndElement(); // multistatus
+            xw.writeEndDocument();
+            xw.flush();
+            xw.close();
+        } catch (XMLStreamException | IOException e) {
+            throw new IllegalStateException("Failed streaming PROPPATCH Multi-Status XML", e);
+        }
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     public static String writeVersionTree(DavPath documentPath, List<DavVersion> versions) {
         Map<String, String> nsPrefixes = initBaseNamespaces();
-        StringBuilder sb = new StringBuilder(1024);
-        writeMultistatusOpen(sb, nsPrefixes);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(1024, versions.size() * 384));
+        try (Writer rawWriter = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {
+            XMLStreamWriter xw = XML_OUTPUT_FACTORY.createXMLStreamWriter(rawWriter);
+            writeMultistatusOpen(xw, nsPrefixes);
 
-        for (DavVersion v : versions) {
-            String versionHref = documentPath.toHref(false) + "?version=" + XmlUtil.escape(v.versionLabel());
-            sb.append("  <D:response>\n");
-            sb.append("    <D:href>").append(versionHref).append("</D:href>\n");
-            sb.append("    <D:propstat>\n      <D:prop>\n");
-            sb.append("        <D:version-name>").append(XmlUtil.escape(v.versionLabel())).append("</D:version-name>\n");
-            sb.append("        <D:creator-displayname>").append(XmlUtil.escape(v.creator())).append("</D:creator-displayname>\n");
-            sb.append("        <D:creationdate>")
-                    .append(v.createdAt() != null ? ISO_8601.format(v.createdAt().truncatedTo(ChronoUnit.SECONDS)) : "")
-                    .append("</D:creationdate>\n");
-            sb.append("        <D:getcontentlength>").append(v.contentLength()).append("</D:getcontentlength>\n");
-            sb.append("        <D:getcontenttype>").append(XmlUtil.escape(v.contentType())).append("</D:getcontenttype>\n");
-            sb.append("        <fn:VersionId>").append(XmlUtil.escape(v.versionId())).append("</fn:VersionId>\n");
-            sb.append("        <fn:MajorVersion>").append(v.majorVersion()).append("</fn:MajorVersion>\n");
-            sb.append("        <fn:MinorVersion>").append(v.minorVersion()).append("</fn:MinorVersion>\n");
-            sb.append("        <fn:IsCurrentVersion>").append(v.currentVersion()).append("</fn:IsCurrentVersion>\n");
-            sb.append("        <fn:IsReservation>").append(v.reservation()).append("</fn:IsReservation>\n");
-            sb.append("      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n");
-            sb.append("  </D:response>\n");
+            for (DavVersion v : versions) {
+                String versionHref = documentPath.toHref(false) + "?version=" + v.versionLabel();
+                xw.writeCharacters("\n  ");
+                xw.writeStartElement("D", "response", DavNamespaces.DAV);
+                xw.writeCharacters("\n    ");
+                writeTextElement(xw, "D", "href", DavNamespaces.DAV, versionHref);
+                xw.writeCharacters("\n    ");
+                xw.writeStartElement("D", "propstat", DavNamespaces.DAV);
+                xw.writeCharacters("\n      ");
+                xw.writeStartElement("D", "prop", DavNamespaces.DAV);
+
+                writeIndentedText(xw, "D", "version-name", DavNamespaces.DAV, v.versionLabel());
+                writeIndentedText(xw, "D", "creator-displayname", DavNamespaces.DAV, v.creator());
+                writeIndentedText(xw, "D", "creationdate", DavNamespaces.DAV,
+                        v.createdAt() != null ? ISO_8601.format(v.createdAt().truncatedTo(ChronoUnit.SECONDS)) : "");
+                writeIndentedText(xw, "D", "getcontentlength", DavNamespaces.DAV, String.valueOf(v.contentLength()));
+                writeIndentedText(xw, "D", "getcontenttype", DavNamespaces.DAV, v.contentType());
+                writeIndentedText(xw, "fn", "VersionId", DavNamespaces.FILENET, v.versionId());
+                writeIndentedText(xw, "fn", "MajorVersion", DavNamespaces.FILENET, String.valueOf(v.majorVersion()));
+                writeIndentedText(xw, "fn", "MinorVersion", DavNamespaces.FILENET, String.valueOf(v.minorVersion()));
+                writeIndentedText(xw, "fn", "IsCurrentVersion", DavNamespaces.FILENET, String.valueOf(v.currentVersion()));
+                writeIndentedText(xw, "fn", "IsReservation", DavNamespaces.FILENET, String.valueOf(v.reservation()));
+
+                xw.writeCharacters("\n      ");
+                xw.writeEndElement(); // prop
+                xw.writeCharacters("\n      ");
+                writeTextElement(xw, "D", "status", DavNamespaces.DAV, "HTTP/1.1 200 OK");
+                xw.writeCharacters("\n    ");
+                xw.writeEndElement(); // propstat
+                xw.writeCharacters("\n  ");
+                xw.writeEndElement(); // response
+            }
+
+            xw.writeCharacters("\n");
+            xw.writeEndElement(); // multistatus
+            xw.writeEndDocument();
+            xw.flush();
+            xw.close();
+        } catch (XMLStreamException | IOException e) {
+            throw new IllegalStateException("Failed streaming REPORT version-tree XML", e);
         }
-
-        sb.append("</D:multistatus>");
-        return sb.toString();
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     private static Map<String, String> initBaseNamespaces() {
@@ -138,36 +227,91 @@ public final class MultiStatusWriter {
         map.put(uri, "ns" + map.size());
     }
 
-    private static void writeMultistatusOpen(StringBuilder sb, Map<String, String> nsPrefixes) {
-        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<D:multistatus");
+    private static void writeMultistatusOpen(XMLStreamWriter xw, Map<String, String> nsPrefixes) throws XMLStreamException {
+        xw.writeStartDocument("UTF-8", "1.0");
+        xw.writeCharacters("\n");
+        xw.writeStartElement("D", "multistatus", DavNamespaces.DAV);
         for (Map.Entry<String, String> ns : nsPrefixes.entrySet()) {
-            sb.append(" xmlns:").append(ns.getValue()).append("=\"").append(XmlUtil.escape(ns.getKey())).append('"');
+            xw.writeNamespace(ns.getValue(), ns.getKey());
         }
-        sb.append(">\n");
     }
 
     private static void writePropTag(
-            StringBuilder sb,
+            XMLStreamWriter xw,
+            Writer rawWriter,
             Map<String, String> nsPrefixes,
             DavPropertyName name,
             DavPropertyValue value
-    ) {
-        String qName = qualifiedTag(nsPrefixes, name);
+    ) throws XMLStreamException, IOException {
+        String prefix = nsPrefixes.get(name.namespaceUri());
+        xw.writeCharacters("\n        ");
         if (value.content().isEmpty()) {
-            sb.append("        <").append(qName).append("/>\n");
+            writeEmptyElement(xw, prefix, name.localName(), name.namespaceUri());
             return;
         }
-        String rendered = value.xmlFragment() ? value.content() : XmlUtil.escape(value.content());
-        sb.append("        <").append(qName).append('>').append(rendered).append("</").append(qName).append(">\n");
+        if (prefix == null || prefix.isEmpty()) {
+            xw.writeStartElement(name.localName());
+        } else {
+            xw.writeStartElement(prefix, name.localName(), name.namespaceUri());
+        }
+        if (value.xmlFragment()) {
+            // Flush open tag '>' before writing pre-escaped XML child fragment (e.g. <D:collection/>)
+            xw.writeCharacters("");
+            xw.flush();
+            rawWriter.write(value.content());
+            rawWriter.flush();
+        } else {
+            xw.writeCharacters(value.content());
+        }
+        xw.writeEndElement();
     }
 
-    private static void writeEmptyPropTag(StringBuilder sb, Map<String, String> nsPrefixes, DavPropertyName name) {
-        sb.append("        <").append(qualifiedTag(nsPrefixes, name)).append("/>\n");
-    }
-
-    private static String qualifiedTag(Map<String, String> nsPrefixes, DavPropertyName name) {
+    private static void writeEmptyPropTag(
+            XMLStreamWriter xw,
+            Map<String, String> nsPrefixes,
+            DavPropertyName name
+    ) throws XMLStreamException {
         String prefix = nsPrefixes.get(name.namespaceUri());
-        return (prefix == null || prefix.isEmpty()) ? name.localName() : prefix + ":" + name.localName();
+        xw.writeCharacters("\n        ");
+        writeEmptyElement(xw, prefix, name.localName(), name.namespaceUri());
+    }
+
+    private static void writeEmptyElement(
+            XMLStreamWriter xw,
+            String prefix,
+            String localName,
+            String namespaceUri
+    ) throws XMLStreamException {
+        if (prefix == null || prefix.isEmpty()) {
+            xw.writeEmptyElement(localName);
+        } else {
+            xw.writeEmptyElement(prefix, localName, namespaceUri);
+        }
+    }
+
+    private static void writeIndentedText(
+            XMLStreamWriter xw,
+            String prefix,
+            String localName,
+            String namespaceUri,
+            String text
+    ) throws XMLStreamException {
+        xw.writeCharacters("\n        ");
+        writeTextElement(xw, prefix, localName, namespaceUri, text);
+    }
+
+    private static void writeTextElement(
+            XMLStreamWriter xw,
+            String prefix,
+            String localName,
+            String namespaceUri,
+            String text
+    ) throws XMLStreamException {
+        xw.writeStartElement(prefix, localName, namespaceUri);
+        if (text != null && !text.isEmpty()) {
+            xw.writeCharacters(text);
+        }
+        xw.writeEndElement();
     }
 
     private static String statusLine(int code) {

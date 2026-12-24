@@ -14,10 +14,11 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -27,6 +28,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 import nl.ecm.gateway.core.domain.DavDocument;
+import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.DavPropertyName;
 import nl.ecm.gateway.core.domain.DavPropertyUpdate;
@@ -41,23 +43,29 @@ import nl.ecm.gateway.ingest.domain.PreFlightReport;
 import nl.ecm.gateway.ingest.domain.PreFlightReport.PreFlightIssue;
 import nl.ecm.gateway.ingest.port.IngestLedger;
 import nl.ecm.gateway.ingest.sidecar.SidecarParserRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * High-volume, 2-phase archival bulk ingest engine designed for folder trees containing mixed
- * binary files (Office, PDF, ZIP, MSI, etc.) paired with pluggable {@code .mdto} sidecar metadata
- * files (JSON or XML, extensible to E-ARK / PREMIS).
+ * High-volume, TB-ready 2-phase archival bulk ingest engine designed for large folder trees
+ * paired with pluggable {@code .mdto} sidecar metadata files (JSON or XML).
  *
  * <ul>
- *   <li><strong>Pre-flight (dry-run):</strong> scans the entire tree without writing to the ECM,
- *       verifying sidecar syntax, orphan detection, and optional SHA-256 checksums.</li>
- *   <li><strong>Phase 1 (top-down folders):</strong> creates the folder hierarchy sequentially
- *       shallowest-first (preventing FileNet folder race conditions) and applies folder sidecars.</li>
- *   <li><strong>Phase 2 (parallel streaming files):</strong> bounded virtual-thread workers stream
- *       each file once with on-the-fly SHA-256 calculation, skip already-ingested items idempotently
- *       via {@link IngestLedger}, quarantine checksum mismatches, and persist canonical MDTO metadata.</li>
+ *   <li><strong>Pre-flight (dry-run):</strong> scans the tree without writing to the ECM, verifying
+ *       sidecar syntax, orphan detection, and sidecar-specified checksums (SHA-256, SHA-512, etc.).</li>
+ *   <li><strong>Phase 1 (top-down folders):</strong> creates the folder hierarchy shallowest-first
+ *       with verified metadata writes and retry on transient failures.</li>
+ *   <li><strong>Phase 2 (bounded streaming files):</strong> acquires concurrency permits before
+ *       dispatching virtual threads (bounded heap queue), performs single-pass SHA-256 + upload
+ *       where possible, verifies {@code updateProperties} status codes, retries transient I/O/5xx
+ *       errors with exponential backoff, and avoids {@code CopyOnWriteArrayList} O(N²) overhead.</li>
  * </ul>
  */
 public class BulkIngestEngine {
+
+    private static final Logger LOG = LoggerFactory.getLogger(BulkIngestEngine.class);
+    private static final int MAX_REPORT_ENTRIES = 10_000;
+    private static final int MAX_RETRY_ATTEMPTS = 3;
 
     public record IngestOptions(
             int maxConcurrency,
@@ -102,7 +110,6 @@ public class BulkIngestEngine {
         int checksumMismatches = 0;
         long totalBytes = 0L;
 
-        // Validate root and subfolder sidecars if present
         List<Path> allFoldersToCheck = new ArrayList<>();
         allFoldersToCheck.add(normalizedRoot);
         allFoldersToCheck.addAll(folders);
@@ -137,11 +144,12 @@ public class BulkIngestEngine {
             try {
                 CanonicalIngestMetadata meta = parserRegistry.parse(sc);
                 if (verifyChecksums && meta.checksumValue() != null && !meta.checksumValue().isBlank()) {
-                    String actualSha = computeSha256(file);
-                    if (!actualSha.equalsIgnoreCase(meta.checksumValue())) {
+                    String alg = normalizeDigestAlgorithm(meta.checksumAlgorithm());
+                    String actualDigest = computeDigest(file, alg);
+                    if (!actualDigest.equalsIgnoreCase(meta.checksumValue().trim())) {
                         checksumMismatches++;
                         issues.add(new PreFlightIssue("ERROR", relPath, "CHECKSUM_MISMATCH",
-                                "Verwacht SHA-256=" + meta.checksumValue() + ", maar werkelijk=" + actualSha));
+                                "Verwacht " + alg + "=" + meta.checksumValue() + ", maar werkelijk=" + actualDigest));
                     }
                 }
             } catch (Exception e) {
@@ -173,8 +181,7 @@ public class BulkIngestEngine {
     }
 
     /**
-     * Executes the 2-phase archival bulk ingest into any {@link DavRepository} adapter
-     * ({@code LocalFileSystemDavRepository}, {@code FileNetDavRepository}, {@code InMemoryDavRepository}, etc.).
+     * Executes the 2-phase archival bulk ingest into any {@link DavRepository} adapter.
      */
     public IngestReport ingest(
             Path sourceRoot,
@@ -190,80 +197,84 @@ public class BulkIngestEngine {
             throw new IllegalArgumentException("Bronmap bestaat niet: " + normalizedRoot);
         }
 
+        // Phase 1: Discover and create all folders top-down (shallowest first)
         List<Path> folders = new ArrayList<>();
-        List<Path> contentFiles = new ArrayList<>();
-        List<Path> sidecarFiles = new ArrayList<>();
-        scanTree(normalizedRoot, folders, contentFiles, sidecarFiles);
+        try (Stream<Path> dirWalk = Files.walk(normalizedRoot)) {
+            dirWalk.filter(p -> !p.equals(normalizedRoot) && Files.isDirectory(p))
+                    .forEach(folders::add);
+        }
+        folders.sort(Comparator.comparingInt((Path p) -> normalizedRoot.relativize(p).getNameCount())
+                .thenComparing(Path::toString));
 
-        // Phase 1: Create all folders top-down (shallowest first) to avoid parent creation races
         int foldersCreated = 0;
         if (ensureFolderExists(targetRepo, principal, targetRoot)) {
             foldersCreated++;
         }
-        Optional<Path> rootSidecar = findFolderSidecar(normalizedRoot);
-        if (rootSidecar.isPresent()) {
-            try {
-                CanonicalIngestMetadata meta = parserRegistry.parse(rootSidecar.get());
-                applyMetadata(targetRepo, principal, targetRoot, meta, options.preserveRawSidecarProperty());
-            } catch (Exception ignore) {
-            }
-        }
-        folders.sort(Comparator.comparingInt(p -> normalizedRoot.relativize(p).getNameCount()));
+        applyFolderSidecarIfPresent(normalizedRoot, targetRoot, targetRepo, principal, options);
         for (Path folder : folders) {
             DavPath davFolder = toTargetDavPath(normalizedRoot, folder, targetRoot);
             if (ensureFolderExists(targetRepo, principal, davFolder)) {
                 foldersCreated++;
             }
-            Optional<Path> folderSidecar = findFolderSidecar(folder);
-            if (folderSidecar.isPresent()) {
-                try {
-                    CanonicalIngestMetadata meta = parserRegistry.parse(folderSidecar.get());
-                    applyMetadata(targetRepo, principal, davFolder, meta, options.preserveRawSidecarProperty());
-                } catch (Exception ignore) {
-                }
-            }
+            applyFolderSidecarIfPresent(folder, davFolder, targetRepo, principal, options);
         }
 
-        // Phase 2: Stream documents in parallel with bounded virtual threads
+        // Phase 2: Stream content files lazily with backpressure-gated virtual threads (O(1) queue memory)
         AtomicInteger ingested = new AtomicInteger();
         AtomicInteger skipped = new AtomicInteger();
         AtomicInteger quarantined = new AtomicInteger();
         AtomicInteger failed = new AtomicInteger();
         AtomicLong totalBytes = new AtomicLong();
-        List<IngestLedgerEntry> runEntries = new CopyOnWriteArrayList<>();
+        AtomicInteger reportEntryCount = new AtomicInteger();
+        ConcurrentLinkedQueue<IngestLedgerEntry> runEntries = new ConcurrentLinkedQueue<>();
 
         int concurrency = Math.max(1, options.maxConcurrency());
         Semaphore permits = new Semaphore(concurrency);
-        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            List<Future<?>> futures = new ArrayList<>();
-            for (Path file : contentFiles) {
-                futures.add(executor.submit(() -> {
+        List<Future<?>> inFlight = new ArrayList<>();
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+             Stream<Path> fileWalk = Files.walk(normalizedRoot)) {
+            var it = fileWalk
+                    .filter(p -> Files.isRegularFile(p) && !SidecarParserRegistry.isSidecarFile(p))
+                    .iterator();
+            while (it.hasNext()) {
+                Path file = it.next();
+                try {
+                    // Acquire permit BEFORE submitting so 1M files do not allocate 1M pending tasks in heap
+                    permits.acquire();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    failed.incrementAndGet();
+                    break;
+                }
+                Future<?> future = executor.submit(() -> {
                     try {
-                        permits.acquire();
-                        try {
-                            IngestLedgerEntry entry = ingestSingleFile(
-                                    normalizedRoot, file, targetRoot, targetRepo, principal, ledger, options
-                            );
+                        IngestLedgerEntry entry = ingestSingleFile(
+                                normalizedRoot, file, targetRoot, targetRepo, principal, ledger, options
+                        );
+                        if (reportEntryCount.incrementAndGet() <= MAX_REPORT_ENTRIES) {
                             runEntries.add(entry);
-                            switch (entry.status()) {
-                                case INGESTED -> {
-                                    ingested.incrementAndGet();
-                                    totalBytes.addAndGet(entry.byteSize());
-                                }
-                                case SKIPPED_ALREADY_INGESTED -> skipped.incrementAndGet();
-                                case QUARANTINED -> quarantined.incrementAndGet();
-                                default -> failed.incrementAndGet();
-                            }
-                        } finally {
-                            permits.release();
                         }
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        failed.incrementAndGet();
+                        switch (entry.status()) {
+                            case INGESTED -> {
+                                ingested.incrementAndGet();
+                                totalBytes.addAndGet(entry.byteSize());
+                            }
+                            case SKIPPED_ALREADY_INGESTED -> skipped.incrementAndGet();
+                            case QUARANTINED -> quarantined.incrementAndGet();
+                            default -> failed.incrementAndGet();
+                        }
+                    } finally {
+                        permits.release();
                     }
-                }));
+                });
+                inFlight.add(future);
+                // Periodically prune completed futures to keep list bounded on massive trees
+                if (inFlight.size() >= concurrency * 4) {
+                    drainCompletedFutures(inFlight, failed);
+                }
             }
-            for (Future<?> f : futures) {
+            for (Future<?> f : inFlight) {
                 try {
                     f.get();
                 } catch (Exception e) {
@@ -285,6 +296,25 @@ public class BulkIngestEngine {
         );
     }
 
+    private void applyFolderSidecarIfPresent(
+            Path folder,
+            DavPath davFolder,
+            DavRepository targetRepo,
+            GatewayPrincipal principal,
+            IngestOptions options
+    ) {
+        Optional<Path> sidecar = findFolderSidecar(folder);
+        if (sidecar.isEmpty()) {
+            return;
+        }
+        try {
+            CanonicalIngestMetadata meta = parserRegistry.parse(sidecar.get());
+            applyMetadataWithRetry(targetRepo, principal, davFolder, meta, options.preserveRawSidecarProperty());
+        } catch (Exception e) {
+            LOG.warn("Failed applying folder sidecar for {}: {}", davFolder, e.getMessage());
+        }
+    }
+
     private IngestLedgerEntry ingestSingleFile(
             Path sourceRoot,
             Path file,
@@ -297,7 +327,7 @@ public class BulkIngestEngine {
         String relPath = rel(sourceRoot, file);
         DavPath targetDavPath = toTargetDavPath(sourceRoot, file, targetRoot);
         long size = 0L;
-        String actualSha = "";
+        String actualSha256 = "";
         String sourceId = "";
 
         try {
@@ -326,53 +356,65 @@ public class BulkIngestEngine {
                 return q;
             }
 
-            // Compute SHA-256 to verify idempotency and sidecar checksum before writing to ECM
-            actualSha = computeSha256(file);
-            if (ledger.isAlreadyIngested(relPath, actualSha)) {
-                return new IngestLedgerEntry(
-                        relPath, targetDavPath.value(), sourceId, actualSha, size,
-                        IngestStatus.SKIPPED_ALREADY_INGESTED,
-                        ledger.find(relPath).map(IngestLedgerEntry::ecmObjectId).orElse(""),
-                        "", Instant.now()
-                );
-            }
-
-            if (options.verifyChecksums() && metadata != null
-                    && metadata.checksumValue() != null && !metadata.checksumValue().isBlank()
-                    && !actualSha.equalsIgnoreCase(metadata.checksumValue())) {
-                IngestLedgerEntry q = new IngestLedgerEntry(
-                        relPath, targetDavPath.value(), sourceId, actualSha, size,
-                        IngestStatus.QUARANTINED, "",
-                        "SHA-256 mismatch: sidecar=" + metadata.checksumValue() + ", bestand=" + actualSha,
-                        Instant.now()
-                );
-                ledger.record(q);
-                return q;
-            }
+            boolean hasPriorLedgerEntry = ledger.find(relPath).isPresent();
+            boolean hasSidecarChecksum = options.verifyChecksums()
+                    && metadata != null
+                    && metadata.checksumValue() != null
+                    && !metadata.checksumValue().isBlank();
 
             String mime = MimeTypeResolver.resolve(null, file.getFileName().toString());
             DavDocument saved;
-            try (InputStream rawIn = Files.newInputStream(file)) {
-                saved = targetRepo.putDocument(principal, targetDavPath, rawIn, size, mime, null);
+
+            if (!hasPriorLedgerEntry && !hasSidecarChecksum) {
+                // Fast single-pass streaming upload: calculate SHA-256 on the fly during putDocument!
+                UploadWithDigest uploaded = uploadSinglePassWithRetry(targetRepo, principal, targetDavPath, file, size, mime);
+                saved = uploaded.document();
+                actualSha256 = uploaded.sha256();
+            } else {
+                String expectedAlg = hasSidecarChecksum
+                        ? normalizeDigestAlgorithm(metadata.checksumAlgorithm())
+                        : "SHA-256";
+                DigestPair digests = computeSha256AndTargetDigest(file, expectedAlg);
+                actualSha256 = digests.sha256();
+
+                if (ledger.isAlreadyIngested(relPath, actualSha256)) {
+                    return new IngestLedgerEntry(
+                            relPath, targetDavPath.value(), sourceId, actualSha256, size,
+                            IngestStatus.SKIPPED_ALREADY_INGESTED,
+                            ledger.find(relPath).map(IngestLedgerEntry::ecmObjectId).orElse(""),
+                            "", Instant.now()
+                    );
+                }
+                if (hasSidecarChecksum && !digests.targetDigest().equalsIgnoreCase(metadata.checksumValue().trim())) {
+                    IngestLedgerEntry q = new IngestLedgerEntry(
+                            relPath, targetDavPath.value(), sourceId, actualSha256, size,
+                            IngestStatus.QUARANTINED, "",
+                            expectedAlg + " mismatch: sidecar=" + metadata.checksumValue() + ", bestand=" + digests.targetDigest(),
+                            Instant.now()
+                    );
+                    ledger.record(q);
+                    return q;
+                }
+                saved = uploadWithRetry(targetRepo, principal, targetDavPath, file, size, mime);
             }
 
             if (metadata != null) {
-                applyMetadata(targetRepo, principal, targetDavPath, metadata, options.preserveRawSidecarProperty());
+                applyMetadataWithRetry(targetRepo, principal, targetDavPath, metadata, options.preserveRawSidecarProperty());
             } else {
-                targetRepo.updateProperties(principal, targetDavPath, List.of(
-                        DavPropertyUpdate.set(new DavPropertyName(CanonicalIngestMetadata.MDTO_NAMESPACE, "IngestSha256"), actualSha)
+                updatePropertiesStrictWithRetry(targetRepo, principal, targetDavPath, List.of(
+                        DavPropertyUpdate.set(new DavPropertyName(CanonicalIngestMetadata.MDTO_NAMESPACE, "IngestSha256"), actualSha256)
                 ));
             }
 
             IngestLedgerEntry done = new IngestLedgerEntry(
-                    relPath, targetDavPath.value(), sourceId, actualSha, size,
+                    relPath, targetDavPath.value(), sourceId, actualSha256, size,
                     IngestStatus.INGESTED, saved.id(), "", Instant.now()
             );
             ledger.record(done);
             return done;
         } catch (Exception e) {
             IngestLedgerEntry err = new IngestLedgerEntry(
-                    relPath, targetDavPath.value(), sourceId, actualSha, size,
+                    relPath, targetDavPath.value(), sourceId, actualSha256, size,
                     IngestStatus.FAILED, "", e.getMessage(), Instant.now()
             );
             ledger.record(err);
@@ -380,13 +422,52 @@ public class BulkIngestEngine {
         }
     }
 
-    private static void applyMetadata(
+    private record UploadWithDigest(DavDocument document, String sha256) {
+    }
+
+    private record DigestPair(String sha256, String targetDigest) {
+    }
+
+    private static UploadWithDigest uploadSinglePassWithRetry(
+            DavRepository repo,
+            GatewayPrincipal principal,
+            DavPath targetPath,
+            Path file,
+            long size,
+            String mime
+    ) throws Exception {
+        return withRetry(() -> {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (InputStream rawIn = Files.newInputStream(file);
+                 DigestInputStream dis = new DigestInputStream(rawIn, md)) {
+                DavDocument doc = repo.putDocument(principal, targetPath, dis, size, mime, null);
+                return new UploadWithDigest(doc, HexFormat.of().formatHex(md.digest()));
+            }
+        });
+    }
+
+    private static DavDocument uploadWithRetry(
+            DavRepository repo,
+            GatewayPrincipal principal,
+            DavPath targetPath,
+            Path file,
+            long size,
+            String mime
+    ) throws Exception {
+        return withRetry(() -> {
+            try (InputStream rawIn = Files.newInputStream(file)) {
+                return repo.putDocument(principal, targetPath, rawIn, size, mime, null);
+            }
+        });
+    }
+
+    private static void applyMetadataWithRetry(
             DavRepository repo,
             GatewayPrincipal principal,
             DavPath path,
             CanonicalIngestMetadata meta,
             boolean preserveRawSidecarProperty
-    ) {
+    ) throws Exception {
         Map<DavPropertyName, String> props = new LinkedHashMap<>(meta.toDavProperties());
         if (preserveRawSidecarProperty && meta.rawSidecarBytes().length > 0) {
             props.put(new DavPropertyName(CanonicalIngestMetadata.MDTO_NAMESPACE, "RawSidecar"), meta.rawSidecarAsString());
@@ -394,11 +475,86 @@ public class BulkIngestEngine {
         if (props.isEmpty()) {
             return;
         }
-        List<DavPropertyUpdate> updates = new ArrayList<>();
+        List<DavPropertyUpdate> updates = new ArrayList<>(props.size());
         for (Map.Entry<DavPropertyName, String> e : props.entrySet()) {
             updates.add(DavPropertyUpdate.set(e.getKey(), e.getValue()));
         }
-        repo.updateProperties(principal, path, updates);
+        updatePropertiesStrictWithRetry(repo, principal, path, updates);
+    }
+
+    private static void updatePropertiesStrictWithRetry(
+            DavRepository repo,
+            GatewayPrincipal principal,
+            DavPath path,
+            List<DavPropertyUpdate> updates
+    ) throws Exception {
+        withRetry(() -> {
+            Map<DavPropertyName, Integer> results = repo.updateProperties(principal, path, updates);
+            if (results != null) {
+                List<String> failedProps = new ArrayList<>();
+                for (Map.Entry<DavPropertyName, Integer> entry : results.entrySet()) {
+                    Integer status = entry.getValue();
+                    if (status != null && status >= 400) {
+                        failedProps.add(entry.getKey().localName() + "=" + status);
+                    }
+                }
+                if (!failedProps.isEmpty()) {
+                    throw new IOException("Metadata update failed on " + path + ": " + String.join(", ", failedProps));
+                }
+            }
+            return null;
+        });
+    }
+
+    @FunctionalInterface
+    private interface RetryableAction<T> {
+        T run() throws Exception;
+    }
+
+    private static <T> T withRetry(RetryableAction<T> action) throws Exception {
+        Exception last = null;
+        long backoffMs = 200L;
+        for (int attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+            try {
+                return action.run();
+            } catch (Exception e) {
+                last = e;
+                if (!isRetryable(e) || attempt >= MAX_RETRY_ATTEMPTS) {
+                    throw e;
+                }
+                try {
+                    Thread.sleep(backoffMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+                backoffMs *= 3L;
+            }
+        }
+        throw last;
+    }
+
+    private static boolean isRetryable(Exception e) {
+        if (e instanceof DavException de) {
+            int code = de.statusCode();
+            return code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+        }
+        return e instanceof IOException;
+    }
+
+    private static void drainCompletedFutures(List<Future<?>> futures, AtomicInteger failed) {
+        var it = futures.iterator();
+        while (it.hasNext()) {
+            Future<?> f = it.next();
+            if (f.isDone()) {
+                it.remove();
+                try {
+                    f.get();
+                } catch (Exception e) {
+                    failed.incrementAndGet();
+                }
+            }
+        }
     }
 
     private static boolean ensureFolderExists(DavRepository repo, GatewayPrincipal principal, DavPath folderPath) {
@@ -480,9 +636,29 @@ public class BulkIngestEngine {
         return root.relativize(entry).toString().replace('\\', '/');
     }
 
+    static String normalizeDigestAlgorithm(String rawAlgorithm) {
+        if (rawAlgorithm == null || rawAlgorithm.isBlank()) {
+            return "SHA-256";
+        }
+        String norm = rawAlgorithm.trim().toUpperCase(Locale.ROOT).replace("_", "-");
+        return switch (norm) {
+            case "SHA256", "SHA-256" -> "SHA-256";
+            case "SHA512", "SHA-512" -> "SHA-512";
+            case "SHA384", "SHA-384" -> "SHA-384";
+            case "SHA1", "SHA-1" -> "SHA-1";
+            case "MD5" -> "MD5";
+            default -> norm;
+        };
+    }
+
     public static String computeSha256(Path file) throws IOException {
+        return computeDigest(file, "SHA-256");
+    }
+
+    public static String computeDigest(Path file, String algorithm) throws IOException {
+        String jcaName = normalizeDigestAlgorithm(algorithm);
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            MessageDigest md = MessageDigest.getInstance(jcaName);
             byte[] buf = new byte[64 * 1024];
             try (DigestInputStream dis = new DigestInputStream(Files.newInputStream(file), md)) {
                 while (dis.read(buf) != -1) {
@@ -491,7 +667,33 @@ public class BulkIngestEngine {
             }
             return HexFormat.of().formatHex(md.digest());
         } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
+            throw new IllegalArgumentException("Niet-ondersteund checksum-algoritme: " + algorithm, e);
+        }
+    }
+
+    private static DigestPair computeSha256AndTargetDigest(Path file, String targetAlg) throws IOException {
+        String normTarget = normalizeDigestAlgorithm(targetAlg);
+        if ("SHA-256".equals(normTarget)) {
+            String sha = computeDigest(file, "SHA-256");
+            return new DigestPair(sha, sha);
+        }
+        try {
+            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+            MessageDigest target = MessageDigest.getInstance(normTarget);
+            byte[] buf = new byte[64 * 1024];
+            try (InputStream in = Files.newInputStream(file)) {
+                int read;
+                while ((read = in.read(buf)) != -1) {
+                    sha256.update(buf, 0, read);
+                    target.update(buf, 0, read);
+                }
+            }
+            return new DigestPair(
+                    HexFormat.of().formatHex(sha256.digest()),
+                    HexFormat.of().formatHex(target.digest())
+            );
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalArgumentException("Niet-ondersteund checksum-algoritme: " + targetAlg, e);
         }
     }
 }

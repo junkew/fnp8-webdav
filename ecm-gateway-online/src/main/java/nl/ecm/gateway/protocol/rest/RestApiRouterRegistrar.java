@@ -74,7 +74,19 @@ public class RestApiRouterRegistrar {
     RestRbacAdminApiHandler rbacApi;
 
     @Inject
+    RestRoleAndScopeApiHandler roleScopeApi;
+
+    @Inject
+    RestDirectoryApiHandler directoryApi;
+
+    @Inject
+    RestUserStateApiHandler userStateApi;
+
+    @Inject
     SecurityAlertEmitter alertEmitter;
+
+    @Inject
+    nl.ecm.gateway.observability.GatewayWireTapFilter wireTapFilter;
 
     void registerRoutes(@Observes Router router) {
         router.route("/api/v1/*").order(-700).handler(this::applyCorsAndHeaders);
@@ -104,18 +116,18 @@ public class RestApiRouterRegistrar {
         router.put("/api/v1/nodes/policy").order(10).handler(ctx -> runAuthWithBody(ctx, contentApi::savePolicy));
 
         // Capabilities, Configurable Role Catalog & Live Directory Overview (Phases 1 & 2)
-        router.get("/api/v1/admin/context").order(10).handler(ctx -> runAuth(ctx, rbacApi::getAdminContext));
-        router.get("/api/v1/capabilities").order(10).handler(ctx -> runAuth(ctx, rbacApi::listCapabilities));
-        router.get("/api/v1/directory/groups").order(10).handler(ctx -> runAuth(ctx, rbacApi::listDirectoryGroups));
-        router.get("/api/v1/directory/users").order(10).handler(ctx -> runAuth(ctx, rbacApi::listDirectoryUsers));
-        router.get("/api/v1/directory/users/groups").order(10).handler(ctx -> runAuth(ctx, rbacApi::resolveDirectoryUserGroups));
-        router.get("/api/v1/scopes").order(10).handler(ctx -> runAuth(ctx, rbacApi::listScopes));
-        router.put("/api/v1/scopes/:scopeId").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::saveScope));
-        router.delete("/api/v1/scopes/:scopeId").order(10).handler(ctx -> runAuth(ctx, rbacApi::deleteScope));
-        router.get("/api/v1/roles").order(10).handler(ctx -> runAuth(ctx, rbacApi::listRoles));
-        router.put("/api/v1/roles/:roleId").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::saveRole));
-        router.delete("/api/v1/roles/:roleId").order(10).handler(ctx -> runAuth(ctx, rbacApi::deleteRole));
-        router.post("/api/v1/roles/reset").order(10).handler(ctx -> runAuth(ctx, rbacApi::resetRoles));
+        router.get("/api/v1/admin/context").order(10).handler(ctx -> runAuth(ctx, roleScopeApi::getAdminContext));
+        router.get("/api/v1/capabilities").order(10).handler(ctx -> runAuth(ctx, roleScopeApi::listCapabilities));
+        router.get("/api/v1/directory/groups").order(10).handler(ctx -> runAuth(ctx, directoryApi::listDirectoryGroups));
+        router.get("/api/v1/directory/users").order(10).handler(ctx -> runAuth(ctx, directoryApi::listDirectoryUsers));
+        router.get("/api/v1/directory/users/groups").order(10).handler(ctx -> runAuth(ctx, directoryApi::resolveDirectoryUserGroups));
+        router.get("/api/v1/scopes").order(10).handler(ctx -> runAuth(ctx, roleScopeApi::listScopes));
+        router.put("/api/v1/scopes/:scopeId").order(10).handler(ctx -> runAuthWithBody(ctx, roleScopeApi::saveScope));
+        router.delete("/api/v1/scopes/:scopeId").order(10).handler(ctx -> runAuth(ctx, roleScopeApi::deleteScope));
+        router.get("/api/v1/roles").order(10).handler(ctx -> runAuth(ctx, roleScopeApi::listRoles));
+        router.put("/api/v1/roles/:roleId").order(10).handler(ctx -> runAuthWithBody(ctx, roleScopeApi::saveRole));
+        router.delete("/api/v1/roles/:roleId").order(10).handler(ctx -> runAuth(ctx, roleScopeApi::deleteRole));
+        router.post("/api/v1/roles/reset").order(10).handler(ctx -> runAuth(ctx, roleScopeApi::resetRoles));
 
         // Node ACL Management, Direct FileNet CPE Source-of-Truth, Simulator & Governance Tools
         router.get("/api/v1/acl").order(10).handler(ctx -> runAuth(ctx, rbacApi::getNodeAcl));
@@ -131,13 +143,13 @@ public class RestApiRouterRegistrar {
         router.get("/api/v1/acl/audit-log").order(10).handler(ctx -> runAuth(ctx, rbacApi::listAclAuditLog));
 
         // Per-User App State (Favorites & Subscriptions — PostgreSQL or Filesystem)
-        router.get("/api/v1/favorites").order(10).handler(ctx -> runAuth(ctx, rbacApi::listFavorites));
-        router.post("/api/v1/favorites").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::saveFavorite));
-        router.delete("/api/v1/favorites").order(10).handler(ctx -> runAuth(ctx, rbacApi::removeFavorite));
+        router.get("/api/v1/favorites").order(10).handler(ctx -> runAuth(ctx, userStateApi::listFavorites));
+        router.post("/api/v1/favorites").order(10).handler(ctx -> runAuthWithBody(ctx, userStateApi::saveFavorite));
+        router.delete("/api/v1/favorites").order(10).handler(ctx -> runAuth(ctx, userStateApi::removeFavorite));
 
-        router.get("/api/v1/subscriptions").order(10).handler(ctx -> runAuth(ctx, rbacApi::listSubscriptions));
-        router.post("/api/v1/subscriptions").order(10).handler(ctx -> runAuthWithBody(ctx, rbacApi::saveSubscription));
-        router.delete("/api/v1/subscriptions").order(10).handler(ctx -> runAuth(ctx, rbacApi::removeSubscription));
+        router.get("/api/v1/subscriptions").order(10).handler(ctx -> runAuth(ctx, userStateApi::listSubscriptions));
+        router.post("/api/v1/subscriptions").order(10).handler(ctx -> runAuthWithBody(ctx, userStateApi::saveSubscription));
+        router.delete("/api/v1/subscriptions").order(10).handler(ctx -> runAuth(ctx, userStateApi::removeSubscription));
 
         LOG.info("REST/JSON v1 API initialized (/api/v1/*, stateBackend={}, rbacEnforce={})",
                 config.state().backend(), config.rbac().enforce());
@@ -145,12 +157,13 @@ public class RestApiRouterRegistrar {
 
     private void applyCorsAndHeaders(RoutingContext ctx) {
         long startNanos = System.nanoTime();
-        ctx.addBodyEndHandler(v -> metrics.recordRequest(
-                "REST",
-                ctx.request().method().name(),
-                ctx.response().getStatusCode(),
-                (System.nanoTime() - startNanos) / 1_000_000L
-        ));
+        ctx.addBodyEndHandler(v -> {
+            long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            metrics.recordRequest("REST", ctx.request().method().name(), ctx.response().getStatusCode(), durationMs);
+            if (wireTapFilter != null) {
+                wireTapFilter.logRestExchange(ctx, durationMs);
+            }
+        });
         String origin = ctx.request().getHeader("Origin");
         if (!RuntimeMode.current().isProduction()
                 && origin != null
@@ -368,10 +381,13 @@ public class RestApiRouterRegistrar {
             }
             return;
         }
+        String safeError = ex.statusCode() >= 500
+                ? "Internal gateway error"
+                : (ex.getMessage() == null ? "Request failed" : ex.getMessage());
         JsonObject err = new JsonObject()
                 .put("ok", false)
                 .put("status", ex.statusCode())
-                .put("error", ex.getMessage() == null ? "Request failed" : ex.getMessage());
+                .put("error", safeError);
         if (ex.preconditionElement() != null) {
             err.put("code", ex.preconditionElement());
         }

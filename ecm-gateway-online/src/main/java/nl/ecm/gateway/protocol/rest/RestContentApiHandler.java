@@ -141,13 +141,23 @@ public class RestContentApiHandler {
             );
         }
         String token = principal.bearerToken().trim();
-        String netUseCmd = "net use Z: https://localhost:8443 /user:" + principal.userId() + " " + token;
+        // Never embed a raw Bearer JWT on a CLI command line (leaks into PowerShell history & process lists).
+        // Prompt interactively via Get-Credential / net use * so the secret stays off argv.
+        String safeHost = Optional.ofNullable(ctx.request().authority())
+                .map(Object::toString)
+                .filter(s -> !s.isBlank())
+                .orElse("localhost:8443");
+        String uncHost = safeHost.replace(":", "@SSL@");
+        if (!uncHost.contains("@SSL@")) {
+            uncHost = uncHost + "@SSL";
+        }
+        String safeNetUseCmd = "net use Z: https://" + safeHost + " /user:" + principal.userId() + " *";
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
                 .put("userId", principal.userId())
                 .put("token", token)
-                .put("webdavUnc", "\\\\localhost@SSL@8443\\DavWWWRoot\\")
-                .put("netUseCommand", netUseCmd));
+                .put("webdavUnc", "\\\\" + uncHost + "\\DavWWWRoot\\")
+                .put("netUseCommand", safeNetUseCmd));
     }
 
     public void search(RoutingContext ctx, GatewayPrincipal principal) {

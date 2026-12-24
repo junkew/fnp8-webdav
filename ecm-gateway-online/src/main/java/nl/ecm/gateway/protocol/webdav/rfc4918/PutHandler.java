@@ -52,7 +52,10 @@ public class PutHandler implements WebDavMethodHandler {
         lockManager.assertUnlockedOrTokenValid(ctx.path(), lockTokens);
         lockManager.assertUnlockedOrTokenValid(ctx.path().parent(), lockTokens);
 
-        boolean knownExisting = !lockTokens.isEmpty() && !lockManager.activeLocksFor(ctx.path()).isEmpty();
+        // Only treat target as knownExisting when an active lock is placed directly on ctx.path() itself,
+        // NOT merely inherited from an ancestor folder's Depth: infinity lock (otherwise new files skip create policies!)
+        boolean knownExisting = !lockTokens.isEmpty()
+                && lockManager.activeLocksFor(ctx.path()).stream().anyMatch(l -> l.path().equals(ctx.path()));
         String contentType = ctx.header("Content-Type");
         long length = ctx.requestBodyLength();
 

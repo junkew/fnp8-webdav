@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -17,6 +18,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
 import io.vertx.core.json.JsonArray;
@@ -58,6 +60,7 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
     @Inject
     GatewayConfig config;
 
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     private volatile Path rootDirOverride;
     private volatile VersioningPolicy versioningPolicyOverride;
 
@@ -156,7 +159,23 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
     }
 
     @Override
-    public synchronized DavDocument putDocument(
+    public DavDocument putDocument(
+            GatewayPrincipal principal,
+            DavPath documentPath,
+            InputStream content,
+            long contentLength,
+            String contentType,
+            String heldLockToken
+    ) {
+        rwLock.writeLock().lock();
+        try {
+            return putDocumentLocked(principal, documentPath, content, contentLength, contentType, heldLockToken);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    private DavDocument putDocumentLocked(
             GatewayPrincipal principal,
             DavPath documentPath,
             InputStream content,
@@ -219,30 +238,44 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
     }
 
     @Override
-    public synchronized DavCollection createCollection(GatewayPrincipal principal, DavPath collectionPath) {
-        requireWritable();
-        if (collectionPath.isRoot() || isInternalMetaPath(collectionPath)) {
-            throw DavException.methodNotAllowed("Cannot create collection: " + collectionPath);
-        }
-        Path parent = resolveFsPath(collectionPath.parent());
-        if (!Files.isDirectory(parent)) {
-            throw DavException.conflict("Parent collection does not exist: " + collectionPath.parent());
-        }
-        Path target = resolveFsPath(collectionPath);
-        if (Files.exists(target)) {
-            throw DavException.methodNotAllowed("Resource already exists: " + collectionPath);
-        }
+    public DavCollection createCollection(GatewayPrincipal principal, DavPath collectionPath) {
+        rwLock.writeLock().lock();
         try {
-            Files.createDirectory(target);
-            saveMeta(collectionPath, NodeMeta.newCollection());
-            return (DavCollection) toNode(collectionPath, target);
-        } catch (IOException e) {
-            throw DavException.internalError("Failed creating directory: " + collectionPath, e);
+            requireWritable();
+            if (collectionPath.isRoot() || isInternalMetaPath(collectionPath)) {
+                throw DavException.methodNotAllowed("Cannot create collection: " + collectionPath);
+            }
+            Path parent = resolveFsPath(collectionPath.parent());
+            if (!Files.isDirectory(parent)) {
+                throw DavException.conflict("Parent collection does not exist: " + collectionPath.parent());
+            }
+            Path target = resolveFsPath(collectionPath);
+            if (Files.exists(target)) {
+                throw DavException.methodNotAllowed("Resource already exists: " + collectionPath);
+            }
+            try {
+                Files.createDirectory(target);
+                saveMeta(collectionPath, NodeMeta.newCollection());
+                return (DavCollection) toNode(collectionPath, target);
+            } catch (IOException e) {
+                throw DavException.internalError("Failed creating directory: " + collectionPath, e);
+            }
+        } finally {
+            rwLock.writeLock().unlock();
         }
     }
 
     @Override
-    public synchronized void delete(GatewayPrincipal principal, DavPath path) {
+    public void delete(GatewayPrincipal principal, DavPath path) {
+        rwLock.writeLock().lock();
+        try {
+            deleteLocked(path);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    private void deleteLocked(DavPath path) {
         requireWritable();
         if (path.isRoot() || isInternalMetaPath(path)) {
             throw DavException.forbidden("Cannot delete: " + path);
@@ -261,7 +294,16 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
     }
 
     @Override
-    public synchronized void copy(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
+    public void copy(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
+        rwLock.writeLock().lock();
+        try {
+            copyLocked(principal, source, destination, overwrite);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    private void copyLocked(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
         requireWritable();
         if (source.equals(destination) || source.isAncestorOf(destination)) {
             throw DavException.forbidden("Cannot copy a resource into itself");
@@ -279,7 +321,7 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
             if (!overwrite) {
                 throw DavException.preconditionFailed("Destination already exists", null);
             }
-            delete(principal, destination);
+            deleteLocked(destination);
         }
         try {
             copyRecursively(src, dest);
@@ -294,209 +336,249 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
     }
 
     @Override
-    public synchronized void move(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
-        requireWritable();
-        if (source.isRoot()) {
-            throw DavException.forbidden("Cannot move root folder");
+    public void move(GatewayPrincipal principal, DavPath source, DavPath destination, boolean overwrite) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            if (source.isRoot()) {
+                throw DavException.forbidden("Cannot move root folder");
+            }
+            copyLocked(principal, source, destination, overwrite);
+            deleteLocked(source);
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        copy(principal, source, destination, overwrite);
-        delete(principal, source);
     }
 
     @Override
-    public synchronized Map<DavPropertyName, Integer> updateProperties(
+    public Map<DavPropertyName, Integer> updateProperties(
             GatewayPrincipal principal,
             DavPath path,
             List<DavPropertyUpdate> updates
     ) {
-        requireWritable();
-        Path fsPath = resolveFsPath(path);
-        if (!Files.exists(fsPath)) {
-            throw DavException.notFound("Resource not found: " + path);
-        }
-        NodeMeta meta = loadOrCreateMeta(path, fsPath);
-        if (Files.isDirectory(fsPath)) {
-            overlayFolderPolicyFile(fsPath, meta.customProperties);
-        }
-        Map<DavPropertyName, Integer> results = new LinkedHashMap<>();
-        boolean touchedPolicy = false;
-        for (DavPropertyUpdate u : updates) {
-            if ("DAV:".equals(u.name().namespaceUri())) {
-                results.put(u.name(), 403);
-            } else if (u.operation() == DavPropertyUpdate.Operation.SET) {
-                meta.customProperties.put(u.name(), u.value() == null ? "" : u.value());
-                results.put(u.name(), 200);
-                if (FolderWritePolicy.POLICY_NAMESPACE.equals(u.name().namespaceUri())) {
-                    touchedPolicy = true;
-                }
-            } else {
-                meta.customProperties.remove(u.name());
-                results.put(u.name(), 200);
-                if (FolderWritePolicy.POLICY_NAMESPACE.equals(u.name().namespaceUri())) {
-                    touchedPolicy = true;
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Path fsPath = resolveFsPath(path);
+            if (!Files.exists(fsPath)) {
+                throw DavException.notFound("Resource not found: " + path);
+            }
+            NodeMeta meta = loadOrCreateMeta(path, fsPath);
+            if (Files.isDirectory(fsPath)) {
+                overlayFolderPolicyFile(fsPath, meta.customProperties);
+            }
+            Map<DavPropertyName, Integer> results = new LinkedHashMap<>();
+            boolean touchedPolicy = false;
+            for (DavPropertyUpdate u : updates) {
+                if ("DAV:".equals(u.name().namespaceUri())) {
+                    results.put(u.name(), 403);
+                } else if (u.operation() == DavPropertyUpdate.Operation.SET) {
+                    meta.customProperties.put(u.name(), u.value() == null ? "" : u.value());
+                    results.put(u.name(), 200);
+                    if (FolderWritePolicy.POLICY_NAMESPACE.equals(u.name().namespaceUri())) {
+                        touchedPolicy = true;
+                    }
+                } else {
+                    meta.customProperties.remove(u.name());
+                    results.put(u.name(), 200);
+                    if (FolderWritePolicy.POLICY_NAMESPACE.equals(u.name().namespaceUri())) {
+                        touchedPolicy = true;
+                    }
                 }
             }
+            saveMeta(path, meta);
+            if (touchedPolicy && Files.isDirectory(fsPath)) {
+                syncFolderPolicyFile(fsPath, FolderWritePolicy.fromProperties(meta.customProperties));
+            }
+            return results;
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        saveMeta(path, meta);
-        if (touchedPolicy && Files.isDirectory(fsPath)) {
-            syncFolderPolicyFile(fsPath, FolderWritePolicy.fromProperties(meta.customProperties));
-        }
-        return results;
     }
 
     @Override
-    public synchronized DavDocument checkout(GatewayPrincipal principal, DavPath documentPath) {
-        requireWritable();
-        Path file = requireFile(documentPath);
-        NodeMeta meta = loadOrCreateMeta(documentPath, file);
-        if (!meta.checkedOut) {
-            try {
-                Path resFile = reservationFile(documentPath);
-                Files.createDirectories(resFile.getParent());
-                Files.copy(file, resFile, StandardCopyOption.REPLACE_EXISTING);
-                meta.checkedOut = true;
-                saveMeta(documentPath, meta);
-            } catch (IOException e) {
-                throw DavException.internalError("Failed checking out file: " + documentPath, e);
+    public DavDocument checkout(GatewayPrincipal principal, DavPath documentPath) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Path file = requireFile(documentPath);
+            NodeMeta meta = loadOrCreateMeta(documentPath, file);
+            if (!meta.checkedOut) {
+                try {
+                    Path resFile = reservationFile(documentPath);
+                    Files.createDirectories(resFile.getParent());
+                    Files.copy(file, resFile, StandardCopyOption.REPLACE_EXISTING);
+                    meta.checkedOut = true;
+                    saveMeta(documentPath, meta);
+                } catch (IOException e) {
+                    throw DavException.internalError("Failed checking out file: " + documentPath, e);
+                }
             }
+            return (DavDocument) toNode(documentPath, file);
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        return (DavDocument) toNode(documentPath, file);
     }
 
     @Override
-    public synchronized DavDocument updateReservationContent(
+    public DavDocument updateReservationContent(
             GatewayPrincipal principal,
             DavPath documentPath,
             InputStream content,
             long contentLength,
             String contentType
     ) {
-        requireWritable();
-        Path file = requireFile(documentPath);
-        NodeMeta meta = loadOrCreateMeta(documentPath, file);
+        rwLock.writeLock().lock();
         try {
-            writeStream(reservationFile(documentPath), content);
-            meta.checkedOut = true;
-            meta.contentType = MimeTypeResolver.resolve(contentType, documentPath.name());
-            saveMeta(documentPath, meta);
-            return (DavDocument) toNode(documentPath, file);
-        } catch (IOException e) {
-            throw DavException.internalError("Failed updating reservation content: " + documentPath, e);
+            requireWritable();
+            Path file = requireFile(documentPath);
+            NodeMeta meta = loadOrCreateMeta(documentPath, file);
+            try {
+                writeStream(reservationFile(documentPath), content);
+                meta.checkedOut = true;
+                meta.contentType = MimeTypeResolver.resolve(contentType, documentPath.name());
+                saveMeta(documentPath, meta);
+                return (DavDocument) toNode(documentPath, file);
+            } catch (IOException e) {
+                throw DavException.internalError("Failed updating reservation content: " + documentPath, e);
+            }
+        } finally {
+            rwLock.writeLock().unlock();
         }
     }
 
     @Override
-    public synchronized DavDocument checkin(GatewayPrincipal principal, DavPath documentPath, boolean majorVersion) {
-        requireWritable();
-        Path file = requireFile(documentPath);
-        NodeMeta meta = loadOrCreateMeta(documentPath, file);
-        if (!meta.checkedOut) {
-            throw DavException.conflict("Document is not checked out: " + documentPath);
-        }
+    public DavDocument checkin(GatewayPrincipal principal, DavPath documentPath, boolean majorVersion) {
+        rwLock.writeLock().lock();
         try {
-            Path resFile = reservationFile(documentPath);
-            if (Files.isRegularFile(resFile)) {
-                Files.move(resFile, file, StandardCopyOption.REPLACE_EXISTING);
+            requireWritable();
+            Path file = requireFile(documentPath);
+            NodeMeta meta = loadOrCreateMeta(documentPath, file);
+            if (!meta.checkedOut) {
+                throw DavException.conflict("Document is not checked out: " + documentPath);
             }
-            meta.checkedOut = false;
-            if (majorVersion) {
+            try {
+                Path resFile = reservationFile(documentPath);
+                if (Files.isRegularFile(resFile)) {
+                    moveAtomically(resFile, file);
+                }
+                meta.checkedOut = false;
+                if (majorVersion) {
+                    meta.majorVersion++;
+                    meta.minorVersion = 0;
+                } else {
+                    meta.minorVersion++;
+                }
+                meta.recordVersion(principal != null ? principal.userId() : "anonymous",
+                        Files.size(file), meta.contentType, Instant.now());
+                saveMeta(documentPath, meta);
+                return (DavDocument) toNode(documentPath, file);
+            } catch (IOException e) {
+                throw DavException.internalError("Failed checking in file: " + documentPath, e);
+            }
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public DavDocument uncheckout(GatewayPrincipal principal, DavPath documentPath) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Path file = requireFile(documentPath);
+            NodeMeta meta = loadOrCreateMeta(documentPath, file);
+            if (!meta.checkedOut) {
+                throw DavException.conflict("Document is not checked out: " + documentPath);
+            }
+            try {
+                Files.deleteIfExists(reservationFile(documentPath));
+                meta.checkedOut = false;
+                saveMeta(documentPath, meta);
+                return (DavDocument) toNode(documentPath, file);
+            } catch (IOException e) {
+                throw DavException.internalError("Failed unchecking out file: " + documentPath, e);
+            }
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public DavDocument promoteVersion(GatewayPrincipal principal, DavPath documentPath) {
+        rwLock.writeLock().lock();
+        try {
+            requireWritable();
+            Path file = requireFile(documentPath);
+            NodeMeta meta = loadOrCreateMeta(documentPath, file);
+            if (meta.minorVersion > 0) {
                 meta.majorVersion++;
                 meta.minorVersion = 0;
-            } else {
-                meta.minorVersion++;
+                if (!meta.versions.isEmpty()) {
+                    DavVersion last = meta.versions.get(meta.versions.size() - 1);
+                    meta.versions.set(meta.versions.size() - 1, new DavVersion(
+                            last.versionId(),
+                            meta.majorVersion + ".0",
+                            meta.majorVersion,
+                            0,
+                            Instant.now(),
+                            last.creator(),
+                            last.contentLength(),
+                            last.contentType(),
+                            true,
+                            false
+                    ));
+                }
+                saveMeta(documentPath, meta);
             }
-            meta.recordVersion(principal != null ? principal.userId() : "anonymous",
-                    Files.size(file), meta.contentType, Instant.now());
-            saveMeta(documentPath, meta);
             return (DavDocument) toNode(documentPath, file);
-        } catch (IOException e) {
-            throw DavException.internalError("Failed checking in file: " + documentPath, e);
+        } finally {
+            rwLock.writeLock().unlock();
         }
     }
 
     @Override
-    public synchronized DavDocument uncheckout(GatewayPrincipal principal, DavPath documentPath) {
-        requireWritable();
-        Path file = requireFile(documentPath);
-        NodeMeta meta = loadOrCreateMeta(documentPath, file);
-        if (!meta.checkedOut) {
-            throw DavException.conflict("Document is not checked out: " + documentPath);
-        }
+    public List<DavVersion> listVersions(GatewayPrincipal principal, DavPath documentPath) {
+        rwLock.readLock().lock();
         try {
-            Files.deleteIfExists(reservationFile(documentPath));
-            meta.checkedOut = false;
-            saveMeta(documentPath, meta);
-            return (DavDocument) toNode(documentPath, file);
-        } catch (IOException e) {
-            throw DavException.internalError("Failed unchecking out file: " + documentPath, e);
-        }
-    }
-
-    @Override
-    public synchronized DavDocument promoteVersion(GatewayPrincipal principal, DavPath documentPath) {
-        requireWritable();
-        Path file = requireFile(documentPath);
-        NodeMeta meta = loadOrCreateMeta(documentPath, file);
-        if (meta.minorVersion > 0) {
-            meta.majorVersion++;
-            meta.minorVersion = 0;
-            if (!meta.versions.isEmpty()) {
-                DavVersion last = meta.versions.get(meta.versions.size() - 1);
-                meta.versions.set(meta.versions.size() - 1, new DavVersion(
-                        last.versionId(),
-                        meta.majorVersion + ".0",
-                        meta.majorVersion,
-                        0,
-                        Instant.now(),
-                        last.creator(),
-                        last.contentLength(),
-                        last.contentType(),
-                        true,
+            Path file = requireFile(documentPath);
+            NodeMeta meta = loadOrCreateMeta(documentPath, file);
+            List<DavVersion> result = new ArrayList<>();
+            int count = meta.versions.size();
+            for (int i = 0; i < count; i++) {
+                DavVersion v = meta.versions.get(i);
+                result.add(new DavVersion(
+                        v.versionId(),
+                        v.versionLabel(),
+                        v.majorVersion(),
+                        v.minorVersion(),
+                        v.createdAt(),
+                        v.creator(),
+                        v.contentLength(),
+                        v.contentType(),
+                        i == count - 1,
                         false
                 ));
             }
-            saveMeta(documentPath, meta);
+            if (meta.checkedOut) {
+                long resSize = safeSize(reservationFile(documentPath), safeSize(file, 0L));
+                result.add(new DavVersion(
+                        "reservation-" + meta.id,
+                        "Reservation",
+                        meta.majorVersion,
+                        meta.minorVersion,
+                        Instant.now(),
+                        principal != null ? principal.userId() : "anonymous",
+                        resSize,
+                        meta.contentType,
+                        false,
+                        true
+                ));
+            }
+            return result;
+        } finally {
+            rwLock.readLock().unlock();
         }
-        return (DavDocument) toNode(documentPath, file);
-    }
-
-    @Override
-    public synchronized List<DavVersion> listVersions(GatewayPrincipal principal, DavPath documentPath) {
-        Path file = requireFile(documentPath);
-        NodeMeta meta = loadOrCreateMeta(documentPath, file);
-        List<DavVersion> result = new ArrayList<>();
-        int count = meta.versions.size();
-        for (int i = 0; i < count; i++) {
-            DavVersion v = meta.versions.get(i);
-            result.add(new DavVersion(
-                    v.versionId(),
-                    v.versionLabel(),
-                    v.majorVersion(),
-                    v.minorVersion(),
-                    v.createdAt(),
-                    v.creator(),
-                    v.contentLength(),
-                    v.contentType(),
-                    i == count - 1,
-                    false
-            ));
-        }
-        if (meta.checkedOut) {
-            long resSize = safeSize(reservationFile(documentPath), safeSize(file, 0L));
-            result.add(new DavVersion(
-                    "reservation-" + meta.id,
-                    "Reservation",
-                    meta.majorVersion,
-                    meta.minorVersion,
-                    Instant.now(),
-                    principal != null ? principal.userId() : "anonymous",
-                    resSize,
-                    meta.contentType,
-                    false,
-                    true
-            ));
-        }
-        return result;
     }
 
     private Path rootDir() {
@@ -519,6 +601,27 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
         Path resolved = root.resolve(davPath.value().substring(1)).normalize();
         if (!resolved.startsWith(root)) {
             throw DavException.forbidden("Path traversal blocked: " + davPath);
+        }
+        // Reject symbolic links anywhere along the path to prevent symlink sandbox escape
+        try {
+            Path realRoot = root.toRealPath();
+            Path cursor = root;
+            for (Path segment : root.relativize(resolved)) {
+                cursor = cursor.resolve(segment);
+                if (Files.isSymbolicLink(cursor)) {
+                    throw DavException.forbidden("Symbolic link access blocked: " + davPath);
+                }
+                if (Files.exists(cursor, LinkOption.NOFOLLOW_LINKS)) {
+                    Path realCursor = cursor.toRealPath();
+                    if (!realCursor.startsWith(realRoot)) {
+                        throw DavException.forbidden("Symlink path escape blocked: " + davPath);
+                    }
+                }
+            }
+        } catch (DavException de) {
+            throw de;
+        } catch (IOException e) {
+            throw DavException.internalError("Failed validating filesystem path: " + davPath, e);
         }
         return resolved;
     }
@@ -600,8 +703,7 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
     private void saveMeta(DavPath path, NodeMeta meta) {
         try {
             Path mf = metaFile(path);
-            Files.createDirectories(mf.getParent());
-            Files.writeString(mf, meta.toJson().encodePrettily(), StandardCharsets.UTF_8);
+            writeStringAtomically(mf, meta.toJson().encodePrettily());
         } catch (IOException e) {
             throw DavException.internalError("Failed persisting sandbox metadata for " + path, e);
         }
@@ -665,7 +767,7 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
                     .put("allowSubfolders", policy.allowSubfolders())
                     .put("allowedExtensions", new JsonArray(policy.allowedExtensions()))
                     .put("reason", policy.reason());
-            Files.writeString(policyFile, obj.encodePrettily(), StandardCharsets.UTF_8);
+            writeStringAtomically(policyFile, obj.encodePrettily());
         } catch (IOException e) {
             throw DavException.internalError("Failed saving " + FOLDER_POLICY_FILE + " for " + dirPath, e);
         }
@@ -693,10 +795,43 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
 
     private static void writeStream(Path target, InputStream content) throws IOException {
         Files.createDirectories(target.getParent());
-        if (content == null) {
-            Files.write(target, new byte[0]);
-        } else {
-            Files.copy(content, target, StandardCopyOption.REPLACE_EXISTING);
+        Path tmp = target.resolveSibling("." + target.getFileName() + "." + UUID.randomUUID() + ".tmp");
+        try {
+            if (content == null) {
+                Files.write(tmp, new byte[0]);
+            } else {
+                Files.copy(content, tmp, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moveAtomically(tmp, target);
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
+            throw e;
+        }
+    }
+
+    private static void writeStringAtomically(Path target, String text) throws IOException {
+        Files.createDirectories(target.getParent());
+        Path tmp = target.resolveSibling("." + target.getFileName() + "." + UUID.randomUUID() + ".tmp");
+        try {
+            Files.writeString(tmp, text, StandardCharsets.UTF_8);
+            moveAtomically(tmp, target);
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
+            throw e;
+        }
+    }
+
+    private static void moveAtomically(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

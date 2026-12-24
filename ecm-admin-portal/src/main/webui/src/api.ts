@@ -40,6 +40,7 @@ class GatewayApiClient {
   private headers(extra?: Record<string, string>): HeadersInit {
     const h: Record<string, string> = {
       Accept: 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
       ...extra
     };
     if (this.bearerToken) {
@@ -56,9 +57,22 @@ class GatewayApiClient {
       headers: this.headers(init?.headers as Record<string, string> | undefined)
     });
     const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
+    let data: Record<string, unknown> = {};
+    if (text) {
+      try {
+        data = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        if (!res.ok) {
+          throw new Error(text.slice(0, 300) || `HTTP ${res.status}`);
+        }
+        throw new Error(`Onverwacht niet-JSON antwoord van server (HTTP ${res.status})`);
+      }
+    }
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const errMsg = typeof data.error === 'string' && data.error.trim()
+        ? data.error
+        : `HTTP ${res.status}`;
+      throw new Error(errMsg);
     }
     return data as T;
   }

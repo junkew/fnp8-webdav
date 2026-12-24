@@ -46,5 +46,14 @@ public interface LockManager {
 
     void assertUnlockedOrTokenValid(DavPath path, Set<String> submittedTokens);
 
+    /**
+     * Ensures neither {@code rootPath} nor any descendant under {@code rootPath/} holds an active
+     * exclusive lock unless the matching lock token is included in {@code submittedTokens}
+     * (required by RFC 4918 for {@code DELETE}, {@code MOVE}, and overwriting {@code COPY}).
+     */
+    default void assertSubtreeUnlockedOrTokenValid(DavPath rootPath, Set<String> submittedTokens) {
+        assertUnlockedOrTokenValid(rootPath, submittedTokens);
+    }
+
     void markModified(DavPath path, Set<String> submittedTokens);
 }

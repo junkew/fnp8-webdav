@@ -29,12 +29,6 @@ public record FileNetEnvironmentConfig(
 
     public static final String DEFAULT_STANZA = "FileNetP8WSI";
     public static final String DEFAULT_WSI_PATH = "/wsi/FNCEWS40MTOM/";
-    public static final String DEFAULT_JAAS_CONFIG = Path.of(
-            System.getProperty("user.home", "."), "Downloads", "JavaCEWSclient", "jaas.conf.WSI"
-    ).toString();
-    public static final String FALLBACK_WORKSPACE_PROPERTIES = Path.of(
-            System.getProperty("user.home", "."), "eclipse-workspace", "FNP8Util", "filenet.properties"
-    ).toString();
 
     public static FileNetEnvironmentConfig load(String requestedEnv, String explicitConfigFile) {
         Properties props = loadProperties(explicitConfigFile);
@@ -54,7 +48,7 @@ public record FileNetEnvironmentConfig(
         String password = resolveRaw("password", "PASS", envName, props, null);
         String stanza = resolve("stanza", "STANZA", envName, props, DEFAULT_STANZA);
         String osName = resolve("objectStore", "OS", envName, props, "OS1");
-        String jaas = resolve("jaasConfig", "JAAS_CONFIG", envName, props, defaultJaasIfPresent());
+        String jaas = resolve("jaasConfig", "JAAS_CONFIG", envName, props, null);
         boolean disableSsl = resolveBoolean("disableSslVerification", "DISABLE_SSL_VERIFICATION", envName, props, false);
 
         return new FileNetEnvironmentConfig(
@@ -120,13 +114,16 @@ public record FileNetEnvironmentConfig(
         if (!isBlank(explicitFile)) {
             return Path.of(explicitFile.trim());
         }
+        String envPath = System.getenv("FN_CONFIG_FILE");
+        if (!isBlank(envPath)) {
+            Path p = Path.of(envPath.trim());
+            if (Files.isRegularFile(p)) {
+                return p;
+            }
+        }
         Path local = Path.of("filenet.properties");
         if (Files.isRegularFile(local)) {
             return local;
-        }
-        Path sibling = Path.of(FALLBACK_WORKSPACE_PROPERTIES);
-        if (Files.isRegularFile(sibling)) {
-            return sibling;
         }
         return null;
     }
@@ -139,10 +136,6 @@ public record FileNetEnvironmentConfig(
             return "proc";
         }
         return "non-prod";
-    }
-
-    private static String defaultJaasIfPresent() {
-        return Files.isRegularFile(Path.of(DEFAULT_JAAS_CONFIG)) ? DEFAULT_JAAS_CONFIG : null;
     }
 
     private static String resolve(String key, String envSuffix, String envName, Properties props, String fallback) {

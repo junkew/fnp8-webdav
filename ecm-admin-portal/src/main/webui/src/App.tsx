@@ -814,11 +814,11 @@ export function App() {
               </div>
             </div>
             <div className="group-card">
-              <strong>Of koppel direct als Z:-schijf in PowerShell:</strong>
+              <strong>Of koppel veilig als Z:-schijf in PowerShell (vraagt interactief om token — komt niet in command-history):</strong>
               <textarea
                 readOnly
                 value={webdavTokenInfo.netUseCommand}
-                rows={3}
+                rows={2}
                 style={{ width: '100%', marginTop: 4, fontFamily: 'monospace', fontSize: 11 }}
               />
               <button
@@ -826,7 +826,7 @@ export function App() {
                 style={{ marginTop: 6 }}
                 onClick={() => {
                   navigator.clipboard?.writeText(webdavTokenInfo.netUseCommand);
-                  setNotice('net use commando gekopieerd naar klembord.');
+                  setNotice('Veilig net use commando gekopieerd naar klembord.');
                 }}
               >
                 📋 Kopieer net use commando

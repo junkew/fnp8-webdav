@@ -33,7 +33,7 @@ public class DeleteHandler implements WebDavMethodHandler {
     @Override
     public void handle(DavContext ctx) {
         Set<String> tokens = ctx.submittedLockTokens();
-        lockManager.assertUnlockedOrTokenValid(ctx.path(), tokens);
+        lockManager.assertSubtreeUnlockedOrTokenValid(ctx.path(), tokens);
         lockManager.assertUnlockedOrTokenValid(ctx.path().parent(), tokens);
 
         ctx.repository().delete(ctx.principal(), ctx.path());

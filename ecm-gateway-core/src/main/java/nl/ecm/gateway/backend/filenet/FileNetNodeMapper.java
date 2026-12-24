@@ -35,7 +35,16 @@ public class FileNetNodeMapper {
     private static final Set<String> SYSTEM_SKIP_PROPS = Set.of(
             "Id", "Name", "DateCreated", "DateLastModified", "ContentSize",
             "MimeType", "MajorVersionNumber", "MinorVersionNumber", "IsReserved",
-            "IsCurrentVersion", "VersionSeries", "ContentElements", "Permissions"
+            "IsCurrentVersion", "VersionSeries", "ContentElements", "Permissions",
+            "ClassDescription", "StorageArea", "StoragePolicy", "StorageLocation",
+            "SecurityPolicy", "SecurityFolder", "ReplicationGroup", "ExternalReplicaIdentities",
+            "IndexationId", "CompoundDocumentState", "ContentElementsPresent",
+            "ContentRetentionDate", "CurrentState", "DateCheckedIn", "DateContentLastAccessed",
+            "IsFrozenVersion", "IsInExceptionState", "IsVersioningEnabled", "LockOwner",
+            "LockTimeout", "LockToken", "ReservationType", "VersionStatus",
+            "ActiveMarkings", "ClassificationStatus", "ComponentBindingLabel",
+            "EntryTemplateId", "EntryTemplateLaunchedWorkflowNumber", "EntryTemplateObjectStoreName",
+            "IgnoreRedirect", "InheritParentPermissions", "PathName", "FolderName"
     );
 
     public DavCollection toCollection(DavPath path, Folder folder) {
@@ -80,7 +89,20 @@ public class FileNetNodeMapper {
             return doc;
         }
         Document current = (Document) doc.get_CurrentVersion();
-        return current != null ? Factory.Document.fetchInstance(os, current.get_Id(), null) : doc;
+        if (current == null) {
+            return doc;
+        }
+        // Avoid an extra SOAP round-trip when CurrentVersion was already hydrated by PropertyFilter
+        try {
+            Properties props = current.getProperties();
+            if (props != null && props.isPropertyPresent("ContentSize")
+                    && props.isPropertyPresent("MajorVersionNumber")
+                    && props.isPropertyPresent("DateLastModified")) {
+                return current;
+            }
+        } catch (Exception ignored) {
+        }
+        return Factory.Document.fetchInstance(os, current.get_Id(), null);
     }
 
     public Document resolveReadableDocument(Document doc) {
@@ -144,7 +166,10 @@ public class FileNetNodeMapper {
         while (it.hasNext()) {
             Property p = (Property) it.next();
             String name = p.getPropertyName();
-            if (SYSTEM_SKIP_PROPS.contains(name) || p.getState() != PropertyState.VALUE) {
+            if (SYSTEM_SKIP_PROPS.contains(name)
+                    || name.startsWith("Cm")
+                    || name.startsWith("Clb")
+                    || p.getState() != PropertyState.VALUE) {
                 continue;
             }
             try {

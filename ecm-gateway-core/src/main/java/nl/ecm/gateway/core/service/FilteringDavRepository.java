@@ -1,7 +1,6 @@
 package nl.ecm.gateway.core.service;
 
 import java.io.ByteArrayInputStream;
-import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -61,10 +60,9 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
     private final List<NamingConventionRule> namingRules;
     private final List<MetadataEnricher> metadataEnrichers;
     private final ShortLivedPathAliasCache aliasCache;
-    private final AppStateStore metadataOverlayStore;
-    private final AppStateStore tempStagingStore;
+    private final NodeMetadataOverlaySupport overlaySupport;
+    private final OfficeSafeSaveSupport safeSaveSupport;
     private final ConcurrentHashMap<String, CachedFolder> folderCache;
-    private final ConcurrentHashMap<String, StagedTempFile> fallbackTempStaging;
 
     public FilteringDavRepository(DavRepository delegate, List<NodeVisibilityPolicy> visibilityPolicies) {
         this(delegate, visibilityPolicies, List.of(), List.of(), List.of(), null, null);
@@ -133,11 +131,9 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         this.namingRules = List.copyOf(namingRules);
         this.metadataEnrichers = List.copyOf(metadataEnrichers);
         this.aliasCache = aliasCache;
-        this.metadataOverlayStore = metadataOverlayStore;
-        this.tempStagingStore = tempStagingStore;
+        this.overlaySupport = new NodeMetadataOverlaySupport(metadataOverlayStore);
+        this.safeSaveSupport = new OfficeSafeSaveSupport(tempStagingStore, sharedFallbackTempStaging);
         this.folderCache = sharedFolderCache;
-        this.fallbackTempStaging = sharedFallbackTempStaging != null
-                ? sharedFallbackTempStaging : new ConcurrentHashMap<>();
     }
 
     public DavRepository unwrap() {
@@ -259,8 +255,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         }
 
         List<DavNode> visible = new ArrayList<>();
-        for (DavNode child : delegate.listChildren(principal, effectivePath)) {
-            DavNode enriched = mergeOverlay(child);
+        for (DavNode enriched : overlaySupport.mergeOverlays(delegate.listChildren(principal, effectivePath))) {
             if (isNodeVisible(principal, enriched)) {
                 visible.add(enriched);
             }
@@ -368,33 +363,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             if (!isPathVisible(principal, documentPath)) {
                 throw DavException.forbidden("Access denied to hidden path: " + documentPath);
             }
-            Optional<StagedTempFile> existing = findOwnedStagedTemp(principal, documentPath);
-            byte[] bytes;
-            try {
-                bytes = readBoundedBytes(content, StagedTempFile.MAX_STAGED_BYTES);
-            } catch (IOException e) {
-                throw DavException.internalError("Failed reading Office temp file stream", e);
-            }
-            Instant now = Instant.now();
-            StagedTempFile staged = new StagedTempFile(
-                    documentPath.value(),
-                    principal != null ? principal.userId() : "",
-                    contentType != null && !contentType.isBlank()
-                            ? contentType
-                            : MimeTypeResolver.resolve(null, documentPath.name()),
-                    bytes,
-                    null,
-                    null,
-                    existing.map(StagedTempFile::createdAt).orElse(now),
-                    now,
-                    now.plusSeconds(StagedTempFile.DEFAULT_TTL_SECONDS)
-            );
-            saveStagedTemp(staged);
-            boolean created = !knownExisting && existing.isEmpty();
-            LOG.debug("Staged Office {} file '{}' ({} bytes, created={}, backend untouched)",
-                    OfficeTempFileClassifier.isOfficeLockFile(documentPath) ? "lock" : "safe-save temp",
-                    documentPath.value(), bytes.length, created);
-            return new PutOutcome(staged.toDavDocument(), created);
+            return safeSaveSupport.stageTempPut(principal, documentPath, content, contentType, knownExisting);
         }
         if (!isPathVisible(principal, documentPath)) {
             throw DavException.forbidden("Access denied to hidden path: " + documentPath);
@@ -638,20 +607,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
             DavPath effectiveSrc = resolveEffectivePath(source, true).orElse(source);
             Optional<DavNode> srcNode = delegate.find(principal, effectiveSrc);
             if (srcNode.isPresent() && !srcNode.get().isCollection() && isPathVisible(principal, effectiveSrc)) {
-                Instant now = Instant.now();
-                saveStagedTemp(new StagedTempFile(
-                        destination.value(),
-                        principal != null ? principal.userId() : "",
-                        "application/octet-stream",
-                        new byte[0],
-                        effectiveSrc.value(),
-                        null,
-                        now,
-                        now,
-                        now.plusSeconds(StagedTempFile.DEFAULT_TTL_SECONDS)
-                ));
-                LOG.info("Safe-Save backup intercepted: '{}' -> virtual backup '{}' (ECM document preserved untouched)",
-                        effectiveSrc.value(), destination.value());
+                safeSaveSupport.recordVirtualBackup(principal, effectiveSrc, destination);
                 return;
             }
         }
@@ -678,19 +634,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
 
                 // 2b. Temp-to-temp rename: keep inside staging store
                 if (OfficeTempFileClassifier.isOfficeTempOrLockFile(normalizedDest)) {
-                    Instant now = Instant.now();
-                    saveStagedTemp(new StagedTempFile(
-                            normalizedDest.value(),
-                            staged.ownerUser(),
-                            staged.contentType(),
-                            staged.content(),
-                            null,
-                            null,
-                            staged.createdAt(),
-                            now,
-                            now.plusSeconds(StagedTempFile.DEFAULT_TTL_SECONDS)
-                    ));
-                    deleteStagedTemp(source);
+                    safeSaveSupport.renameStagedTemp(staged, source, normalizedDest);
                     return;
                 }
 
@@ -807,6 +751,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         }
 
         delegate.move(principal, effectiveSource, targetDest, overwrite);
+        overlaySupport.moveOverlay(effectiveSource, targetDest);
         invalidateCanonicalAlias(effectiveSource);
         invalidateFolderCache(effectiveSource);
         invalidateFolderCache(targetDest);
@@ -930,28 +875,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
     }
 
     private Optional<StagedTempFile> findOwnedStagedTemp(GatewayPrincipal principal, DavPath path) {
-        Optional<StagedTempFile> staged = findStagedTemp(path);
-        if (staged.isEmpty()) {
-            return Optional.empty();
-        }
-        String owner = staged.get().ownerUser();
-        String caller = principal == null ? "" : principal.userId();
-        if (owner == null || owner.isBlank() || !owner.equalsIgnoreCase(caller)) {
-            return Optional.empty();
-        }
-        return staged;
-    }
-
-    private static byte[] readBoundedBytes(InputStream in, long maxBytes) throws IOException {
-        if (in == null) {
-            return new byte[0];
-        }
-        int cap = (int) Math.min(maxBytes, Integer.MAX_VALUE - 1);
-        byte[] data = in.readNBytes(cap + 1);
-        if (data.length > cap) {
-            throw new DavException(413, "Staged Office temp file exceeds max size of " + maxBytes + " bytes");
-        }
-        return data;
+        return safeSaveSupport.findOwnedStagedTemp(principal, path);
     }
 
     private void enforceOverwritePolicy(GatewayPrincipal principal, DavPath targetPath) {
@@ -1201,85 +1125,15 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
     }
 
     private void persistOverlayUpdates(DavPath path, List<DavPropertyUpdate> updates) {
-        if (metadataOverlayStore == null || path == null || updates == null || updates.isEmpty()) {
-            return;
-        }
-        try {
-            Map<String, String> current = new LinkedHashMap<>(metadataOverlayStore.findNodeMetadata(path));
-            boolean changed = false;
-            for (DavPropertyUpdate u : updates) {
-                if (u == null || u.name() == null) {
-                    continue;
-                }
-                String ns = u.name().namespaceUri();
-                // Persist folder policy, icons, and ECM convention metadata (skip ephemeral Win32 timestamps)
-                if ("urn:schemas-microsoft-com:".equals(ns)) {
-                    continue;
-                }
-                String key = ns + "|" + u.name().localName();
-                if (u.operation() == DavPropertyUpdate.Operation.REMOVE || u.value() == null) {
-                    changed |= current.remove(key) != null;
-                } else {
-                    String prev = current.put(key, u.value());
-                    if (!u.value().equals(prev)) {
-                        changed = true;
-                    }
-                }
-            }
-            if (changed) {
-                metadataOverlayStore.saveNodeMetadata(path, current);
-            }
-        } catch (Exception e) {
-            LOG.debug("Skipped persisting metadata overlay for {}: {}", path, e.getMessage());
-        }
+        overlaySupport.persistOverlayUpdates(path, updates);
     }
 
     private void deleteOverlay(DavPath path) {
-        if (metadataOverlayStore == null || path == null) {
-            return;
-        }
-        try {
-            metadataOverlayStore.deleteNodeMetadata(path);
-        } catch (Exception e) {
-            LOG.debug("Skipped deleting metadata overlay for {}: {}", path, e.getMessage());
-        }
+        overlaySupport.deleteOverlay(path);
     }
 
     private DavNode mergeOverlay(DavNode node) {
-        if (metadataOverlayStore == null || node == null) {
-            return node;
-        }
-        Map<String, String> overlay = metadataOverlayStore.findNodeMetadata(node.path());
-        if (overlay.isEmpty()) {
-            return node;
-        }
-        Map<DavPropertyName, String> merged = new LinkedHashMap<>();
-        if (node.customProperties() != null) {
-            merged.putAll(node.customProperties());
-        }
-        for (Map.Entry<String, String> e : overlay.entrySet()) {
-            int sep = e.getKey().indexOf('|');
-            if (sep > 0 && sep + 1 < e.getKey().length()) {
-                DavPropertyName propName = new DavPropertyName(
-                        e.getKey().substring(0, sep),
-                        e.getKey().substring(sep + 1)
-                );
-                merged.putIfAbsent(propName, e.getValue());
-            }
-        }
-        if (node instanceof DavCollection col) {
-            return new DavCollection(
-                    col.path(), col.id(), col.displayName(),
-                    col.createdAt(), col.lastModifiedAt(), col.etag(), merged
-            );
-        }
-        if (node instanceof DavDocument doc) {
-            return new DavDocument(
-                    doc.path(), doc.id(), doc.displayName(), doc.contentType(), doc.contentLength(),
-                    doc.createdAt(), doc.lastModifiedAt(), doc.etag(), doc.versionLabel(), doc.checkedOut(), merged
-            );
-        }
-        return node;
+        return overlaySupport.mergeOverlay(node);
     }
 
     private Optional<DavPath> resolveEffectivePath(DavPath requestedPath, boolean allowFileLeafMatch) {
@@ -1432,43 +1286,7 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
         return false;
     }
 
-    private Optional<StagedTempFile> findStagedTemp(DavPath path) {
-        if (path == null) {
-            return Optional.empty();
-        }
-        if (tempStagingStore != null) {
-            return tempStagingStore.findStagedTempFile(path);
-        }
-        StagedTempFile entry = fallbackTempStaging.get(path.value());
-        if (entry == null || entry.isExpired(Instant.now())) {
-            fallbackTempStaging.remove(path.value());
-            return Optional.empty();
-        }
-        return Optional.of(entry);
-    }
-
-    private void saveStagedTemp(StagedTempFile file) {
-        if (file == null) {
-            return;
-        }
-        if (tempStagingStore != null) {
-            tempStagingStore.saveStagedTempFile(file);
-            return;
-        }
-        if (fallbackTempStaging.size() > 256) {
-            Instant now = Instant.now();
-            fallbackTempStaging.entrySet().removeIf(e -> e.getValue().isExpired(now));
-        }
-        fallbackTempStaging.put(file.path(), file);
-    }
-
     private boolean deleteStagedTemp(DavPath path) {
-        if (path == null) {
-            return false;
-        }
-        if (tempStagingStore != null) {
-            return tempStagingStore.deleteStagedTempFile(path);
-        }
-        return fallbackTempStaging.remove(path.value()) != null;
+        return safeSaveSupport.deleteStagedTemp(path);
     }
 }

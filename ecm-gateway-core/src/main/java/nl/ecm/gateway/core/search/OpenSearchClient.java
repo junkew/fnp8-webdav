@@ -108,7 +108,12 @@ public class OpenSearchClient {
                     indexEnsured = true;
                     return;
                 }
-                int replicas = RuntimeMode.current().isProduction() ? 1 : 0;
+                int configuredReplicas = (config != null && config.opensearch() != null)
+                        ? config.opensearch().replicas()
+                        : -1;
+                int replicas = configuredReplicas >= 0
+                        ? configuredReplicas
+                        : (RuntimeMode.current().isProduction() ? 1 : 0);
                 JsonObject mapping = new JsonObject()
                         .put("settings", new JsonObject()
                                 .put("number_of_shards", 1)
@@ -181,9 +186,54 @@ public class OpenSearchClient {
         }
     }
 
-    public void deleteByPath(DavPath path) {
+    /**
+     * Bulk-indexes up to hundreds of documents in a single OpenSearch {@code _bulk} NDJSON HTTP
+     * round-trip, returning the number of successfully indexed documents.
+     */
+    public int bulkIndexDocuments(Map<String, JsonObject> documentsById) {
+        if (!isEnabled() || documentsById == null || documentsById.isEmpty()) {
+            return 0;
+        }
+        ensureIndex();
+        StringBuilder ndjson = new StringBuilder(documentsById.size() * 512);
+        String targetIndex = indexName();
+        for (Map.Entry<String, JsonObject> entry : documentsById.entrySet()) {
+            JsonObject meta = new JsonObject().put("index", new JsonObject()
+                    .put("_index", targetIndex)
+                    .put("_id", entry.getKey()));
+            ndjson.append(meta.encode()).append('\n')
+                    .append(entry.getValue().encode()).append('\n');
+        }
+        try {
+            HttpResponse<String> res = sendServiceRequestNdjson("POST", "/_bulk", ndjson.toString());
+            if (res.statusCode() < 200 || res.statusCode() >= 300) {
+                LOG.warn("OpenSearch _bulk returned HTTP {} ({} docs)", res.statusCode(), documentsById.size());
+                return 0;
+            }
+            JsonObject parsed = new JsonObject(res.body());
+            if (!Boolean.TRUE.equals(parsed.getBoolean("errors"))) {
+                return documentsById.size();
+            }
+            int succeeded = 0;
+            JsonArray items = parsed.getJsonArray("items", new JsonArray());
+            for (int i = 0; i < items.size(); i++) {
+                JsonObject item = items.getJsonObject(i);
+                JsonObject idx = item != null ? item.getJsonObject("index") : null;
+                int status = idx != null ? idx.getInteger("status", 500) : 500;
+                if (status >= 200 && status < 300) {
+                    succeeded++;
+                }
+            }
+            return succeeded;
+        } catch (Exception e) {
+            LOG.warn("OpenSearch _bulk error ({} docs): {}", documentsById.size(), e.getMessage());
+            return 0;
+        }
+    }
+
+    public boolean deleteByPath(DavPath path) {
         if (!isEnabled() || path == null) {
-            return;
+            return true;
         }
         try {
             JsonObject body = new JsonObject().put("query", new JsonObject()
@@ -194,11 +244,14 @@ public class OpenSearchClient {
             HttpResponse<String> res = sendServiceRequest(
                     "POST", "/" + urlEncode(indexName()) + "/_delete_by_query?conflicts=proceed", body.encode()
             );
-            if (res.statusCode() < 200 || res.statusCode() >= 300) {
-                LOG.warn("OpenSearch deleteByPath({}) returned HTTP {}", path, res.statusCode());
+            if (res.statusCode() >= 200 && res.statusCode() < 300) {
+                return true;
             }
+            LOG.warn("OpenSearch deleteByPath({}) returned HTTP {}", path, res.statusCode());
+            return false;
         } catch (Exception e) {
             LOG.warn("OpenSearch deleteByPath({}) failed: {}", path, e.getMessage());
+            return false;
         }
     }
 
@@ -394,25 +447,38 @@ public class OpenSearchClient {
         String user = config.opensearch().username();
         String pass = resolveServicePassword();
         String auth = "Basic " + Base64.getEncoder().encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8));
-        return sendRaw(method, path, jsonBody, auth);
+        return sendRaw(method, path, jsonBody, auth, "application/json; charset=utf-8");
+    }
+
+    private HttpResponse<String> sendServiceRequestNdjson(String method, String path, String ndjsonBody) throws Exception {
+        String user = config.opensearch().username();
+        String pass = resolveServicePassword();
+        String auth = "Basic " + Base64.getEncoder().encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8));
+        return sendRaw(method, path, ndjsonBody, auth, "application/x-ndjson; charset=utf-8");
     }
 
     private HttpResponse<String> sendBearerRequest(String method, String path, String jsonBody, String jwt) throws Exception {
         String token = jwt.trim();
         String auth = token.regionMatches(true, 0, "Bearer ", 0, 7) ? token : "Bearer " + token;
-        return sendRaw(method, path, jsonBody, auth);
+        return sendRaw(method, path, jsonBody, auth, "application/json; charset=utf-8");
     }
 
-    private HttpResponse<String> sendRaw(String method, String path, String jsonBody, String authHeader) throws Exception {
-        HttpRequest.BodyPublisher pub = jsonBody == null
+    private HttpResponse<String> sendRaw(
+            String method,
+            String path,
+            String body,
+            String authHeader,
+            String contentType
+    ) throws Exception {
+        HttpRequest.BodyPublisher pub = body == null
                 ? HttpRequest.BodyPublishers.noBody()
-                : HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8);
+                : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8);
         HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(baseUrl() + path))
                 .timeout(Duration.ofSeconds(20))
                 .header("Authorization", authHeader)
                 .method(method, pub);
-        if (jsonBody != null) {
-            req.header("Content-Type", "application/json; charset=utf-8");
+        if (body != null) {
+            req.header("Content-Type", contentType);
         }
         return client().send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
@@ -593,8 +659,15 @@ public class OpenSearchClient {
         }
     }
 
-    private static String buildLuceneWildcardQuery(String raw) {
-        String[] parts = raw.trim().split("\\s+");
+    static String buildLuceneWildcardQuery(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "*";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() > MAX_QUERY_LENGTH) {
+            trimmed = trimmed.substring(0, MAX_QUERY_LENGTH).trim();
+        }
+        String[] parts = trimmed.split("\\s+");
         StringBuilder sb = new StringBuilder();
         int count = 0;
         for (String p : parts) {
@@ -608,7 +681,9 @@ public class OpenSearchClient {
             if (sb.length() > 0) {
                 sb.append(' ');
             }
-            sb.append('*').append(escaped).append('*');
+            // Avoid leading wildcards (*token*) which force full Lucene term-dictionary scans;
+            // match exact analyzed term or fast prefix match instead.
+            sb.append('(').append(escaped).append(" OR ").append(escaped).append("*)");
             count++;
         }
         return sb.length() == 0 ? "*" : sb.toString();

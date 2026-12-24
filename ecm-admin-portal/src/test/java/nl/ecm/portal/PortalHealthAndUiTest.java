@@ -93,4 +93,33 @@ class PortalHealthAndUiTest {
         assertThrows(IllegalArgumentException.class,
                 () -> PortalGatewayProxy.validateAndCanonicalizeApiUri("/wopi/ui"));
     }
+
+    @Test
+    void proxyEnforcesMethodAllowlistCsrfAndTraversalRejectionOverHttp() throws Exception {
+        // Disallowed HTTP method (PATCH) -> 405 Method Not Allowed
+        HttpResponse<String> patch = client.send(
+                HttpRequest.newBuilder(baseUri.resolve("/api/v1/roles"))
+                        .method("PATCH", HttpRequest.BodyPublishers.ofString("{}"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        );
+        assertEquals(405, patch.statusCode());
+
+        // Cross-origin CSRF mutation -> 403 Forbidden
+        HttpResponse<String> csrf = client.send(
+                HttpRequest.newBuilder(baseUri.resolve("/api/v1/roles/reset"))
+                        .header("Origin", "https://evil.example")
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        );
+        assertEquals(403, csrf.statusCode());
+
+        // Matrix-parameter traversal -> 400 Bad Request
+        HttpResponse<String> traversal = client.send(
+                HttpRequest.newBuilder(baseUri.resolve("/api/v1/..;/secret")).GET().build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        );
+        assertEquals(400, traversal.statusCode());
+    }
 }

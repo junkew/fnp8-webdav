@@ -12,6 +12,7 @@ import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
 import nl.ecm.gateway.security.WebDavAuthFilter;
 import org.slf4j.Logger;
@@ -79,15 +80,35 @@ public class GatewayWireTapFilter {
     }
 
     public void recordRequestXml(RoutingContext ctx, String xml) {
-        if (config.audit().enabled() && config.audit().logXmlBodies() && xml != null && !xml.isBlank()) {
+        if (!RuntimeMode.current().isProduction()
+                && config.audit().enabled()
+                && config.audit().logXmlBodies()
+                && xml != null && !xml.isBlank()) {
             ctx.put(CTX_REQ_XML, truncate(xml, config.audit().maxXmlLogBytes()));
         }
     }
 
     public void recordResponseXml(RoutingContext ctx, String xml) {
-        if (config.audit().enabled() && config.audit().logXmlBodies() && xml != null && !xml.isBlank()) {
+        if (!RuntimeMode.current().isProduction()
+                && config.audit().enabled()
+                && config.audit().logXmlBodies()
+                && xml != null && !xml.isBlank()) {
             ctx.put(CTX_RES_XML, truncate(xml, config.audit().maxXmlLogBytes()));
         }
+    }
+
+    public void logRestExchange(RoutingContext ctx, long durationMs) {
+        if (!config.audit().enabled()) {
+            return;
+        }
+        String method = ctx.request().method().name();
+        String uri = redactSensitiveQueryParams(ctx.request().uri());
+        int status = ctx.response().getStatusCode();
+        long resBytes = ctx.response().bytesWritten();
+        String user = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL_NAME);
+        String remoteIp = resolveRemoteIp(ctx);
+        emitLog("REST", "REST-API-v1", method, uri, status, durationMs, resBytes, remoteIp, user,
+                Map.of(), ctx.get(CTX_ERROR), null, null);
     }
 
     public void recordError(RoutingContext ctx, String errorMessage) {
@@ -246,7 +267,11 @@ public class GatewayWireTapFilter {
         for (String name : INTERESTING_HEADERS) {
             String val = headers.get(name);
             if (val != null) {
-                map.put(name, singleLine(val));
+                if ("Lock-Token".equalsIgnoreCase(name) || "If".equalsIgnoreCase(name)) {
+                    map.put(name, redactLockTokens(singleLine(val)));
+                } else {
+                    map.put(name, singleLine(val));
+                }
             }
         }
         // Strict allowlist only: redact sensitive headers and never dump arbitrary X-* headers
@@ -257,6 +282,10 @@ public class GatewayWireTapFilter {
             }
         }
         return map;
+    }
+
+    private static String redactLockTokens(String headerValue) {
+        return headerValue.replaceAll("(?i)<opaquelocktoken:[^>]+>", "<opaquelocktoken:REDACTED>");
     }
 
     private static String redactSensitiveQueryParams(String uri) {

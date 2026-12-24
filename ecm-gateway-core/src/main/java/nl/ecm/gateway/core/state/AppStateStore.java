@@ -42,6 +42,19 @@ public interface AppStateStore {
     // --- Node ACLs ---
     Optional<NodeAcl> findNodeAcl(DavPath path);
 
+    default Map<DavPath, NodeAcl> findNodeAcls(List<DavPath> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return Map.of();
+        }
+        Map<DavPath, NodeAcl> out = new java.util.LinkedHashMap<>();
+        for (DavPath p : paths) {
+            if (p != null) {
+                findNodeAcl(p).ifPresent(acl -> out.put(p, acl));
+            }
+        }
+        return Map.copyOf(out);
+    }
+
     List<NodeAcl> listNodeAcls();
 
     NodeAcl saveNodeAcl(NodeAcl acl);
@@ -67,10 +80,37 @@ public interface AppStateStore {
         return Map.of();
     }
 
+    default Map<DavPath, Map<String, String>> findNodeMetadataBatch(List<DavPath> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return Map.of();
+        }
+        Map<DavPath, Map<String, String>> out = new java.util.LinkedHashMap<>();
+        for (DavPath p : paths) {
+            if (p != null) {
+                Map<String, String> m = findNodeMetadata(p);
+                if (!m.isEmpty()) {
+                    out.put(p, m);
+                }
+            }
+        }
+        return Map.copyOf(out);
+    }
+
     default void saveNodeMetadata(DavPath path, Map<String, String> properties) {
     }
 
     default void deleteNodeMetadata(DavPath path) {
+    }
+
+    default void moveNodeMetadata(DavPath source, DavPath destination) {
+        if (source == null || destination == null || source.equals(destination)) {
+            return;
+        }
+        Map<String, String> existing = findNodeMetadata(source);
+        if (!existing.isEmpty()) {
+            saveNodeMetadata(destination, existing);
+        }
+        deleteNodeMetadata(source);
     }
 
     // --- Delegated Department / Subtree Administration Scopes ---

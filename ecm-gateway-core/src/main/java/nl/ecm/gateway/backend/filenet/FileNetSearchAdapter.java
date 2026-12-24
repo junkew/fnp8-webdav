@@ -88,7 +88,7 @@ public class FileNetSearchAdapter implements NodeSearchPort {
             if (wantFolders && !safeLikeTerm.isBlank() && found.size() < cappedLimit) {
                 int remaining = cappedLimit - found.size();
                 SearchSQL folderSql = buildFolderSearchSql(safeLikeTerm, fnFolderScope, remaining);
-                IndependentObjectSet fSet = scope.fetchObjects(folderSql, remaining, null, Boolean.FALSE);
+                IndependentObjectSet fSet = scope.fetchObjects(folderSql, remaining, FNClient.folderSearchFilter(), Boolean.FALSE);
                 for (Folder folder : FNClient.toList(fSet, Folder.class)) {
                     if (found.size() >= cappedLimit) {
                         break;
@@ -122,7 +122,7 @@ public class FileNetSearchAdapter implements NodeSearchPort {
                     try {
                         int remaining = cappedLimit - found.size();
                         SearchSQL cbrSql = buildCbrDocumentSearchSql(safeCbrTerm, fnFolderScope, remaining);
-                        collectDocuments(scope.fetchObjects(cbrSql, remaining, null, Boolean.FALSE), found, seenIds, cappedLimit, "filenet-cbr-fulltext");
+                        collectDocuments(scope.fetchObjects(cbrSql, remaining, FNClient.documentSearchFilter(), Boolean.FALSE), found, seenIds, cappedLimit, "filenet-cbr-fulltext");
                         cbrSucceeded[0] = true;
                     } catch (Exception e) {
                         LOG.warn("FileNet CBR CONTAINS query failed (falling back to DocumentTitle LIKE): {}", e.getMessage());
@@ -131,7 +131,7 @@ public class FileNetSearchAdapter implements NodeSearchPort {
                 if (!safeLikeTerm.isBlank() && found.size() < cappedLimit) {
                     int remaining = cappedLimit - found.size();
                     SearchSQL docSql = buildDocumentSearchSql(safeLikeTerm, fnFolderScope, remaining);
-                    collectDocuments(scope.fetchObjects(docSql, remaining, null, Boolean.FALSE), found, seenIds, cappedLimit, "documentTitle");
+                    collectDocuments(scope.fetchObjects(docSql, remaining, FNClient.documentSearchFilter(), Boolean.FALSE), found, seenIds, cappedLimit, "documentTitle");
                 }
             }
             return found;

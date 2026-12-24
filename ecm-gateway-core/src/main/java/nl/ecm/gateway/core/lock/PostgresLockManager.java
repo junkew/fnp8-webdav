@@ -304,6 +304,22 @@ public class PostgresLockManager implements LockManager {
     }
 
     @Override
+    public void assertSubtreeUnlockedOrTokenValid(DavPath rootPath, Set<String> submittedTokens) {
+        try (Connection conn = dataSourceProvider.getConnection()) {
+            for (DavLock lock : loadOverlappingLocks(conn, rootPath, true)) {
+                if ("exclusive".equalsIgnoreCase(lock.scope())
+                        && (lock.covers(rootPath) || (rootPath != null && rootPath.isAncestorOf(lock.path())))) {
+                    if (submittedTokens == null || !submittedTokens.contains(lock.token())) {
+                        throw DavException.locked("Resource or descendant is locked by " + lock.owner() + " (" + lock.path() + ")");
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed checking subtree locks in PostgreSQL", e);
+        }
+    }
+
+    @Override
     public void markModified(DavPath path, Set<String> submittedTokens) {
         try (Connection conn = dataSourceProvider.getConnection()) {
             for (DavLock lock : loadCandidateLocks(conn, path)) {

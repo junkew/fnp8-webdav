@@ -31,8 +31,11 @@ public class CopyHandler implements WebDavMethodHandler {
     @Override
     public void handle(DavContext ctx) {
         DavPath dest = ctx.destinationPath();
+        if (ctx.path().equals(dest) || ctx.path().isAncestorOf(dest)) {
+            throw nl.ecm.gateway.core.domain.DavException.forbidden("Cannot copy a resource into itself or its descendant");
+        }
         boolean overwrite = ctx.overwrite();
-        lockManager.assertUnlockedOrTokenValid(dest, ctx.submittedLockTokens());
+        lockManager.assertSubtreeUnlockedOrTokenValid(dest, ctx.submittedLockTokens());
         lockManager.assertUnlockedOrTokenValid(dest.parent(), ctx.submittedLockTokens());
 
         boolean existed = ctx.repository().find(ctx.principal(), dest).isPresent();

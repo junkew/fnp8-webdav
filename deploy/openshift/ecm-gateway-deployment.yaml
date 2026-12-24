@@ -1,0 +1,141 @@
+# ==============================================================================
+# Reference OpenShift Production Deployment for ecm-gateway-online
+# Security: restricted-v2 SCC, non-root, readOnlyRootFilesystem, emptyDir /tmp,
+#           seccompProfile RuntimeDefault, PodDisruptionBudget, NetworkPolicy.
+# Replace image digests, secrets, and route hostnames for your target cluster.
+# ==============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecm-gateway-online
+  labels:
+    app.kubernetes.io/name: ecm-gateway-online
+    app.kubernetes.io/part-of: ecm-gateway
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ecm-gateway-online
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ecm-gateway-online
+        app.kubernetes.io/part-of: ecm-gateway
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ecm-gateway-online
+          image: registry.example.internal/ecm/ecm-gateway-online:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: QUARKUS_PROFILE
+              value: prod
+            - name: GATEWAY_STATE_BACKEND
+              value: postgresql
+            - name: GATEWAY_CLUSTER_LOCK_BACKEND
+              value: postgresql
+            - name: GATEWAY_CLUSTER_SESSION_BACKEND
+              value: postgresql
+            - name: GATEWAY_SECURITY_REQUIRE_HTTPS
+              value: "true"
+            - name: GATEWAY_SECURITY_TRUST_FORWARDED_HEADERS
+              value: "true"
+            - name: GATEWAY_CONCURRENCY_SHUTDOWN_DRAIN_SECONDS
+              value: "20"
+            - name: JAVA_OPTS_APPEND
+              value: "-Djava.io.tmpdir=/tmp"
+          envFrom:
+            - secretRef:
+                name: ecm-gateway-secrets
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "768Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /q/health/started
+              port: https
+              scheme: HTTPS
+            failureThreshold: 30
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /q/health/ready
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /q/health/live
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp-uploads
+              mountPath: /tmp
+            - name: tls-certs
+              mountPath: /etc/ecm-gateway/tls
+              readOnly: true
+      volumes:
+        - name: tmp-uploads
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tls-certs
+          secret:
+            secretName: ecm-gateway-tls
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ecm-gateway-online-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ecm-gateway-online
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ecm-gateway-online-netpol
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ecm-gateway-online
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8443

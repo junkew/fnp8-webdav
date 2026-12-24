@@ -421,6 +421,20 @@ public interface GatewayConfig {
          */
         @WithDefault("10485760")
         long maxTextExtractBytes();
+
+        /**
+         * Number of OpenSearch index replicas on index creation ({@code -1} = auto: {@code 1} in
+         * production for HA resilience, {@code 0} in single-node dev/test).
+         */
+        @WithDefault("-1")
+        int replicas();
+
+        /**
+         * Optional URL of an isolated external Apache Tika Server sidecar (e.g. {@code http://tika:9998})
+         * for legacy binary formats ({@code .doc}, {@code .xls}, {@code .ppt}, {@code .msg}, OCR).
+         * Left empty by default so the gateway JVM stays lean with PDFBox + StAX.
+         */
+        Optional<String> tikaUrl();
     }
 
     interface RbacConfig {

@@ -28,6 +28,8 @@ import java.util.concurrent.locks.ReentrantLock;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.context.Context;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.file.AsyncFile;
 import io.vertx.core.file.OpenOptions;
@@ -61,7 +63,8 @@ public class PortalGatewayProxy {
             HttpMethod.GET, HttpMethod.POST, HttpMethod.PUT, HttpMethod.DELETE
     );
     private static final Set<String> FORWARDED_REQ_HEADERS = Set.of(
-            "authorization", "content-type", "accept", "cookie", "x-wopi-dev-user"
+            "authorization", "content-type", "accept", "cookie", "x-wopi-dev-user",
+            "traceparent", "tracestate"
     );
     private static final Set<String> FORWARDED_RES_HEADERS = Set.of(
             "content-type", "content-disposition", "content-security-policy",
@@ -306,6 +309,10 @@ public class PortalGatewayProxy {
                     reqBuilder.header(entry.getKey(), entry.getValue());
                 }
             }
+            // Propagate W3C OpenTelemetry trace context (traceparent/tracestate) BFF -> Gateway
+            GlobalOpenTelemetry.getPropagators().getTextMapPropagator()
+                    .inject(Context.current(), reqBuilder, HttpRequest.Builder::header);
+
             // Propagate real browser client IP so per-IP gateway rate limiting & alerts isolate portal users
             String forwardedFor = buildForwardedFor(ctx);
             if (forwardedFor != null && !forwardedFor.isBlank()) {

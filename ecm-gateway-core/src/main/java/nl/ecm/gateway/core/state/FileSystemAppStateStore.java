@@ -143,6 +143,29 @@ public class FileSystemAppStateStore implements AppStateStore {
     }
 
     @Override
+    public Map<DavPath, NodeAcl> findNodeAcls(List<DavPath> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return Map.of();
+        }
+        lock.readLock().lock();
+        try {
+            Map<String, NodeAcl> all = readAclsInternal();
+            Map<DavPath, NodeAcl> out = new LinkedHashMap<>();
+            for (DavPath p : paths) {
+                if (p != null) {
+                    NodeAcl found = all.get(p.value());
+                    if (found != null) {
+                        out.put(p, found);
+                    }
+                }
+            }
+            return Map.copyOf(out);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
     public List<NodeAcl> listNodeAcls() {
         lock.readLock().lock();
         try {
@@ -283,6 +306,63 @@ public class FileSystemAppStateStore implements AppStateStore {
             return entry == null ? Map.of() : Map.copyOf(entry);
         } finally {
             lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public Map<DavPath, Map<String, String>> findNodeMetadataBatch(List<DavPath> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return Map.of();
+        }
+        lock.readLock().lock();
+        try {
+            Map<String, Map<String, String>> all = readNodeMetadataInternal();
+            Map<DavPath, Map<String, String>> out = new LinkedHashMap<>();
+            for (DavPath p : paths) {
+                if (p != null) {
+                    Map<String, String> found = all.get(p.value());
+                    if (found != null && !found.isEmpty()) {
+                        out.put(p, Map.copyOf(found));
+                    }
+                }
+            }
+            return Map.copyOf(out);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public void moveNodeMetadata(DavPath source, DavPath destination) {
+        if (source == null || destination == null || source.equals(destination) || source.isRoot()) {
+            return;
+        }
+        lock.writeLock().lock();
+        try {
+            Map<String, Map<String, String>> all = readNodeMetadataInternal();
+            String src = source.value();
+            String dst = destination.value();
+            String srcPrefix = src + "/";
+            String dstPrefix = dst + "/";
+
+            Map<String, Map<String, String>> toMove = new LinkedHashMap<>();
+            for (Map.Entry<String, Map<String, String>> e : all.entrySet()) {
+                String key = e.getKey();
+                if (key.equals(src)) {
+                    toMove.put(dst, e.getValue());
+                } else if (key.startsWith(srcPrefix)) {
+                    toMove.put(dst + key.substring(src.length()), e.getValue());
+                }
+            }
+            if (toMove.isEmpty()) {
+                return;
+            }
+            all.entrySet().removeIf(e -> e.getKey().equals(src) || e.getKey().startsWith(srcPrefix)
+                    || e.getKey().equals(dst) || e.getKey().startsWith(dstPrefix));
+            all.putAll(toMove);
+            writeNodeMetadataInternal(all);
+        } finally {
+            lock.writeLock().unlock();
         }
     }
 

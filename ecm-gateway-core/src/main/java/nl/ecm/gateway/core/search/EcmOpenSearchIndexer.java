@@ -4,18 +4,25 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import com.filenet.api.constants.AccessRight;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
@@ -51,12 +58,16 @@ public class EcmOpenSearchIndexer {
 
     private static final Logger LOG = LoggerFactory.getLogger(EcmOpenSearchIndexer.class);
     private static final int MAX_REINDEX_NODES = 50_000;
+    private static final int BULK_FLUSH_SIZE = 50;
 
     @Inject
     GatewayConfig config;
 
     @Inject
     OpenSearchClient openSearch;
+
+    @Inject
+    OpenSearchOutboxStore outboxStore;
 
     @Inject
     RepositoryRegistry repositoryRegistry;
@@ -69,6 +80,96 @@ public class EcmOpenSearchIndexer {
 
     @Inject
     VirtualThreadExecutor virtualThreads;
+
+    private ScheduledExecutorService outboxScheduler;
+
+    @PostConstruct
+    void startOutboxWorker() {
+        if (openSearch != null && openSearch.isEnabled() && outboxStore != null && outboxStore.isPostgresEnabled()) {
+            outboxScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "ecm-opensearch-outbox");
+                t.setDaemon(true);
+                return t;
+            });
+            outboxScheduler.scheduleWithFixedDelay(this::drainOutboxSafe, 15, 15, TimeUnit.SECONDS);
+        }
+    }
+
+    @PreDestroy
+    void stopOutboxWorker() {
+        ScheduledExecutorService sched = outboxScheduler;
+        outboxScheduler = null;
+        if (sched != null) {
+            sched.shutdownNow();
+        }
+    }
+
+    /**
+     * Drains up to one batch of pending durable PostgreSQL outbox entries via OpenSearch
+     * {@code _bulk} and {@code _delete_by_query}.
+     */
+    public int drainOutboxOnce() {
+        if (openSearch == null || !openSearch.isEnabled() || outboxStore == null || !outboxStore.isPostgresEnabled()) {
+            return 0;
+        }
+        List<OpenSearchOutboxStore.OutboxEntry> due = outboxStore.claimDueBatch(BULK_FLUSH_SIZE);
+        if (due.isEmpty()) {
+            return 0;
+        }
+        List<Long> ackIds = new ArrayList<>();
+        Map<String, JsonObject> bulkUpserts = new LinkedHashMap<>();
+        List<OpenSearchOutboxStore.OutboxEntry> upsertEntries = new ArrayList<>();
+
+        for (OpenSearchOutboxStore.OutboxEntry entry : due) {
+            if ("DELETE".equalsIgnoreCase(entry.operation())) {
+                if (openSearch.deleteByPath(DavPath.of(entry.nodePath()))) {
+                    ackIds.add(entry.outboxId());
+                } else {
+                    outboxStore.recordFailure(entry.outboxId(), entry.attempts(), "OpenSearch deleteByPath failed");
+                }
+            } else if ("INDEX".equalsIgnoreCase(entry.operation())
+                    && entry.docId() != null && entry.payloadJson() != null) {
+                try {
+                    bulkUpserts.put(entry.docId(), new JsonObject(entry.payloadJson()));
+                    upsertEntries.add(entry);
+                } catch (Exception parseErr) {
+                    LOG.warn("Dropping corrupt outbox payload id={}: {}", entry.outboxId(), parseErr.getMessage());
+                    ackIds.add(entry.outboxId());
+                }
+            } else {
+                ackIds.add(entry.outboxId());
+            }
+        }
+
+        if (!bulkUpserts.isEmpty()) {
+            int okCount = openSearch.bulkIndexDocuments(bulkUpserts);
+            if (okCount == bulkUpserts.size()) {
+                for (OpenSearchOutboxStore.OutboxEntry e : upsertEntries) {
+                    ackIds.add(e.outboxId());
+                }
+            } else {
+                for (OpenSearchOutboxStore.OutboxEntry e : upsertEntries) {
+                    JsonObject doc = bulkUpserts.get(e.docId());
+                    if (doc != null && openSearch.indexDocument(e.docId(), doc)) {
+                        ackIds.add(e.outboxId());
+                    } else {
+                        outboxStore.recordFailure(e.outboxId(), e.attempts(), "OpenSearch index retry failed");
+                    }
+                }
+            }
+        }
+
+        outboxStore.acknowledgeCompleted(ackIds);
+        return ackIds.size();
+    }
+
+    private void drainOutboxSafe() {
+        try {
+            drainOutboxOnce();
+        } catch (Exception e) {
+            LOG.debug("OpenSearch outbox drain cycle error: {}", e.getMessage());
+        }
+    }
 
     /**
      * Full or subtree crawl &amp; idempotent index into OpenSearch ({@code ecm-documents}).
@@ -93,6 +194,9 @@ public class EcmOpenSearchIndexer {
 
         Deque<DavPath> queue = new ArrayDeque<>();
         queue.add(root);
+        Map<String, JsonObject> bulkBatch = new LinkedHashMap<>();
+        int pendingBatchFolders = 0;
+        int pendingBatchDocs = 0;
 
         while (!queue.isEmpty() && visited < MAX_REINDEX_NODES) {
             DavPath current = queue.poll();
@@ -114,12 +218,26 @@ public class EcmOpenSearchIndexer {
 
             if (!current.isRoot()) {
                 try {
-                    boolean indexed = indexSingleNode(principal, repo, nativeAcl, node);
-                    if (indexed) {
+                    Optional<PreparedIndexDoc> prepared = prepareIndexDocument(principal, repo, nativeAcl, node);
+                    if (prepared.isPresent()) {
+                        bulkBatch.put(prepared.get().docId(), prepared.get().document());
                         if (node.isCollection()) {
-                            foldersIndexed++;
+                            pendingBatchFolders++;
                         } else {
-                            documentsIndexed++;
+                            pendingBatchDocs++;
+                        }
+                        if (bulkBatch.size() >= BULK_FLUSH_SIZE) {
+                            int flushed = openSearch.bulkIndexDocuments(bulkBatch);
+                            if (flushed == bulkBatch.size()) {
+                                foldersIndexed += pendingBatchFolders;
+                                documentsIndexed += pendingBatchDocs;
+                            } else {
+                                documentsIndexed += flushed;
+                                errors += (bulkBatch.size() - flushed);
+                            }
+                            bulkBatch.clear();
+                            pendingBatchFolders = 0;
+                            pendingBatchDocs = 0;
                         }
                     } else {
                         errors++;
@@ -142,6 +260,18 @@ public class EcmOpenSearchIndexer {
                     LOG.warn("Failed listing children of {} during OpenSearch reindex: {}", current, e.getMessage());
                 }
             }
+        }
+
+        if (!bulkBatch.isEmpty()) {
+            int flushed = openSearch.bulkIndexDocuments(bulkBatch);
+            if (flushed == bulkBatch.size()) {
+                foldersIndexed += pendingBatchFolders;
+                documentsIndexed += pendingBatchDocs;
+            } else {
+                documentsIndexed += flushed;
+                errors += (bulkBatch.size() - flushed);
+            }
+            bulkBatch.clear();
         }
 
         openSearch.refreshIndex();
@@ -184,7 +314,15 @@ public class EcmOpenSearchIndexer {
         if (!openSearch.isEnabled() || path == null || path.isRoot()) {
             return;
         }
-        virtualThreads.execute(() -> openSearch.deleteByPath(path));
+        virtualThreads.execute(() -> {
+            if (!openSearch.deleteByPath(path) && outboxStore != null) {
+                outboxStore.enqueueDelete(path);
+            }
+        }, () -> {
+            if (outboxStore != null) {
+                outboxStore.enqueueDelete(path);
+            }
+        });
     }
 
     /**
@@ -225,7 +363,27 @@ public class EcmOpenSearchIndexer {
         });
     }
 
+    private record PreparedIndexDoc(String docId, JsonObject document) {
+    }
+
     private boolean indexSingleNode(
+            GatewayPrincipal principal,
+            FilteringDavRepository repo,
+            Optional<NativeAclSyncPort> nativeAclPort,
+            DavNode node
+    ) {
+        Optional<PreparedIndexDoc> prepared = prepareIndexDocument(principal, repo, nativeAclPort, node);
+        if (prepared.isEmpty()) {
+            return false;
+        }
+        boolean indexed = openSearch.indexDocument(prepared.get().docId(), prepared.get().document());
+        if (!indexed && outboxStore != null && outboxStore.isPostgresEnabled()) {
+            outboxStore.enqueueUpsert(prepared.get().docId(), node.path(), prepared.get().document());
+        }
+        return indexed;
+    }
+
+    private Optional<PreparedIndexDoc> prepareIndexDocument(
             GatewayPrincipal principal,
             FilteringDavRepository repo,
             Optional<NativeAclSyncPort> nativeAclPort,
@@ -265,7 +423,7 @@ public class EcmOpenSearchIndexer {
                 // Fail-closed: NEVER fall back to #AUTHENTICATED-USERS when native FileNet ACL inspection fails!
                 LOG.warn("Skipping OpenSearch index for {} because native FileNet ACL inspection failed: {}",
                         node.path(), e.getMessage());
-                return false;
+                return Optional.empty();
             }
         }
 
@@ -336,9 +494,12 @@ public class EcmOpenSearchIndexer {
             long cap = config != null && config.opensearch() != null
                     ? config.opensearch().maxTextExtractBytes()
                     : 10 * 1024 * 1024L;
+            String tikaUrl = config != null && config.opensearch() != null
+                    ? config.opensearch().tikaUrl().orElse(null)
+                    : null;
             try (DavContentStream stream = repo.openContent(principal, node.path())) {
                 extractedText = DocumentTextExtractor.extract(
-                        doc.displayName(), doc.contentType(), stream.stream(), cap
+                        doc.displayName(), doc.contentType(), stream.stream(), cap, tikaUrl
                 );
             } catch (Exception e) {
                 LOG.debug("Skipped text extraction for {}: {}", node.path(), e.getMessage());
@@ -388,7 +549,7 @@ public class EcmOpenSearchIndexer {
         }
 
         String docId = stableDocId(repo.backendName(), node);
-        return openSearch.indexDocument(docId, docJson);
+        return Optional.of(new PreparedIndexDoc(docId, docJson));
     }
 
     private static boolean appliesAtDistance(Integer inheritableDepth, int hops) {

@@ -1,5 +1,6 @@
 package nl.ecm.gateway.core.state;
 
+import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -244,6 +245,41 @@ public class PostgresAppStateStore implements AppStateStore {
     }
 
     @Override
+    public Map<DavPath, NodeAcl> findNodeAcls(List<DavPath> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return Map.of();
+        }
+        ensureSchema();
+        String[] pathValues = paths.stream()
+                .filter(java.util.Objects::nonNull)
+                .map(DavPath::value)
+                .distinct()
+                .toArray(String[]::new);
+        if (pathValues.length == 0) {
+            return Map.of();
+        }
+        Map<DavPath, NodeAcl> out = new LinkedHashMap<>();
+        try (Connection conn = openConnection()) {
+            Array arr = conn.createArrayOf("text", pathValues);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT node_path, payload_json FROM ecm_node_acls WHERE node_path = ANY(?)")) {
+                ps.setArray(1, arr);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        DavPath p = DavPath.of(rs.getString(1));
+                        out.put(p, NodeAcl.fromJson(new JsonObject(rs.getString(2))));
+                    }
+                }
+            } finally {
+                arr.free();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed batch-reading ACLs from PostgreSQL", e);
+        }
+        return Map.copyOf(out);
+    }
+
+    @Override
     public List<NodeAcl> listNodeAcls() {
         ensureSchema();
         List<NodeAcl> result = new ArrayList<>();
@@ -476,6 +512,102 @@ public class PostgresAppStateStore implements AppStateStore {
             throw new IllegalStateException("Failed reading node metadata from PostgreSQL", e);
         }
         return Map.of();
+    }
+
+    @Override
+    public Map<DavPath, Map<String, String>> findNodeMetadataBatch(List<DavPath> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return Map.of();
+        }
+        ensureSchema();
+        String[] pathValues = paths.stream()
+                .filter(java.util.Objects::nonNull)
+                .map(DavPath::value)
+                .distinct()
+                .toArray(String[]::new);
+        if (pathValues.length == 0) {
+            return Map.of();
+        }
+        Map<DavPath, Map<String, String>> out = new LinkedHashMap<>();
+        try (Connection conn = openConnection()) {
+            Array arr = conn.createArrayOf("text", pathValues);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT node_path, payload_json FROM ecm_node_metadata WHERE node_path = ANY(?)")) {
+                ps.setArray(1, arr);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        DavPath p = DavPath.of(rs.getString(1));
+                        JsonObject obj = new JsonObject(rs.getString(2));
+                        Map<String, String> props = new LinkedHashMap<>();
+                        for (String k : obj.fieldNames()) {
+                            String v = obj.getString(k);
+                            if (v != null) {
+                                props.put(k, v);
+                            }
+                        }
+                        if (!props.isEmpty()) {
+                            out.put(p, Map.copyOf(props));
+                        }
+                    }
+                }
+            } finally {
+                arr.free();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed batch-reading node metadata from PostgreSQL", e);
+        }
+        return Map.copyOf(out);
+    }
+
+    @Override
+    public void moveNodeMetadata(DavPath source, DavPath destination) {
+        if (source == null || destination == null || source.equals(destination) || source.isRoot()) {
+            return;
+        }
+        ensureSchema();
+        String src = source.value();
+        String dst = destination.value();
+        String srcPrefix = src + "/";
+        try (Connection conn = openConnection()) {
+            boolean prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                // Remove any stale metadata at target path first so primary-key updates cannot collide
+                try (PreparedStatement del = conn.prepareStatement(
+                        "DELETE FROM ecm_node_metadata WHERE node_path = ? OR node_path LIKE ? ESCAPE '\\'")) {
+                    del.setString(1, dst);
+                    del.setString(2, escapeLikeLiteral(dst) + "/%");
+                    del.executeUpdate();
+                }
+                // Move exact node
+                try (PreparedStatement updExact = conn.prepareStatement(
+                        "UPDATE ecm_node_metadata SET node_path = ?, updated_at = NOW() WHERE node_path = ?")) {
+                    updExact.setString(1, dst);
+                    updExact.setString(2, src);
+                    updExact.executeUpdate();
+                }
+                // Move descendants in subtree
+                try (PreparedStatement updSub = conn.prepareStatement(
+                        "UPDATE ecm_node_metadata SET node_path = ? || SUBSTRING(node_path FROM ?), updated_at = NOW() "
+                                + "WHERE node_path LIKE ? ESCAPE '\\'")) {
+                    updSub.setString(1, dst);
+                    updSub.setInt(2, src.length() + 1);
+                    updSub.setString(3, escapeLikeLiteral(srcPrefix) + "%");
+                    updSub.executeUpdate();
+                }
+                conn.commit();
+            } catch (SQLException e) {
+                try {
+                    conn.rollback();
+                } catch (SQLException ignored) {
+                }
+                throw e;
+            } finally {
+                conn.setAutoCommit(prevAuto);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed moving node metadata in PostgreSQL from " + source + " to " + destination, e);
+        }
     }
 
     @Override

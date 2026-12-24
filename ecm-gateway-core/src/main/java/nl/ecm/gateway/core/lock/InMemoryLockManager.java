@@ -247,6 +247,25 @@ public class InMemoryLockManager implements LockManager {
     }
 
     @Override
+    public void assertSubtreeUnlockedOrTokenValid(DavPath rootPath, Set<String> submittedTokens) {
+        Instant now = Instant.now();
+        rwLock.readLock().lock();
+        try {
+            for (DavLock lock : locksByToken.values()) {
+                if (!lock.isExpired(now)
+                        && "exclusive".equalsIgnoreCase(lock.scope())
+                        && (lock.covers(rootPath) || (rootPath != null && rootPath.isAncestorOf(lock.path())))) {
+                    if (submittedTokens == null || !submittedTokens.contains(lock.token())) {
+                        throw DavException.locked("Resource or descendant is locked by " + lock.owner() + " (" + lock.path() + ")");
+                    }
+                }
+            }
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    @Override
     public void markModified(DavPath path, Set<String> submittedTokens) {
         rwLock.writeLock().lock();
         try {

@@ -288,7 +288,9 @@ public class WebDavRouterRegistrar {
             response.end(Buffer.buffer(bytes));
             return;
         }
-        String message = ex.getMessage() == null ? "" : ex.getMessage();
+        String message = ex.statusCode() >= 500
+                ? "Internal gateway error"
+                : (ex.getMessage() == null ? "" : ex.getMessage());
         var response = ctx.response()
                 .setStatusCode(ex.statusCode())
                 .putHeader("Content-Type", "text/plain; charset=utf-8");

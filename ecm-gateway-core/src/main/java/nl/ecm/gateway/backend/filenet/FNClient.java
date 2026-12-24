@@ -30,7 +30,9 @@ import javax.security.auth.Subject;
 
 import com.filenet.api.authentication.OpenTokenCredentials;
 import com.filenet.api.collection.EngineCollection;
+import com.filenet.api.collection.EngineSet;
 import com.filenet.api.collection.IndependentObjectSet;
+import com.filenet.api.collection.PageIterator;
 import com.filenet.api.constants.RefreshMode;
 import com.filenet.api.core.Connection;
 import com.filenet.api.core.Domain;
@@ -95,6 +97,17 @@ public class FNClient {
     );
     private static final PropertyFilter RCR_LOOKUP_FILTER = buildIncludeFilter(
             1, "Id", "ContainmentName", "Head"
+    );
+    private static final PropertyFilter FOLDER_SEARCH_FILTER = buildIncludeFilter(
+            0, "Id", "FolderName", "PathName", "DateLastModified"
+    );
+    private static final PropertyFilter DOCUMENT_SEARCH_FILTER = buildIncludeFilter(
+            1, "Id", "DocumentTitle", "Name", "MimeType", "ContentSize",
+            "DateLastModified", "MajorVersionNumber", "MinorVersionNumber",
+            "FoldersFiledIn", "PathName"
+    );
+    private static final PropertyFilter FOLDER_CONTAINEE_LINK_FILTER = buildIncludeFilter(
+            1, "Id", "PathName", "Containees", "ContainmentName", "Head"
     );
 
     @Inject
@@ -557,6 +570,18 @@ public class FNClient {
         return RCR_LOOKUP_FILTER;
     }
 
+    public static PropertyFilter folderSearchFilter() {
+        return FOLDER_SEARCH_FILTER;
+    }
+
+    public static PropertyFilter documentSearchFilter() {
+        return DOCUMENT_SEARCH_FILTER;
+    }
+
+    public static PropertyFilter folderContaineeLinkFilter() {
+        return FOLDER_CONTAINEE_LINK_FILTER;
+    }
+
     /**
      * Builds a {@link PropertyFilter} including the requested symbolic property names using the
      * non-deprecated 5-arg {@link FilterElement} constructor.
@@ -589,6 +614,42 @@ public class FNClient {
 
     public static <T> Stream<T> stream(EngineCollection collection, Class<T> elementType) {
         return toList(collection, elementType).stream();
+    }
+
+    /**
+     * Iterates a FileNet {@link EngineSet} using {@link PageIterator} with an explicit page size
+     * and hard safety cap to avoid unbounded SOAP fetches on huge folders.
+     */
+    public static <T> List<T> toListBounded(
+            EngineSet set,
+            Class<T> elementType,
+            int pageSize,
+            int maxItems
+    ) {
+        if (set == null || maxItems <= 0) {
+            return List.of();
+        }
+        List<T> items = new ArrayList<>();
+        PageIterator pageIt = set.pageIterator();
+        if (pageIt == null) {
+            return toList(set, elementType);
+        }
+        pageIt.setPageSize(Math.max(10, Math.min(pageSize, maxItems)));
+        while (items.size() < maxItems && pageIt.nextPage()) {
+            Object[] page = pageIt.getCurrentPage();
+            if (page == null) {
+                continue;
+            }
+            for (Object obj : page) {
+                if (elementType.isInstance(obj)) {
+                    items.add(elementType.cast(obj));
+                    if (items.size() >= maxItems) {
+                        break;
+                    }
+                }
+            }
+        }
+        return items;
     }
 
     public static String escapeSqlLiteral(String value) {

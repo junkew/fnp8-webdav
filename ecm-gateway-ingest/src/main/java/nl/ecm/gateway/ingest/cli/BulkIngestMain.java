@@ -12,8 +12,9 @@ import nl.ecm.gateway.ingest.engine.BulkIngestEngine;
 import nl.ecm.gateway.ingest.ledger.JsonFileIngestLedger;
 
 /**
- * Standalone CLI runner for testing MDTO/sidecar Pre-Flight dry-runs and 2-phase bulk ingest
- * directly against the local filesystem sandbox ({@code ./sandbox-data}) — zero Quarkus HTTP overhead.
+ * Standalone CLI runner for MDTO/sidecar Pre-Flight dry-runs and 2-phase bulk ingest, returning
+ * standard Kubernetes Job exit codes ({@code 0} = clean success, {@code 1} = failures/invalid
+ * pre-flight, {@code 2} = quarantined items when {@code --fail-on-quarantine} is enabled).
  */
 public final class BulkIngestMain {
 
@@ -21,11 +22,20 @@ public final class BulkIngestMain {
     }
 
     public static void main(String[] args) throws Exception {
+        int exitCode = run(args);
+        if (exitCode != 0) {
+            System.exit(exitCode);
+        }
+    }
+
+    public static int run(String[] args) throws Exception {
         Path sourceDir = Path.of("ecm-gateway-ingest", "sample-ingest-data", "Gemeente-Archief-2026");
         Path sandboxDir = Path.of("sandbox-data");
         Path ledgerFile = Path.of("sandbox-data", ".ecm-meta", "ingest-ledger.jsonl");
         String targetFolder = "/Gemeente-Archief-2026";
         boolean dryRunOnly = false;
+        boolean failOnQuarantine = false;
+        boolean requireSidecar = false;
         int concurrency = 4;
 
         for (int i = 0; i < args.length; i++) {
@@ -36,6 +46,8 @@ public final class BulkIngestMain {
                 case "--ledger" -> ledgerFile = Path.of(args[++i]);
                 case "--concurrency" -> concurrency = Integer.parseInt(args[++i]);
                 case "--dry-run" -> dryRunOnly = true;
+                case "--fail-on-quarantine" -> failOnQuarantine = true;
+                case "--require-sidecar" -> requireSidecar = true;
                 default -> {
                 }
             }
@@ -55,7 +67,7 @@ public final class BulkIngestMain {
         }
 
         if (dryRunOnly) {
-            return;
+            return (pre.invalidSidecars() > 0 || pre.checksumMismatches() > 0) ? 1 : 0;
         }
 
         System.out.println("\n=== 2-FASEN BULK INGEST ===");
@@ -71,13 +83,20 @@ public final class BulkIngestMain {
                 repo,
                 operator,
                 ledger,
-                new BulkIngestEngine.IngestOptions(concurrency, true, false, true)
+                new BulkIngestEngine.IngestOptions(concurrency, true, requireSidecar, true)
         );
         System.out.printf("Klaar in %d ms: Mappen=%d, Geïmporteerd=%d, Overgeslagen(idempotent)=%d, Quarantaine=%d, Fouten=%d, Bytes=%d%n",
                 report.durationMillis(), report.foldersCreated(), report.filesIngested(),
                 report.filesSkippedIdempotent(), report.filesQuarantined(), report.filesFailed(),
                 report.totalBytesIngested());
         System.out.println("Ledger  : " + ledgerFile.toAbsolutePath());
-        System.out.println("Bekijk resultaat in Windows Verkenner (\\\\localhost@8080\\DavWWWRoot) of http://localhost:8080/wopi/ui");
+
+        if (report.filesFailed() > 0) {
+            return 1;
+        }
+        if (failOnQuarantine && report.filesQuarantined() > 0) {
+            return 2;
+        }
+        return 0;
     }
 }

@@ -5,81 +5,250 @@ import io.vertx.core.json.JsonObject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 
 /**
- * Generates the OpenAPI 3.0.3 JSON specification for the ECM Gateway REST/JSON v1 API so external
- * portals (such as {@code ecm-admin-portal} React/TypeScript UI) can inspect or code-generate
- * strongly typed clients.
+ * Generates the complete OpenAPI 3.1.0 JSON specification covering all 36 REST/JSON v1 endpoints
+ * registered in {@link RestApiRouterRegistrar}, complete with reusable {@code components.schemas}
+ * for strongly typed portal / enterprise API-gateway integration.
  */
-final class OpenApiSpecGenerator {
+public final class OpenApiSpecGenerator {
 
     private OpenApiSpecGenerator() {
     }
 
-    static JsonObject buildSpec(GatewayConfig config) {
+    public static JsonObject buildSpec(GatewayConfig config) {
         JsonObject paths = new JsonObject()
-                .put("/api/v1/info", op("get", "Gateway & caller info", "System"))
-                .put("/api/v1/search", op("get", "Fast server-side search (FileNet SearchSQL or gateway tree scan)", "Content"))
+                // System & Auth
+                .put("/api/v1/openapi.json", op("get", "OpenAPI 3.1.0 JSON contract", "System", "GenericObject", null))
+                .put("/api/v1/info", op("get", "Gateway capabilities, active backends, and caller identity", "System", "GatewayInfo", null))
+                .put("/api/v1/auth/webdav-token", op("get", "Retrieve short-lived personal WebDAV OIDC token & UNC details", "System", "WebDavTokenInfo", null))
+
+                // Search & FileNet CBR
+                .put("/api/v1/search", op("get", "Server-side search (OpenSearch DLS/FLS, FileNet CBR/SearchSQL, or tree scan)", "Search", "SearchResult", null))
+                .put("/api/v1/search/reindex", op("post", "Trigger OpenSearch full or subtree reindex (central admin)", "Search", "GenericObject", null))
+                .put("/api/v1/search/filenet/cbr-status", op("get", "Inspect FileNet P8 native CBR OpenSearch configuration (central admin)", "Search", "GenericObject", null))
+                .put("/api/v1/search/filenet/setup-cbr", op("post", "Configure FileNet P8 native CBR OpenSearch cluster & index area (central admin)", "Search", "GenericObject", "GenericObject"))
+
+                // Content & Structure
                 .put("/api/v1/nodes", new JsonObject()
-                        .put("get", singleOp("Get node metadata, policy, and effective permissions", "Content"))
-                        .put("delete", singleOp("Delete folder or document", "Content")))
-                .put("/api/v1/nodes/children", op("get", "List paginated children with ACL role badges", "Content"))
-                .put("/api/v1/nodes/tree", op("get", "Compact folder hierarchy tree with policy & role badges", "Content"))
-                .put("/api/v1/nodes/folder", op("post", "Create folder (supports smart '@' naming conventions)", "Content"))
+                        .put("get", singleOp("Get node metadata, policy, and effective permissions", "Content", "NodeSummary", null))
+                        .put("delete", singleOp("Delete folder or document", "Content", "OkResponse", null)))
+                .put("/api/v1/nodes/children", op("get", "List paginated children with ACL role badges", "Content", "GenericObject", null))
+                .put("/api/v1/nodes/tree", op("get", "Bounded folder hierarchy tree with policy & role badges", "Content", "TreeNode", null))
+                .put("/api/v1/nodes/folder", op("post", "Create folder (supports smart '@' naming conventions)", "Content", "OkResponse", "CreateFolderRequest"))
                 .put("/api/v1/nodes/content", new JsonObject()
-                        .put("get", singleOp("Read/download document binary content", "Content"))
-                        .put("put", singleOp("Upload/update document binary content", "Content")))
-                .put("/api/v1/nodes/versions", op("get", "List document version history", "Content"))
+                        .put("get", singleOp("Stream/download document binary content (enforces DLP & rate limits)", "Content", "BinaryStream", null))
+                        .put("put", singleOp("Stream/upload document binary content", "Content", "OkResponse", "BinaryStream")))
+                .put("/api/v1/nodes/versions", op("get", "List document version history", "Content", "GenericObject", null))
                 .put("/api/v1/nodes/policy", new JsonObject()
-                        .put("get", singleOp("Read FolderWritePolicy", "Content"))
-                        .put("put", singleOp("Update FolderWritePolicy", "Content")))
-                .put("/api/v1/capabilities", op("get", "List all 23 atomic ECM capabilities grouped in 5 domains", "RBAC"))
-                .put("/api/v1/roles", op("get", "List configurable role definitions (symbols, colors, capabilities)", "RBAC"))
+                        .put("get", singleOp("Read FolderWritePolicy & DLP settings", "Content", "FolderPolicy", null))
+                        .put("put", singleOp("Update FolderWritePolicy & DLP settings (audited)", "Content", "OkResponse", "FolderPolicy")))
+
+                // Admin Context, Capabilities, Directory, Scopes & Roles
+                .put("/api/v1/admin/context", op("get", "Resolve caller's central/delegated admin privileges and allowed scopes", "RBAC", "AdminContext", null))
+                .put("/api/v1/capabilities", op("get", "List all atomic ECM capabilities and FileNet bitmask definitions", "RBAC", "GenericObject", null))
+                .put("/api/v1/directory/groups", op("get", "Unified live AD/ISVD + RBAC group governance overview", "Directory", "GenericObject", null))
+                .put("/api/v1/directory/users", op("get", "Unified live AD/ISVD + ACL user directory lookup", "Directory", "GenericObject", null))
+                .put("/api/v1/directory/users/groups", op("get", "Resolve live AD/ISVD group memberships for a user", "Directory", "GenericObject", null))
+                .put("/api/v1/scopes", op("get", "List delegated department administration scopes", "RBAC", "GenericObject", null))
+                .put("/api/v1/scopes/{scopeId}", new JsonObject()
+                        .put("put", singleOp("Create or update a delegated department scope (central admin, audited)", "RBAC", "OkResponse", "DepartmentScope"))
+                        .put("delete", singleOp("Delete a delegated department scope (central admin, audited)", "RBAC", "OkResponse", null)))
+                .put("/api/v1/roles", op("get", "List configurable role definitions", "RBAC", "GenericObject", null))
                 .put("/api/v1/roles/{roleId}", new JsonObject()
-                        .put("put", singleOp("Create or update a role definition without code release", "RBAC"))
-                        .put("delete", singleOp("Delete a role definition", "RBAC")))
-                .put("/api/v1/roles/reset", op("post", "Reset default 8-role Separation-of-Duties catalog", "RBAC"))
+                        .put("put", singleOp("Create or update a role definition (central admin, audited)", "RBAC", "OkResponse", "RoleDefinition"))
+                        .put("delete", singleOp("Delete a role definition (central admin, audited)", "RBAC", "OkResponse", null)))
+                .put("/api/v1/roles/reset", op("post", "Reset default Separation-of-Duties role catalog (central admin, audited)", "RBAC", "OkResponse", null))
+
+                // ACL Management, Direct CPE Source-of-Truth, Simulation & Governance
                 .put("/api/v1/acl", new JsonObject()
-                        .put("get", singleOp("Read local & inherited ACL assignments for a path", "RBAC"))
-                        .put("put", singleOp("Save node ACL (optional native FileNet CPE sync)", "RBAC"))
-                        .put("delete", singleOp("Remove local ACL overrides on a path", "RBAC")))
-                .put("/api/v1/acl/simulate", op("post", "Simulate effective permissions ('Test as user...')", "RBAC"))
+                        .put("get", singleOp("Read local, inherited, and live native FileNet CPE ACLs", "ACL", "NodeAclResponse", null))
+                        .put("put", singleOp("Save gateway node ACL with optional native sync (audited)", "ACL", "OkResponse", "NodeAclRequest"))
+                        .put("delete", singleOp("Remove local gateway ACL override (audited)", "ACL", "OkResponse", null)))
+                .put("/api/v1/acl/native", op("put", "Write direct FileNet CPE Source-of-Truth ACL with delegated guardrails (audited)", "ACL", "OkResponse", "NativeAclRequest"))
+                .put("/api/v1/acl/link-documents", op("post", "Link documents to parent FileNet SecurityFolder (dry-run or batched execute)", "ACL", "GenericObject", "GenericObject"))
+                .put("/api/v1/acl/scan-subtree", op("post", "On-demand paged FileNet CPE subtree ACL scan", "ACL", "GenericObject", "GenericObject"))
+                .put("/api/v1/acl/simulate", op("post", "Simulate effective permissions ('Test as user...')", "ACL", "GenericObject", "SimulateAclRequest"))
+                .put("/api/v1/acl/copy", op("post", "Copy ACL between folders (dry-run or execute, audited)", "ACL", "GenericObject", "GenericObject"))
+                .put("/api/v1/acl/replace-group", op("post", "Replace AD/ISVD group across subtree ACLs (dry-run or execute, audited)", "ACL", "GenericObject", "GenericObject"))
+                .put("/api/v1/acl/audit", op("get", "Export subtree ACL compliance audit report (JSON or CSV)", "ACL", "GenericObject", null))
+                .put("/api/v1/acl/audit-log", op("get", "Query Before/After ACL & RBAC change audit log", "ACL", "GenericObject", null))
+
+                // User App State
                 .put("/api/v1/favorites", new JsonObject()
-                        .put("get", singleOp("List caller's personal favorites (PostgreSQL/Filesystem AppStateStore)", "UserState"))
-                        .put("post", singleOp("Pin a node as favorite", "UserState"))
-                        .put("delete", singleOp("Remove a favorite", "UserState")))
+                        .put("get", singleOp("List caller's personal favorites", "UserState", "GenericObject", null))
+                        .put("post", singleOp("Pin a node as favorite", "UserState", "OkResponse", "UserFavoriteRequest"))
+                        .put("delete", singleOp("Remove a favorite", "UserState", "OkResponse", null)))
                 .put("/api/v1/subscriptions", new JsonObject()
-                        .put("get", singleOp("List caller's notification subscriptions", "UserState"))
-                        .put("post", singleOp("Subscribe to node events", "UserState"))
-                        .put("delete", singleOp("Unsubscribe from node events", "UserState")));
+                        .put("get", singleOp("List caller's notification subscriptions", "UserState", "GenericObject", null))
+                        .put("post", singleOp("Subscribe to node events", "UserState", "OkResponse", "UserSubscriptionRequest"))
+                        .put("delete", singleOp("Unsubscribe from node events", "UserState", "OkResponse", null)));
+
+        String backend = config != null ? config.backend() : "unknown";
+        String stateBackend = (config != null && config.state() != null) ? config.state().backend() : "unknown";
 
         return new JsonObject()
-                .put("openapi", "3.0.3")
+                .put("openapi", "3.1.0")
                 .put("info", new JsonObject()
                         .put("title", "ECM Gateway REST/JSON v1 API")
                         .put("version", "0.1.0-SNAPSHOT")
-                        .put("description", "Protocol-agnostic REST/JSON Content, RBAC/ACL, and User App State API "
-                                + "(active ECM backend: " + config.backend()
-                                + ", active AppStateStore: " + config.state().backend() + ")."))
+                        .put("description", "Protocol-agnostic REST/JSON Content, RBAC/ACL, Governance, Search, and User App State API "
+                                + "(active ECM backend: " + backend + ", active AppStateStore: " + stateBackend + ")."))
                 .put("components", new JsonObject()
                         .put("securitySchemes", new JsonObject()
                                 .put("bearerAuth", new JsonObject()
                                         .put("type", "http")
                                         .put("scheme", "bearer")
-                                        .put("bearerFormat", "JWT"))))
-                .put("security", new JsonArray().add(new JsonObject().put("bearerAuth", new JsonArray())))
+                                        .put("bearerFormat", "JWT"))
+                                .put("oidcSessionCookie", new JsonObject()
+                                        .put("type", "apiKey")
+                                        .put("in", "cookie")
+                                        .put("name", "ECM_OIDC_SESSION")))
+                        .put("schemas", buildSchemas()))
+                .put("security", new JsonArray()
+                        .add(new JsonObject().put("bearerAuth", new JsonArray()))
+                        .add(new JsonObject().put("oidcSessionCookie", new JsonArray())))
                 .put("paths", paths);
     }
 
-    private static JsonObject op(String method, String summary, String tag) {
-        return new JsonObject().put(method, singleOp(summary, tag));
+    private static JsonObject buildSchemas() {
+        return new JsonObject()
+                .put("ErrorResponse", objSchema(
+                        prop("ok", "boolean"),
+                        prop("status", "integer"),
+                        prop("error", "string"),
+                        prop("code", "string")))
+                .put("OkResponse", objSchema(prop("ok", "boolean")))
+                .put("GenericObject", new JsonObject().put("type", "object").put("additionalProperties", true))
+                .put("BinaryStream", new JsonObject().put("type", "string").put("format", "binary"))
+                .put("GatewayInfo", objSchema(
+                        prop("service", "string"),
+                        prop("apiVersion", "string"),
+                        prop("ecmBackend", "string"),
+                        prop("ecmReadOnly", "boolean"),
+                        prop("supportsVersioning", "boolean"),
+                        prop("stateBackend", "string"),
+                        prop("rbacEnforced", "boolean"),
+                        prop("oidcConfigured", "boolean")))
+                .put("WebDavTokenInfo", objSchema(
+                        prop("ok", "boolean"),
+                        prop("userId", "string"),
+                        prop("token", "string"),
+                        prop("webdavUnc", "string"),
+                        prop("powerShellSnippet", "string")))
+                .put("AdminContext", objSchema(
+                        prop("userId", "string"),
+                        prop("displayName", "string"),
+                        prop("isCentralAdmin", "boolean"),
+                        prop("isDelegatedAdmin", "boolean"),
+                        prop("canManageRoles", "boolean"),
+                        prop("canManageScopes", "boolean"),
+                        prop("nativeSourceOfTruth", "boolean")))
+                .put("NodeSummary", objSchema(
+                        prop("path", "string"),
+                        prop("name", "string"),
+                        prop("id", "string"),
+                        prop("collection", "boolean"),
+                        prop("etag", "string"),
+                        prop("lastModifiedAt", "string")))
+                .put("TreeNode", objSchema(
+                        prop("path", "string"),
+                        prop("name", "string"),
+                        prop("collection", "boolean"),
+                        prop("documentCount", "integer"),
+                        prop("truncated", "boolean")))
+                .put("CreateFolderRequest", objSchema(
+                        prop("parentPath", "string"),
+                        prop("name", "string")))
+                .put("FolderPolicy", objSchema(
+                        prop("path", "string"),
+                        prop("allowFiles", "boolean"),
+                        prop("allowSubfolders", "boolean"),
+                        prop("blockDownload", "boolean"),
+                        prop("maxFileSizeMb", "integer"),
+                        prop("reason", "string")))
+                .put("RoleDefinition", objSchema(
+                        prop("roleId", "string"),
+                        prop("label", "string"),
+                        prop("shortCode", "string"),
+                        prop("description", "string"),
+                        prop("contentDownloadRateLimitPerMin", "integer")))
+                .put("DepartmentScope", objSchema(
+                        prop("scopeId", "string"),
+                        prop("label", "string"),
+                        prop("rootPath", "string"),
+                        prop("groupsOnly", "boolean")))
+                .put("NodeAclResponse", objSchema(
+                        prop("path", "string"),
+                        prop("inheritFromParent", "boolean"),
+                        prop("nativeSyncSupported", "boolean"),
+                        prop("callerCanEdit", "boolean")))
+                .put("NodeAclRequest", objSchema(
+                        prop("path", "string"),
+                        prop("inheritFromParent", "boolean"),
+                        prop("syncNative", "boolean")))
+                .put("NativeAclRequest", objSchema(
+                        prop("path", "string"),
+                        prop("inheritParentPermissions", "boolean"),
+                        prop("reason", "string")))
+                .put("SimulateAclRequest", objSchema(
+                        prop("path", "string"),
+                        prop("userId", "string"),
+                        prop("resolveDirectoryGroups", "boolean")))
+                .put("SearchResult", objSchema(
+                        prop("query", "string"),
+                        prop("basePath", "string"),
+                        prop("engine", "string"),
+                        prop("durationMs", "integer"),
+                        prop("totalHits", "integer"),
+                        prop("truncated", "boolean")))
+                .put("UserFavoriteRequest", objSchema(
+                        prop("path", "string"),
+                        prop("label", "string")))
+                .put("UserSubscriptionRequest", objSchema(
+                        prop("path", "string")));
     }
 
-    private static JsonObject singleOp(String summary, String tag) {
-        return new JsonObject()
+    private static JsonObject objSchema(JsonObject... entries) {
+        JsonObject props = new JsonObject();
+        for (JsonObject entry : entries) {
+            props.mergeIn(entry);
+        }
+        return new JsonObject().put("type", "object").put("properties", props);
+    }
+
+    private static JsonObject prop(String name, String type) {
+        return new JsonObject().put(name, new JsonObject().put("type", type));
+    }
+
+    private static JsonObject op(String method, String summary, String tag, String responseSchema, String requestSchema) {
+        return new JsonObject().put(method, singleOp(summary, tag, responseSchema, requestSchema));
+    }
+
+    private static JsonObject singleOp(String summary, String tag, String responseSchema, String requestSchema) {
+        JsonObject op = new JsonObject()
                 .put("summary", summary)
-                .put("tags", new JsonArray().add(tag))
-                .put("responses", new JsonObject()
-                        .put("200", new JsonObject().put("description", "OK"))
-                        .put("401", new JsonObject().put("description", "Unauthorized"))
-                        .put("403", new JsonObject().put("description", "Forbidden")));
+                .put("tags", new JsonArray().add(tag));
+        if (requestSchema != null) {
+            String mediaType = "BinaryStream".equals(requestSchema) ? "application/octet-stream" : "application/json";
+            op.put("requestBody", new JsonObject()
+                    .put("required", true)
+                    .put("content", new JsonObject().put(mediaType, new JsonObject()
+                            .put("schema", new JsonObject().put("$ref", "#/components/schemas/" + requestSchema)))));
+        }
+        String respMedia = "BinaryStream".equals(responseSchema) ? "application/octet-stream" : "application/json";
+        op.put("responses", new JsonObject()
+                .put("200", new JsonObject()
+                        .put("description", "OK")
+                        .put("content", new JsonObject().put(respMedia, new JsonObject()
+                                .put("schema", new JsonObject().put("$ref", "#/components/schemas/" + responseSchema)))))
+                .put("401", new JsonObject().put("description", "Unauthorized")
+                        .put("content", errorContent()))
+                .put("403", new JsonObject().put("description", "Forbidden")
+                        .put("content", errorContent())));
+        return op;
+    }
+
+    private static JsonObject errorContent() {
+        return new JsonObject().put("application/json", new JsonObject()
+                .put("schema", new JsonObject().put("$ref", "#/components/schemas/ErrorResponse")));
     }
 }
