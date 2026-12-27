@@ -4,7 +4,7 @@ Compact project rules for AI coding agents working in this repository. Keep inst
 
 ## Architecture & Build
 - Multi-module Maven reactor (`Java 21`, `Quarkus 4.0.1`, `Vert.x Web`, `Checkstyle`):
-  - `ecm-gateway-core`: domain model, RBAC, PostgreSQL/FS state, locks, FileNet P8 5.7 `Jace.jar` adapter, OpenSearch indexer & native CBR setup.
+  - `ecm-gateway-core`: domain model, RBAC, PostgreSQL/FS state, locks, FileNet P8 5.7 `Jace.jar` adapter & native CPE CBR setup.
   - `ecm-gateway-online`: HTTPS-only (`:8443`, HTTP/2 + TLS 1.3 + gzip) WebDAV, REST/JSON `/api/v1/*`, WOPI, `/q/health/*`, OTLP/Loki.
   - `ecm-gateway-ingest`: bulk ingest module.
   - `ecm-admin-portal`: HTTPS BFF + RBAC/smart-folder UI (`:8444`).
@@ -19,7 +19,7 @@ Compact project rules for AI coding agents working in this repository. Keep inst
 ## Local Dev Ports (Default)
 - `https://localhost:8443`: `ecm-gateway-online` (WebDAV, REST v1, WOPI)
 - `https://localhost:8444`: `ecm-admin-portal`
-- `https://localhost:9200`: Docker OpenSearch (`ecm-documents` + native FileNet `fncm_*`)
+- `https://localhost:9200`: Docker OpenSearch (native FileNet CPE `fncm_*` CBR indices only)
 - `https://localhost:5601`: Docker OpenSearch Dashboards (Keycloak OIDC SSO)
 - `http://localhost:3000`: Docker Grafana / Loki proxy (Loki is proxied here, NOT `:3100`; OTLP ingest on `:4318`)
 - `http://localhost:9980`: Docker Collabora Online

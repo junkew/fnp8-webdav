@@ -26,11 +26,17 @@ import nl.ecm.gateway.core.state.UserSubscription;
 @ApplicationScoped
 public class RestUserStateApiHandler {
 
-    @Inject
-    AppStateStoreRegistry stateRegistry;
+    private final AppStateStoreRegistry stateRegistry;
+    private final RepositoryRegistry repositoryRegistry;
 
     @Inject
-    RepositoryRegistry repositoryRegistry;
+    public RestUserStateApiHandler(
+            AppStateStoreRegistry stateRegistry,
+            RepositoryRegistry repositoryRegistry
+    ) {
+        this.stateRegistry = stateRegistry;
+        this.repositoryRegistry = repositoryRegistry;
+    }
 
     public void listFavorites(RoutingContext ctx, GatewayPrincipal principal) {
         AppStateStore state = stateRegistry.active();

@@ -97,12 +97,6 @@ public class SecurityPostureValidator {
             violations.add("gateway.cluster.session-backend='" + sessionBackend
                     + "' is not allowed in multi-pod production (use 'auto' or 'postgresql')");
         }
-        if (gw.opensearch() != null && gw.opensearch().enabled()) {
-            String osUrl = gw.opensearch().url() == null ? "" : gw.opensearch().url().trim().toLowerCase(Locale.ROOT);
-            if (!osUrl.startsWith("https://")) {
-                violations.add("gateway.opensearch.url must use https:// in production");
-            }
-        }
         if (wopi.enabled()) {
             String wopiAuth = wopi.authMode() == null ? "" : wopi.authMode().trim().toLowerCase(Locale.ROOT);
             if (!"oidc".equals(wopiAuth)) {

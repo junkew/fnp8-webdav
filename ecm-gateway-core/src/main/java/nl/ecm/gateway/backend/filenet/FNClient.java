@@ -4,11 +4,8 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.security.SecureRandom;
-import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -22,10 +19,6 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
-import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 import javax.security.auth.Subject;
 
 import com.filenet.api.authentication.OpenTokenCredentials;
@@ -110,8 +103,12 @@ public class FNClient {
             1, "Id", "PathName", "Containees", "ContainmentName", "Head"
     );
 
+    private final GatewayConfig gatewayConfig;
+
     @Inject
-    GatewayConfig gatewayConfig;
+    public FNClient(GatewayConfig gatewayConfig) {
+        this.gatewayConfig = gatewayConfig;
+    }
 
     private final ReentrantLock initLock = new ReentrantLock();
     private final ReentrantLock sslLock = new ReentrantLock();
@@ -791,40 +788,14 @@ public class FNClient {
             sslLock.lock();
             try {
                 if (!sslInitialized) {
-                    disableSslVerification();
+                    LOG.warn("disableSslVerification is ignored for security compliance; "
+                            + "import the FileNet CPE CA certificate into the JVM truststore "
+                            + "(-Djavax.net.ssl.trustStore) for verified TLS.");
                     sslInitialized = true;
                 }
             } finally {
                 sslLock.unlock();
             }
-        }
-    }
-
-    private static void disableSslVerification() {
-        try {
-            TrustManager[] trustAll = {
-                    new X509TrustManager() {
-                        @Override
-                        public X509Certificate[] getAcceptedIssuers() {
-                            return new X509Certificate[0];
-                        }
-
-                        @Override
-                        public void checkClientTrusted(X509Certificate[] certs, String authType) {
-                        }
-
-                        @Override
-                        public void checkServerTrusted(X509Certificate[] certs, String authType) {
-                        }
-                    }
-            };
-            SSLContext sc = SSLContext.getInstance("TLS");
-            sc.init(null, trustAll, new SecureRandom());
-            HttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory());
-            HttpsURLConnection.setDefaultHostnameVerifier((h, s) -> true);
-            LOG.warn("SSL certificate verification disabled for non-prod FileNet dev environment.");
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("Failed to disable SSL verification", e);
         }
     }
 

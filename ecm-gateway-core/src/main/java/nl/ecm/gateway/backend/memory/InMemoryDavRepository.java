@@ -58,7 +58,7 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
         rwLock.writeLock().lock();
         try {
             entries.clear();
-            entries.put(DavPath.ROOT, Entry.collection(DavPath.ROOT, Instant.now()));
+            entries.put(DavPath.ROOT, Entry.createCollection(DavPath.ROOT, Instant.now()));
         } finally {
             rwLock.writeLock().unlock();
         }
@@ -222,7 +222,7 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
             if (parent == null || !parent.collection) {
                 throw DavException.conflict("Parent collection does not exist: " + collectionPath.parent());
             }
-            Entry col = Entry.collection(collectionPath, Instant.now());
+            Entry col = Entry.createCollection(collectionPath, Instant.now());
             entries.put(collectionPath, col);
             return (DavCollection) col.toNode();
         } finally {
@@ -572,7 +572,7 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
             this.lastModifiedAt = createdAt;
         }
 
-        static Entry collection(DavPath path, Instant now) {
+        static Entry createCollection(DavPath path, Instant now) {
             return new Entry("{" + UUID.randomUUID().toString().toUpperCase() + "}", path, true, now);
         }
 

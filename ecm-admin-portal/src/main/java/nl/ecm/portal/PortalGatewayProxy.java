@@ -135,7 +135,7 @@ public class PortalGatewayProxy {
     }
 
     public String normalizedPublicGatewayUrl() {
-        if (gatewayPublicUrl != null && gatewayPublicUrl.isPresent() && !gatewayPublicUrl.get().isBlank()) {
+        if (gatewayPublicUrl.isPresent() && !gatewayPublicUrl.get().isBlank()) {
             String base = gatewayPublicUrl.get().trim();
             return base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
         }
@@ -360,6 +360,10 @@ public class PortalGatewayProxy {
             if (!resp.ended()) {
                 resp.end();
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.warn("Portal proxy interrupted reaching gateway at {}: {}", normalizedGatewayUrl(), e.getMessage());
+            sendGatewayError(ctx, 502, "ECM Gateway is momenteel niet bereikbaar vanuit het Admin Portal.");
         } catch (Exception e) {
             LOG.warn("Portal proxy could not reach gateway at {}: {}", normalizedGatewayUrl(), e.getMessage());
             sendGatewayError(ctx, 502, "ECM Gateway is momenteel niet bereikbaar vanuit het Admin Portal.");
@@ -548,7 +552,7 @@ public class PortalGatewayProxy {
     }
 
     private Optional<SSLContext> buildTrustStoreSslContext() {
-        if (trustStoreFile == null || trustStoreFile.isEmpty() || trustStoreFile.get().isBlank()) {
+        if (trustStoreFile.isEmpty() || trustStoreFile.get().isBlank()) {
             return Optional.empty();
         }
         Path path = Path.of(trustStoreFile.get().trim());
@@ -569,7 +573,7 @@ public class PortalGatewayProxy {
                 }
             } else {
                 ks = KeyStore.getInstance("PKCS12");
-                char[] pass = trustStorePassword != null && trustStorePassword.isPresent()
+                char[] pass = trustStorePassword.isPresent()
                         ? trustStorePassword.get().toCharArray()
                         : new char[0];
                 ks.load(in, pass);

@@ -33,14 +33,20 @@ import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 @ApplicationScoped
 public class RestDirectoryApiHandler {
 
-    @Inject
-    AppStateStoreRegistry stateRegistry;
+    private final AppStateStoreRegistry stateRegistry;
+    private final RepositoryRegistry repositoryRegistry;
+    private final AdminAuthorizationService adminAuth;
 
     @Inject
-    RepositoryRegistry repositoryRegistry;
-
-    @Inject
-    AdminAuthorizationService adminAuth;
+    public RestDirectoryApiHandler(
+            AppStateStoreRegistry stateRegistry,
+            RepositoryRegistry repositoryRegistry,
+            AdminAuthorizationService adminAuth
+    ) {
+        this.stateRegistry = stateRegistry;
+        this.repositoryRegistry = repositoryRegistry;
+        this.adminAuth = adminAuth;
+    }
 
     public void listDirectoryGroups(RoutingContext ctx, GatewayPrincipal principal) {
         adminAuth.requireAnyAdmin(principal, "Alleen ECM- of afdelingsbeheerders mogen de groepsdirectory raadplegen.");

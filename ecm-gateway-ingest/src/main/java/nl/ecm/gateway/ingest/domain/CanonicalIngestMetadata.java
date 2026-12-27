@@ -1,8 +1,10 @@
 package nl.ecm.gateway.ingest.domain;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 import nl.ecm.gateway.core.domain.DavPropertyName;
 
@@ -71,5 +73,46 @@ public record CanonicalIngestMetadata(
         if (localName != null && !localName.isBlank() && value != null && !value.isBlank()) {
             map.put(new DavPropertyName(ns, localName.trim()), value.trim());
         }
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof CanonicalIngestMetadata other)) {
+            return false;
+        }
+        return Objects.equals(standard, other.standard)
+                && Objects.equals(format, other.format)
+                && Objects.equals(sourceId, other.sourceId)
+                && Objects.equals(name, other.name)
+                && Objects.equals(aggregationLevel, other.aggregationLevel)
+                && Objects.equals(classification, other.classification)
+                && Objects.equals(documentType, other.documentType)
+                && Objects.equals(confidentiality, other.confidentiality)
+                && Objects.equals(retentionPeriod, other.retentionPeriod)
+                && Objects.equals(caseNumber, other.caseNumber)
+                && Objects.equals(checksumAlgorithm, other.checksumAlgorithm)
+                && Objects.equals(checksumValue, other.checksumValue)
+                && Objects.equals(extraAttributes, other.extraAttributes)
+                && Arrays.equals(rawSidecarBytes, other.rawSidecarBytes);
+    }
+
+    @Override
+    public int hashCode() {
+        int result = Objects.hash(standard, format, sourceId, name, aggregationLevel, classification,
+                documentType, confidentiality, retentionPeriod, caseNumber,
+                checksumAlgorithm, checksumValue, extraAttributes);
+        return 31 * result + Arrays.hashCode(rawSidecarBytes);
+    }
+
+    @Override
+    public String toString() {
+        return "CanonicalIngestMetadata[standard=" + standard
+                + ", format=" + format
+                + ", sourceId=" + sourceId
+                + ", name=" + name
+                + ", rawSidecarBytes=" + rawSidecarBytes.length + "B]";
     }
 }

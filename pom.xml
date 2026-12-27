@@ -29,6 +29,10 @@
         <jacoco-plugin.version>0.8.12</jacoco-plugin.version>
         <spotbugs-plugin.version>4.8.6.6</spotbugs-plugin.version>
         <cyclonedx-plugin.version>2.9.1</cyclonedx-plugin.version>
+        <argLine></argLine>
+        <!-- Exclude live external-infrastructure adapters (FileNet CPE JACE, PostgreSQL JDBC, static HTML UI) from unit coverage -->
+        <sonar.coverage.exclusions>**/backend/filenet/**,**/Postgres*.java,**/WopiUiPage.java</sonar.coverage.exclusions>
+        <sonar.coverage.jacoco.xmlReportPaths>${project.basedir}/target/jacoco-report/jacoco.xml,${project.basedir}/target/site/jacoco/jacoco.xml</sonar.coverage.jacoco.xmlReportPaths>
     </properties>
 
     <dependencyManagement>
@@ -65,11 +69,6 @@
                 <groupId>org.postgresql</groupId>
                 <artifactId>postgresql</artifactId>
                 <version>42.7.15</version>
-            </dependency>
-            <dependency>
-                <groupId>org.apache.pdfbox</groupId>
-                <artifactId>pdfbox</artifactId>
-                <version>3.0.8</version>
             </dependency>
         </dependencies>
     </dependencyManagement>

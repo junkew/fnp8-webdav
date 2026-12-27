@@ -29,7 +29,6 @@ import nl.ecm.gateway.core.rbac.EffectivePermissions;
 import nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
-import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.state.AclAuditEntry;
 import nl.ecm.gateway.core.state.AppStateStore;
@@ -63,9 +62,6 @@ public class RestRbacAdminApiHandler {
 
     @Inject
     ContentDownloadRateLimiter contentDownloadRateLimiter;
-
-    @Inject
-    EcmOpenSearchIndexer openSearchIndexer;
 
     public void requireCentralAdmin(GatewayPrincipal principal, String message) {
         adminAuth.requireCentralAdmin(principal, message);
@@ -158,7 +154,6 @@ public class RestRbacAdminApiHandler {
                 compactAuditSnapshot(beforeNative),
                 compactAuditSnapshot(afterNative)
         );
-        openSearchIndexer.indexNodeAsync(principal, path);
 
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
@@ -198,7 +193,6 @@ public class RestRbacAdminApiHandler {
                             .put("alreadyLinked", result.getInteger("alreadyLinked", 0))
                             .put("errorCount", result.getInteger("errorCount", 0))
             );
-            openSearchIndexer.indexNodeAsync(principal, path);
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, result);
     }
@@ -301,7 +295,6 @@ public class RestRbacAdminApiHandler {
                         .put("reason", "Active backend does not expose native ACL sync"));
             }
         }
-        openSearchIndexer.indexNodeAsync(principal, path);
         RestApiRouterRegistrar.sendJson(ctx, 200, resp);
     }
 
@@ -486,7 +479,6 @@ public class RestRbacAdminApiHandler {
                         compactAuditSnapshot(afterNative)
                 );
                 resp.put("nativeAcl", afterNative);
-                openSearchIndexer.indexNodeAsync(principal, dstPath);
             }
             RestApiRouterRegistrar.sendJson(ctx, 200, resp);
             return;
@@ -541,7 +533,6 @@ public class RestRbacAdminApiHandler {
                 adminAuth.findActiveNativeAclPort().ifPresent(port ->
                         resp.put("nativeSync", port.syncToNativeAcl(principal, dstPath, candidate, state.listRoles())));
             }
-            openSearchIndexer.indexNodeAsync(principal, dstPath);
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, resp);
     }
@@ -631,7 +622,6 @@ public class RestRbacAdminApiHandler {
                                 compactAuditSnapshot(folderObj),
                                 compactAuditSnapshot(after)
                         );
-                        openSearchIndexer.indexNodeAsync(principal, folderPath);
                     }
                     affected.add(item);
                 }
@@ -709,7 +699,6 @@ public class RestRbacAdminApiHandler {
                     );
                     nativePort.ifPresent(port ->
                             item.put("nativeSync", port.syncToNativeAcl(principal, acl.path(), saved, allRoles)));
-                    openSearchIndexer.indexNodeAsync(principal, acl.path());
                 }
                 affected.add(item);
             }

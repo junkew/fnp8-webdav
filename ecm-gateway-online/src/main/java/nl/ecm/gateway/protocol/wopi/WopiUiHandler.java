@@ -52,38 +52,44 @@ public class WopiUiHandler {
     private static final Logger LOG = LoggerFactory.getLogger(WopiUiHandler.class);
     private static final int MAX_UI_JSON_BYTES = 256 * 1024;
 
-    @Inject
-    GatewayConfig gatewayConfig;
+    private final GatewayConfig gatewayConfig;
+    private final WopiConfig wopiConfig;
+    private final WopiIdentityResolver identityResolver;
+    private final WopiTokenService tokenService;
+    private final WopiDiscoveryClient discoveryClient;
+    private final WopiUiPage uiPage;
+    private final KeycloakOidcClient oidcClient;
+    private final RepositoryRegistry repositoryRegistry;
+    private final EffectivePermissionEvaluator permissionEvaluator;
+    private final VirtualThreadExecutor virtualThreads;
+    private final SecurityAlertEmitter alertEmitter;
 
     @Inject
-    WopiConfig wopiConfig;
-
-    @Inject
-    WopiIdentityResolver identityResolver;
-
-    @Inject
-    WopiTokenService tokenService;
-
-    @Inject
-    WopiDiscoveryClient discoveryClient;
-
-    @Inject
-    WopiUiPage uiPage;
-
-    @Inject
-    KeycloakOidcClient oidcClient;
-
-    @Inject
-    RepositoryRegistry repositoryRegistry;
-
-    @Inject
-    EffectivePermissionEvaluator permissionEvaluator;
-
-    @Inject
-    VirtualThreadExecutor virtualThreads;
-
-    @Inject
-    SecurityAlertEmitter alertEmitter;
+    public WopiUiHandler(
+            GatewayConfig gatewayConfig,
+            WopiConfig wopiConfig,
+            WopiIdentityResolver identityResolver,
+            WopiTokenService tokenService,
+            WopiDiscoveryClient discoveryClient,
+            WopiUiPage uiPage,
+            KeycloakOidcClient oidcClient,
+            RepositoryRegistry repositoryRegistry,
+            EffectivePermissionEvaluator permissionEvaluator,
+            VirtualThreadExecutor virtualThreads,
+            SecurityAlertEmitter alertEmitter
+    ) {
+        this.gatewayConfig = gatewayConfig;
+        this.wopiConfig = wopiConfig;
+        this.identityResolver = identityResolver;
+        this.tokenService = tokenService;
+        this.discoveryClient = discoveryClient;
+        this.uiPage = uiPage;
+        this.oidcClient = oidcClient;
+        this.repositoryRegistry = repositoryRegistry;
+        this.permissionEvaluator = permissionEvaluator;
+        this.virtualThreads = virtualThreads;
+        this.alertEmitter = alertEmitter;
+    }
 
     public void renderUiBrowser(RoutingContext ctx) {
         String folderParam = ctx.request().getParam("folder");

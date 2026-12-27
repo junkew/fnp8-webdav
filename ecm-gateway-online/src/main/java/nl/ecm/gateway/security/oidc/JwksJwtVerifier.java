@@ -249,6 +249,9 @@ public class JwksJwtVerifier {
                     LOG.info("Loaded {} RSA signing key(s) from JWKS ({})", fresh.size(), jwksUri);
                 }
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.warn("Interrupted while refreshing JWKS from {}: {}", jwksUri, e.getMessage());
         } catch (Exception e) {
             LOG.warn("Could not refresh JWKS from {}: {}", jwksUri, e.getMessage());
         } finally {

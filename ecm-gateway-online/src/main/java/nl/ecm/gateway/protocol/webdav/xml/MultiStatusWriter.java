@@ -85,30 +85,14 @@ public final class MultiStatusWriter {
 
                 List<DavPropertyName> notFound = entry.properties().notFound();
                 if (!notFound.isEmpty()) {
-                    xw.writeCharacters("\n    ");
-                    xw.writeStartElement("D", "propstat", DavNamespaces.DAV);
-                    xw.writeCharacters("\n      ");
-                    xw.writeStartElement("D", "prop", DavNamespaces.DAV);
-                    for (DavPropertyName missing : notFound) {
-                        writeEmptyPropTag(xw, nsPrefixes, missing);
-                    }
-                    xw.writeCharacters("\n      ");
-                    xw.writeEndElement(); // prop
-                    xw.writeCharacters("\n      ");
-                    writeTextElement(xw, "D", "status", DavNamespaces.DAV, "HTTP/1.1 404 Not Found");
-                    xw.writeCharacters("\n    ");
-                    xw.writeEndElement(); // propstat
+                    writeEmptyPropstat(xw, nsPrefixes, notFound, "HTTP/1.1 404 Not Found");
                 }
 
                 xw.writeCharacters("\n  ");
                 xw.writeEndElement(); // response
             }
 
-            xw.writeCharacters("\n");
-            xw.writeEndElement(); // multistatus
-            xw.writeEndDocument();
-            xw.flush();
-            xw.close();
+            closeMultistatus(xw);
         } catch (XMLStreamException | IOException e) {
             throw new IllegalStateException("Failed streaming PROPFIND Multi-Status XML", e);
         }
@@ -133,28 +117,12 @@ public final class MultiStatusWriter {
             writeTextElement(xw, "D", "href", DavNamespaces.DAV, path.toHref(collection));
 
             for (Map.Entry<Integer, List<DavPropertyName>> group : grouped.entrySet()) {
-                xw.writeCharacters("\n    ");
-                xw.writeStartElement("D", "propstat", DavNamespaces.DAV);
-                xw.writeCharacters("\n      ");
-                xw.writeStartElement("D", "prop", DavNamespaces.DAV);
-                for (DavPropertyName prop : group.getValue()) {
-                    writeEmptyPropTag(xw, nsPrefixes, prop);
-                }
-                xw.writeCharacters("\n      ");
-                xw.writeEndElement(); // prop
-                xw.writeCharacters("\n      ");
-                writeTextElement(xw, "D", "status", DavNamespaces.DAV, "HTTP/1.1 " + statusLine(group.getKey()));
-                xw.writeCharacters("\n    ");
-                xw.writeEndElement(); // propstat
+                writeEmptyPropstat(xw, nsPrefixes, group.getValue(), "HTTP/1.1 " + statusLine(group.getKey()));
             }
 
             xw.writeCharacters("\n  ");
             xw.writeEndElement(); // response
-            xw.writeCharacters("\n");
-            xw.writeEndElement(); // multistatus
-            xw.writeEndDocument();
-            xw.flush();
-            xw.close();
+            closeMultistatus(xw);
         } catch (XMLStreamException | IOException e) {
             throw new IllegalStateException("Failed streaming PROPPATCH Multi-Status XML", e);
         }
@@ -201,15 +169,40 @@ public final class MultiStatusWriter {
                 xw.writeEndElement(); // response
             }
 
-            xw.writeCharacters("\n");
-            xw.writeEndElement(); // multistatus
-            xw.writeEndDocument();
-            xw.flush();
-            xw.close();
+            closeMultistatus(xw);
         } catch (XMLStreamException | IOException e) {
             throw new IllegalStateException("Failed streaming REPORT version-tree XML", e);
         }
         return out.toString(StandardCharsets.UTF_8);
+    }
+
+    private static void writeEmptyPropstat(
+            XMLStreamWriter xw,
+            Map<String, String> nsPrefixes,
+            List<DavPropertyName> props,
+            String statusText
+    ) throws XMLStreamException {
+        xw.writeCharacters("\n    ");
+        xw.writeStartElement("D", "propstat", DavNamespaces.DAV);
+        xw.writeCharacters("\n      ");
+        xw.writeStartElement("D", "prop", DavNamespaces.DAV);
+        for (DavPropertyName prop : props) {
+            writeEmptyPropTag(xw, nsPrefixes, prop);
+        }
+        xw.writeCharacters("\n      ");
+        xw.writeEndElement(); // prop
+        xw.writeCharacters("\n      ");
+        writeTextElement(xw, "D", "status", DavNamespaces.DAV, statusText);
+        xw.writeCharacters("\n    ");
+        xw.writeEndElement(); // propstat
+    }
+
+    private static void closeMultistatus(XMLStreamWriter xw) throws XMLStreamException {
+        xw.writeCharacters("\n");
+        xw.writeEndElement(); // multistatus
+        xw.writeEndDocument();
+        xw.flush();
+        xw.close();
     }
 
     private static Map<String, String> initBaseNamespaces() {

@@ -11,11 +11,9 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
-import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
-import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
@@ -37,8 +35,6 @@ import org.slf4j.LoggerFactory;
 public class WebDavRouterRegistrar {
 
     private static final Logger LOG = LoggerFactory.getLogger(WebDavRouterRegistrar.class);
-    public static final String CTX_SKIP_OPENSEARCH_INDEX = "gateway.opensearch.skipIndex";
-    public static final String CTX_DESTINATION_PATH = "gateway.webdav.destinationPath";
 
     @Inject
     GatewayConfig config;
@@ -66,9 +62,6 @@ public class WebDavRouterRegistrar {
 
     @Inject
     WebDavRbacEnforcer rbacEnforcer;
-
-    @Inject
-    EcmOpenSearchIndexer openSearchIndexer;
 
     void registerRoutes(@Observes Router router) {
         router.route("/*").order(-1000).handler(ctx -> {
@@ -192,35 +185,6 @@ public class WebDavRouterRegistrar {
                         ctx, path, principal, repo, config, wireTapFilter, bufferedBody, streamedBodyFile
                 );
                 handler.handle(davContext);
-                if (handler.isWriteOperation()
-                        && ctx.response().getStatusCode() < 400
-                        && !Boolean.TRUE.equals(ctx.get(CTX_SKIP_OPENSEARCH_INDEX))) {
-                    String m = handler.method().name();
-                    if ("DELETE".equals(m)) {
-                        openSearchIndexer.deleteNodeAsync(path);
-                    } else if ("MOVE".equals(m)) {
-                        DavPath dest = ctx.get(CTX_DESTINATION_PATH);
-                        if (dest != null) {
-                            if (OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
-                                // Safe-Save commit (temp -> real doc): index the updated real document cleanly
-                                openSearchIndexer.indexNodeAsync(principal, dest);
-                            } else {
-                                openSearchIndexer.moveNodeAsync(principal, path, dest);
-                            }
-                        } else if (!OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
-                            openSearchIndexer.deleteNodeAsync(path);
-                        }
-                    } else if ("COPY".equals(m)) {
-                        DavPath dest = ctx.get(CTX_DESTINATION_PATH);
-                        if (dest != null && !OfficeTempFileClassifier.isOfficeTempOrLockFile(dest)) {
-                            openSearchIndexer.indexTreeAsync(principal, dest);
-                        }
-                    } else if ("PUT".equals(m) || "MKCOL".equals(m) || "PROPPATCH".equals(m)) {
-                        if (!OfficeTempFileClassifier.isOfficeTempOrLockFile(path)) {
-                            openSearchIndexer.indexNodeAsync(principal, path);
-                        }
-                    }
-                }
             } catch (DavException e) {
                 emitSecurityAlertIfRelevant(ctx, e);
                 sendError(ctx, e);

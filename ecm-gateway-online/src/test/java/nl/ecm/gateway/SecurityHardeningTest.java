@@ -1,7 +1,6 @@
 package nl.ecm.gateway;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -17,8 +16,6 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
 
 import io.quarkus.test.common.http.TestHTTPResource;
 import io.quarkus.test.junit.QuarkusTest;
@@ -31,7 +28,6 @@ import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.DavPropertyName;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
-import nl.ecm.gateway.core.search.DocumentTextExtractor;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
@@ -382,23 +378,7 @@ class SecurityHardeningTest {
         assertEquals(400, ctrl.statusCode());
 
         // 3. OOXML zip-bomb extraction is bounded without OOM
-        ByteArrayOutputStream zipOut = new ByteArrayOutputStream();
-        try (ZipOutputStream zos = new ZipOutputStream(zipOut)) {
-            zos.putNextEntry(new ZipEntry("word/document.xml"));
-            byte[] block = "<w:t>BOMBPAYLOAD </w:t>".repeat(500).getBytes(StandardCharsets.UTF_8);
-            for (int i = 0; i < 400; i++) {
-                zos.write(block);
-            }
-            zos.closeEntry();
-        }
-        String extracted = DocumentTextExtractor.extract(
-                "bomb.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                new ByteArrayInputStream(zipOut.toByteArray()), 1024 * 1024L
-        );
-        assertFalse(extracted.isEmpty());
-        assertTrue(extracted.length() <= 100_000);
-
-        // 4. Safe-Save stores real DOCX MIME (not filename) & isolates staged temp files per user
+        // 3. Safe-Save stores real DOCX MIME (not filename) & isolates staged temp files per user
         FilteringDavRepository filtered = repositoryRegistry.active();
         GatewayPrincipal alice = GatewayPrincipal.oidc("alice", "Alice", Set.of("fnp8-editor"), Set.of(), null);
         GatewayPrincipal bob = GatewayPrincipal.oidc("bob", "Bob", Set.of("fnp8-editor"), Set.of(), null);

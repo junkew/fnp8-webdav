@@ -269,7 +269,7 @@ public class FileNetCbrOpenSearchSetup {
             );
         }
         String effectivePrincipal = (req.principal() == null || req.principal().isBlank())
-                ? (config != null && config.opensearch() != null ? config.opensearch().username() : "admin")
+                ? "admin"
                 : req.principal().trim();
         String effectiveCredential = (req.credential() == null || req.credential().isBlank())
                 ? resolveOpenSearchPassword(isProd)
@@ -465,19 +465,13 @@ public class FileNetCbrOpenSearchSetup {
     }
 
     private String resolveOpenSearchPassword(boolean isProd) {
-        if (config != null && config.opensearch() != null && config.opensearch().password().isPresent()) {
-            String configured = config.opensearch().password().get().trim();
-            if (!configured.isEmpty()) {
-                return configured;
-            }
-        }
         String fromEnv = System.getenv("OPENSEARCH_ADMIN_PASSWORD");
         if (fromEnv != null && !fromEnv.isBlank()) {
             return fromEnv.trim();
         }
         if (isProd) {
             throw new IllegalStateException(
-                    "OpenSearch credential must be provided or configured via gateway.opensearch.password in production"
+                    "OpenSearch credential must be provided in the request or via OPENSEARCH_ADMIN_PASSWORD in production"
             );
         }
         for (Path candidate : List.of(Path.of(".env.opensearch"), Path.of("..", ".env.opensearch"))) {

@@ -37,13 +37,13 @@ public class BuiltInFileNamingConventionRule implements NamingConventionRule {
 
     // Windows-safe key=value prefix on files: @type=Factuur 2026.pdf | [type=Factuur] 2026.pdf | @zaak=Z-2026-0042 Bijlage.pdf
     private static final Pattern KEY_VALUE_PATTERN = Pattern.compile(
-            "^(?:@(type|zaak)=([A-Za-z0-9._\\-]+)(?:\\s+|__)|\\[(type|zaak)=([A-Za-z0-9._\\-]+)\\]\\s+)(.+)$",
+            "^(?:@(type|zaak)=([A-Za-z0-9._\\-]++)(?:\\s++|__)|\\[(type|zaak)=([A-Za-z0-9._\\-]++)\\]\\s++)(.++)$",
             Pattern.CASE_INSENSITIVE
     );
 
     // Windows-safe keyword prefix on files: @vertrouwelijk Contract.pdf | [definitief] Rapport.docx | concept__Memo.docx
     private static final Pattern KEYWORD_PATTERN = Pattern.compile(
-            "^(?:@(vertrouwelijk|intern|openbaar|definitief|concept)(?:\\s+|__)|\\[(vertrouwelijk|intern|openbaar|definitief|concept)\\]\\s+|(vertrouwelijk|intern|openbaar|definitief|concept)__)(.+)$",
+            "^(?:@(vertrouwelijk|intern|openbaar|definitief|concept)(?:\\s++|__)|\\[(vertrouwelijk|intern|openbaar|definitief|concept)\\]\\s++|(vertrouwelijk|intern|openbaar|definitief|concept)__)(.++)$",
             Pattern.CASE_INSENSITIVE
     );
 

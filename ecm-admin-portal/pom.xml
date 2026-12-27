@@ -42,7 +42,17 @@
             <artifactId>quarkus-junit</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-jacoco</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
+
+    <properties>
+        <!-- Quarkus quarkus-jacoco handles instrumentation & report generation into target/jacoco-report/jacoco.xml -->
+        <jacoco.skip>true</jacoco.skip>
+    </properties>
 
     <build>
         <plugins>

@@ -28,7 +28,6 @@ import nl.ecm.gateway.core.port.DavLock;
 import nl.ecm.gateway.core.port.LockManager;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.state.PostgresDataSourceProvider;
-import nl.ecm.gateway.observability.GatewayWireTapFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,21 +45,26 @@ public class WopiSessionCoordinator {
 
     public static final String WOPI_TOKEN_PREFIX = "wopi:";
     private static final Logger LOG = LoggerFactory.getLogger(WopiSessionCoordinator.class);
-    private static final Logger AUDIT_LOG = LoggerFactory.getLogger(GatewayWireTapFilter.WIRE_LOGGER_NAME);
     private static final int LOCK_STRIPES = 64;
     private static final int MAX_LOCAL_SESSIONS = 4096;
 
-    @Inject
-    LockManager lockManager;
+    private final LockManager lockManager;
+    private final WopiConfig wopiConfig;
+    private final GatewayConfig gatewayConfig;
+    private final PostgresDataSourceProvider postgresProvider;
 
     @Inject
-    WopiConfig wopiConfig;
-
-    @Inject
-    GatewayConfig gatewayConfig;
-
-    @Inject
-    PostgresDataSourceProvider postgresProvider;
+    public WopiSessionCoordinator(
+            LockManager lockManager,
+            WopiConfig wopiConfig,
+            GatewayConfig gatewayConfig,
+            PostgresDataSourceProvider postgresProvider
+    ) {
+        this.lockManager = lockManager;
+        this.wopiConfig = wopiConfig;
+        this.gatewayConfig = gatewayConfig;
+        this.postgresProvider = postgresProvider;
+    }
 
     private final ReentrantLock[] pathLocks = createStripes();
     private final Cache<DavPath, EditSession> localSessions = Caffeine.newBuilder()
@@ -244,7 +248,7 @@ public class WopiSessionCoordinator {
                     finalized = repo.promoteVersion(user, path);
                 }
                 if (session.saveCount > 0) {
-                    AUDIT_LOG.info("WOPI SESSION CLOSED path={} saves={} contributors={} finalVersion={}",
+                    LOG.info("WOPI SESSION CLOSED path={} saves={} contributors={} finalVersion={}",
                             path, session.saveCount, session.contributors,
                             finalized != null ? finalized.versionLabel() : "unchanged");
                 }
@@ -342,26 +346,7 @@ public class WopiSessionCoordinator {
                          """)) {
                 ps.setString(1, path.value());
                 try (ResultSet rs = ps.executeQuery()) {
-                    if (rs.next()) {
-                        EditSession s = new EditSession(rs.getString(1));
-                        s.reservationDirty = rs.getBoolean(2);
-                        s.anyMinorCommitted = rs.getBoolean(3);
-                        Timestamp ts = rs.getTimestamp(4);
-                        s.lastCheckpointAt = ts != null ? ts.toInstant() : null;
-                        s.saveCount = rs.getInt(5);
-                        String contribJson = rs.getString(6);
-                        if (contribJson != null && !contribJson.isBlank()) {
-                            JsonArray arr = new JsonArray(contribJson);
-                            for (int i = 0; i < arr.size(); i++) {
-                                String c = arr.getString(i);
-                                if (c != null && !c.isBlank()) {
-                                    s.contributors.add(c);
-                                }
-                            }
-                        }
-                        return s;
-                    }
-                    return null;
+                    return rs.next() ? readEditSession(rs) : null;
                 }
             } catch (Exception e) {
                 LOG.warn("Failed loading cluster WOPI session for {} from PostgreSQL: {}", path, e.getMessage());
@@ -425,26 +410,7 @@ public class WopiSessionCoordinator {
                          """)) {
                 ps.setString(1, path.value());
                 try (ResultSet rs = ps.executeQuery()) {
-                    if (rs.next()) {
-                        EditSession s = new EditSession(rs.getString(1));
-                        s.reservationDirty = rs.getBoolean(2);
-                        s.anyMinorCommitted = rs.getBoolean(3);
-                        Timestamp ts = rs.getTimestamp(4);
-                        s.lastCheckpointAt = ts != null ? ts.toInstant() : null;
-                        s.saveCount = rs.getInt(5);
-                        String contribJson = rs.getString(6);
-                        if (contribJson != null && !contribJson.isBlank()) {
-                            JsonArray arr = new JsonArray(contribJson);
-                            for (int i = 0; i < arr.size(); i++) {
-                                String c = arr.getString(i);
-                                if (c != null && !c.isBlank()) {
-                                    s.contributors.add(c);
-                                }
-                            }
-                        }
-                        return s;
-                    }
-                    return null;
+                    return rs.next() ? readEditSession(rs) : null;
                 }
             } catch (Exception e) {
                 LOG.warn("Failed deleting cluster WOPI session for {} from PostgreSQL: {}", path, e.getMessage());
@@ -453,6 +419,26 @@ public class WopiSessionCoordinator {
         EditSession existing = localSessions.getIfPresent(path);
         localSessions.invalidate(path);
         return existing;
+    }
+
+    private static EditSession readEditSession(ResultSet rs) throws java.sql.SQLException {
+        EditSession s = new EditSession(rs.getString(1));
+        s.reservationDirty = rs.getBoolean(2);
+        s.anyMinorCommitted = rs.getBoolean(3);
+        Timestamp ts = rs.getTimestamp(4);
+        s.lastCheckpointAt = ts != null ? ts.toInstant() : null;
+        s.saveCount = rs.getInt(5);
+        String contribJson = rs.getString(6);
+        if (contribJson != null && !contribJson.isBlank()) {
+            JsonArray arr = new JsonArray(contribJson);
+            for (int i = 0; i < arr.size(); i++) {
+                String c = arr.getString(i);
+                if (c != null && !c.isBlank()) {
+                    s.contributors.add(c);
+                }
+            }
+        }
+        return s;
     }
 
     private long effectiveCheckpointIntervalSeconds() {

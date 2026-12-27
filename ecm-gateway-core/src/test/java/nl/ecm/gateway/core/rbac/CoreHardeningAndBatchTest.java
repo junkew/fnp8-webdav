@@ -16,16 +16,21 @@ import com.filenet.api.constants.AccessRight;
 import io.vertx.core.json.JsonObject;
 import nl.ecm.gateway.backend.filenet.FileNetEnvironmentConfig;
 import nl.ecm.gateway.backend.filesystem.LocalFileSystemDavRepository;
+import nl.ecm.gateway.core.convention.BuiltInFileNamingConventionRule;
+import nl.ecm.gateway.core.convention.BuiltInFolderNamingConventionRule;
+import nl.ecm.gateway.core.convention.ShortLivedPathAliasCache;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.domain.VersioningPolicy;
 import nl.ecm.gateway.core.state.AppStateStore;
+import nl.ecm.gateway.core.state.StagedTempFile;
 import nl.ecm.gateway.core.state.UserFavorite;
 import nl.ecm.gateway.core.state.UserSubscription;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -196,5 +201,43 @@ class CoreHardeningAndBatchTest {
         assertEquals("atomische inhoud", Files.readString(tempDir.resolve("docs").resolve("test.txt"), StandardCharsets.UTF_8));
         assertEquals("https://cpe.example.internal/wsi/FNCEWS40MTOM/",
                 FileNetEnvironmentConfig.normalizeWsiUri("https://cpe.example.internal/acce/"));
+    }
+
+    @Test
+    void stagedTempFileEqualityAndNamingConventionsAndAliasCacheWork() {
+        Instant now = Instant.now();
+        byte[] payload = "abc".getBytes(StandardCharsets.UTF_8);
+        StagedTempFile a = new StagedTempFile("/tmp.docx", "alice", "application/octet-stream",
+                payload, "/real.docx", "\"e1\"", now, now, now.plusSeconds(60));
+        StagedTempFile b = new StagedTempFile("/tmp.docx", "alice", "application/octet-stream",
+                "abc".getBytes(StandardCharsets.UTF_8), "/real.docx", "\"e1\"", now, now, now.plusSeconds(60));
+        assertEquals(a, b);
+        assertEquals(a.hashCode(), b.hashCode());
+        assertTrue(a.toString().contains("contentLength=3"));
+        assertTrue(a.isVirtualBackup());
+        assertFalse(a.isExpired(now));
+        assertEquals(3L, a.contentLength());
+        assertEquals("staged:/tmp.docx", a.toDavDocument().id());
+
+        BuiltInFolderNamingConventionRule folderRule = new BuiltInFolderNamingConventionRule();
+        assertEquals("Bakker", folderRule.matchFolderName(DavPath.ROOT, "@dossier=Z-2026-0050 Bakker").orElseThrow().cleanName());
+        assertEquals("KlantA", folderRule.matchFolderName(DavPath.ROOT, "@dossier KlantA").orElseThrow().cleanName());
+        assertEquals("ProjectX", folderRule.matchFolderName(DavPath.ROOT, "@zaak=Z-1 ProjectX").orElseThrow().cleanName());
+        assertEquals("Facturen", folderRule.matchFolderName(DavPath.ROOT, "@pdf Facturen").orElseThrow().cleanName());
+        assertTrue(folderRule.matchFolderName(DavPath.ROOT, "NormaleMap").isEmpty());
+
+        BuiltInFileNamingConventionRule fileRule = new BuiltInFileNamingConventionRule();
+        assertEquals("2026.pdf", fileRule.matchFileName(DavPath.ROOT, "@type=Factuur 2026.pdf").orElseThrow().cleanName());
+        assertEquals("Bijlage.pdf", fileRule.matchFileName(DavPath.ROOT, "@zaak=Z-1 Bijlage.pdf").orElseThrow().cleanName());
+        assertEquals("Contract.pdf", fileRule.matchFileName(DavPath.ROOT, "@vertrouwelijk Contract.pdf").orElseThrow().cleanName());
+        assertEquals("Rapport.docx", fileRule.matchFileName(DavPath.ROOT, "[definitief] Rapport.docx").orElseThrow().cleanName());
+        assertTrue(fileRule.matchFileName(DavPath.ROOT, "gewoon.txt").isEmpty());
+
+        ShortLivedPathAliasCache cache = new ShortLivedPathAliasCache(null);
+        cache.register(DavPath.of("/@pdf Facturen"), DavPath.of("/Facturen"));
+        assertEquals(Optional.of(DavPath.of("/Facturen")), cache.resolve(DavPath.of("/@pdf Facturen")));
+        assertEquals(Optional.of(DavPath.of("/Facturen/2026.pdf")), cache.resolve(DavPath.of("/@pdf Facturen/2026.pdf")));
+        cache.clear();
+        assertTrue(cache.resolve(DavPath.of("/@pdf Facturen")).isEmpty());
     }
 }

@@ -5,7 +5,6 @@ import jakarta.enterprise.inject.Produces;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.backend.filenet.FNClient;
 import nl.ecm.gateway.core.lock.DelegatingLockManager;
-import nl.ecm.gateway.core.search.OpenSearchClient;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
@@ -23,8 +22,7 @@ import org.slf4j.LoggerFactory;
  * Kubernetes / OpenShift liveness and readiness probes ({@code /q/health/live}, {@code /q/health/ready}).
  *
  * <p>Readiness validates the active ECM backend, PostgreSQL HikariCP pool (when {@code postgresql}
- * state backend is active), cluster lock/session mode, and virtual-thread bulkhead availability
- * without blocking kubelet probes on optional non-critical dependencies such as OpenSearch.
+ * state backend is active), cluster lock/session mode, and virtual-thread bulkhead availability.
  */
 @ApplicationScoped
 public class GatewayHealthChecks {
@@ -48,9 +46,6 @@ public class GatewayHealthChecks {
 
     @Inject
     VirtualThreadExecutor virtualThreads;
-
-    @Inject
-    OpenSearchClient openSearchClient;
 
     @Produces
     @Liveness
@@ -99,11 +94,6 @@ public class GatewayHealthChecks {
                 if (!pgOk) {
                     ready = false;
                 }
-            }
-
-            if (openSearchClient != null && openSearchClient.isEnabled()) {
-                // Report configuration status without blocking the critical kubelet readiness probe on OpenSearch I/O
-                builder.withData("opensearch", "ENABLED");
             }
 
             boolean saturated = virtualThreads.isSaturated();

@@ -21,7 +21,6 @@ public interface NamingConventionRule {
             Map<DavPropertyName, String> extraProperties
     ) {
         public TemplateSubfolder {
-            folderPolicy = folderPolicy == null ? Optional.empty() : folderPolicy;
             extraProperties = extraProperties == null ? Map.of() : Map.copyOf(extraProperties);
         }
     }
@@ -34,7 +33,6 @@ public interface NamingConventionRule {
             List<TemplateSubfolder> templateSubfolders
     ) {
         public ConventionMatch {
-            folderPolicy = folderPolicy == null ? Optional.empty() : folderPolicy;
             extraProperties = extraProperties == null ? Map.of() : Map.copyOf(extraProperties);
             summary = summary == null ? "" : summary;
             templateSubfolders = templateSubfolders == null ? List.of() : List.copyOf(templateSubfolders);

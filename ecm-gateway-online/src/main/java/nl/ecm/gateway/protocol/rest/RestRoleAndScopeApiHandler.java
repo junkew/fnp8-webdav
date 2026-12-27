@@ -28,17 +28,23 @@ import nl.ecm.gateway.core.state.DepartmentScope;
 @ApplicationScoped
 public class RestRoleAndScopeApiHandler {
 
-    @Inject
-    AppStateStoreRegistry stateRegistry;
+    private final AppStateStoreRegistry stateRegistry;
+    private final RepositoryRegistry repositoryRegistry;
+    private final AdminAuthorizationService adminAuth;
+    private final EffectivePermissionEvaluator evaluator;
 
     @Inject
-    RepositoryRegistry repositoryRegistry;
-
-    @Inject
-    AdminAuthorizationService adminAuth;
-
-    @Inject
-    EffectivePermissionEvaluator evaluator;
+    public RestRoleAndScopeApiHandler(
+            AppStateStoreRegistry stateRegistry,
+            RepositoryRegistry repositoryRegistry,
+            AdminAuthorizationService adminAuth,
+            EffectivePermissionEvaluator evaluator
+    ) {
+        this.stateRegistry = stateRegistry;
+        this.repositoryRegistry = repositoryRegistry;
+        this.adminAuth = adminAuth;
+        this.evaluator = evaluator;
+    }
 
     public void listCapabilities(RoutingContext ctx, GatewayPrincipal principal) {
         JsonArray groups = new JsonArray();

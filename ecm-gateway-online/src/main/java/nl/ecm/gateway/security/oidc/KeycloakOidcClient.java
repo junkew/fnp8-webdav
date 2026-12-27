@@ -6,11 +6,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
-import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
@@ -19,11 +17,6 @@ import java.util.LinkedHashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
-
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLParameters;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -190,6 +183,9 @@ public class KeycloakOidcClient {
             LOG.info("OIDC login succeeded: user={} roles={} groups={}",
                     principal.userId(), principal.roles(), principal.groups());
             return session;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("OIDC token exchange interrupted", e);
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -294,10 +290,8 @@ public class KeycloakOidcClient {
             if (httpClient == null) {
                 HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5));
                 if (config.oidcDisableSslVerification() && !RuntimeMode.current().isProduction()) {
-                    builder.sslContext(createNonProdTrustAllSslContext());
-                    SSLParameters params = new SSLParameters();
-                    params.setEndpointIdentificationAlgorithm("");
-                    builder.sslParameters(params);
+                    LOG.warn("wopi.oidc-disable-ssl-verification is ignored; "
+                            + "configure a trusted CA in the JVM truststore for verified OIDC TLS.");
                 }
                 httpClient = builder.build();
             }
@@ -351,6 +345,9 @@ public class KeycloakOidcClient {
                 discoveryFetchedAt = Instant.now();
                 LOG.info("Loaded OIDC discovery from {}", url);
                 return cachedDiscovery;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted loading OIDC discovery from " + url, e);
             } catch (Exception e) {
                 throw new IllegalStateException("Failed loading OIDC discovery from " + url + ": " + e.getMessage(), e);
             }
@@ -398,32 +395,6 @@ public class KeycloakOidcClient {
             return HexFormat.of().formatHex(digest);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable", e);
-        }
-    }
-
-    private static SSLContext createNonProdTrustAllSslContext() {
-        try {
-            TrustManager[] trustAll = {
-                    new X509TrustManager() {
-                        @Override
-                        public X509Certificate[] getAcceptedIssuers() {
-                            return new X509Certificate[0];
-                        }
-
-                        @Override
-                        public void checkClientTrusted(X509Certificate[] c, String a) {
-                        }
-
-                        @Override
-                        public void checkServerTrusted(X509Certificate[] c, String a) {
-                        }
-                    }
-            };
-            SSLContext sc = SSLContext.getInstance("TLS");
-            sc.init(null, trustAll, new SecureRandom());
-            return sc;
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("Failed initializing non-prod SSLContext", e);
         }
     }
 

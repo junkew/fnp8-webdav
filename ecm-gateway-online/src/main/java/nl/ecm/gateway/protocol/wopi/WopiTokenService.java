@@ -34,11 +34,14 @@ public class WopiTokenService {
 
     private static final String HMAC_ALG = "HmacSHA256";
 
-    @Inject
-    WopiConfig config;
+    private final WopiConfig config;
+    private final OidcSessionStore oidcSessionStore;
 
     @Inject
-    OidcSessionStore oidcSessionStore;
+    public WopiTokenService(WopiConfig config, OidcSessionStore oidcSessionStore) {
+        this.config = config;
+        this.oidcSessionStore = oidcSessionStore;
+    }
 
     public IssuedToken issue(GatewayPrincipal principal, boolean canWrite, DavPath documentPath) {
         return issue(principal, canWrite, documentPath, null);

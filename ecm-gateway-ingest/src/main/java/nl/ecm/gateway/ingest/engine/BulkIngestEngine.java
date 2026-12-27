@@ -277,6 +277,9 @@ public class BulkIngestEngine {
             for (Future<?> f : inFlight) {
                 try {
                     f.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    failed.incrementAndGet();
                 } catch (Exception e) {
                     failed.incrementAndGet();
                 }
@@ -550,6 +553,9 @@ public class BulkIngestEngine {
                 it.remove();
                 try {
                     f.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    failed.incrementAndGet();
                 } catch (Exception e) {
                     failed.incrementAndGet();
                 }

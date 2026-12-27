@@ -52,41 +52,47 @@ public class RestApiRouterRegistrar {
             "http://localhost:8080"
     );
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
+    private final WopiIdentityResolver identityResolver;
+    private final VirtualThreadExecutor virtualThreads;
+    private final TempFileUploadStreamer uploadStreamer;
+    private final GatewayMetrics metrics;
+    private final RestContentApiHandler contentApi;
+    private final RestRbacAdminApiHandler rbacApi;
+    private final RestRoleAndScopeApiHandler roleScopeApi;
+    private final RestDirectoryApiHandler directoryApi;
+    private final RestUserStateApiHandler userStateApi;
+    private final SecurityAlertEmitter alertEmitter;
+    private final nl.ecm.gateway.observability.GatewayWireTapFilter wireTapFilter;
 
     @Inject
-    WopiIdentityResolver identityResolver;
-
-    @Inject
-    VirtualThreadExecutor virtualThreads;
-
-    @Inject
-    TempFileUploadStreamer uploadStreamer;
-
-    @Inject
-    GatewayMetrics metrics;
-
-    @Inject
-    RestContentApiHandler contentApi;
-
-    @Inject
-    RestRbacAdminApiHandler rbacApi;
-
-    @Inject
-    RestRoleAndScopeApiHandler roleScopeApi;
-
-    @Inject
-    RestDirectoryApiHandler directoryApi;
-
-    @Inject
-    RestUserStateApiHandler userStateApi;
-
-    @Inject
-    SecurityAlertEmitter alertEmitter;
-
-    @Inject
-    nl.ecm.gateway.observability.GatewayWireTapFilter wireTapFilter;
+    public RestApiRouterRegistrar(
+            GatewayConfig config,
+            WopiIdentityResolver identityResolver,
+            VirtualThreadExecutor virtualThreads,
+            TempFileUploadStreamer uploadStreamer,
+            GatewayMetrics metrics,
+            RestContentApiHandler contentApi,
+            RestRbacAdminApiHandler rbacApi,
+            RestRoleAndScopeApiHandler roleScopeApi,
+            RestDirectoryApiHandler directoryApi,
+            RestUserStateApiHandler userStateApi,
+            SecurityAlertEmitter alertEmitter,
+            nl.ecm.gateway.observability.GatewayWireTapFilter wireTapFilter
+    ) {
+        this.config = config;
+        this.identityResolver = identityResolver;
+        this.virtualThreads = virtualThreads;
+        this.uploadStreamer = uploadStreamer;
+        this.metrics = metrics;
+        this.contentApi = contentApi;
+        this.rbacApi = rbacApi;
+        this.roleScopeApi = roleScopeApi;
+        this.directoryApi = directoryApi;
+        this.userStateApi = userStateApi;
+        this.alertEmitter = alertEmitter;
+        this.wireTapFilter = wireTapFilter;
+    }
 
     void registerRoutes(@Observes Router router) {
         router.route("/api/v1/*").order(-700).handler(this::applyCorsAndHeaders);
@@ -101,7 +107,6 @@ public class RestApiRouterRegistrar {
 
         // Content & Structure (REST/JSON counterpart of WebDAV)
         router.get("/api/v1/search").order(10).handler(ctx -> runAuth(ctx, contentApi::search));
-        router.post("/api/v1/search/reindex").order(10).handler(ctx -> runAuth(ctx, contentApi::reindexOpenSearch));
         router.get("/api/v1/search/filenet/cbr-status").order(10).handler(ctx -> runAuth(ctx, contentApi::fileNetCbrStatus));
         router.post("/api/v1/search/filenet/setup-cbr").order(10).handler(ctx -> runAuthWithBody(ctx, contentApi::setupFileNetCbr));
         router.get("/api/v1/nodes").order(10).handler(ctx -> runAuth(ctx, contentApi::getNode));

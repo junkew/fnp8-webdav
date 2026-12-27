@@ -215,6 +215,10 @@ public class WopiDiscoveryClient {
                     }
                 }
                 lastFailedAt = now;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                lastFailedAt = now;
+                LOG.debug("Collabora Online discovery interrupted at {}: {}", discoveryUrl, e.getMessage());
             } catch (Exception e) {
                 lastFailedAt = now;
                 LOG.debug("Collabora Online discovery unavailable at {}: {}", discoveryUrl, e.getMessage());

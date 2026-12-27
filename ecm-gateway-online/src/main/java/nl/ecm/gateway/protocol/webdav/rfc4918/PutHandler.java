@@ -8,7 +8,6 @@ import java.util.regex.Pattern;
 import io.vertx.core.http.HttpMethod;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.VersioningPolicy;
 import nl.ecm.gateway.core.port.DavLock;
@@ -17,7 +16,6 @@ import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.protocol.webdav.DavContext;
 import nl.ecm.gateway.protocol.webdav.MsDavExtEnvelopeUnwrapper;
 import nl.ecm.gateway.protocol.webdav.WebDavMethodHandler;
-import nl.ecm.gateway.protocol.webdav.WebDavRouterRegistrar;
 
 /**
  * RFC 4918 §9.7 {@code PUT} with streamed upload body, lock enforcement, MS-WDVME
@@ -95,12 +93,6 @@ public class PutHandler implements WebDavMethodHandler {
         }
 
         DavDocument saved = outcome.document();
-        if ((effectiveLength == 0 && outcome.created())
-                || OfficeTempFileClassifier.isOfficeTempOrLockFile(ctx.path())) {
-            // Skip redundant OpenSearch indexing for 0-byte placeholders and staged Office temp/lock files
-            ctx.putAttribute(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
-        }
-
         if (effectiveLength > 0 && !lockTokens.isEmpty()) {
             lockManager.markModified(ctx.path(), lockTokens);
         }

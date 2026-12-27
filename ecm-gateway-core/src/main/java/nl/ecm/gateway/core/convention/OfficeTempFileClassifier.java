@@ -11,7 +11,7 @@ import nl.ecm.gateway.core.domain.DavPath;
  *
  * <ul>
  *   <li><strong>Lock / owner files</strong> ({@code ~$Document.docx}, {@code .~lock.Doc.docx#}):
- *       never stored in FileNet CPE or indexed in OpenSearch; served from short-TTL staging so Office
+ *       never stored in FileNet CPE; served from short-TTL staging so Office
  *       lock/owner probes succeed cleanly.</li>
  *   <li><strong>Safe-Save atomic-replace temp files</strong> ({@code 5C9D8481.tmp}, {@code ~WRL0001.tmp},
  *       {@code ~WRD0001.tmp}, Excel 8-hex {@code 7B4E2100}, {@code *.filepart}): staged ephemerally and

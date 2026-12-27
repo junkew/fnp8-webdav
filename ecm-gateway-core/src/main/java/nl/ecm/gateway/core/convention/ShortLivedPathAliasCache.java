@@ -36,8 +36,12 @@ public class ShortLivedPathAliasCache {
     private record AliasEntry(DavPath canonicalPath, Instant expiresAt) {
     }
 
+    private final PostgresDataSourceProvider postgresProvider;
+
     @Inject
-    PostgresDataSourceProvider postgresProvider;
+    public ShortLivedPathAliasCache(PostgresDataSourceProvider postgresProvider) {
+        this.postgresProvider = postgresProvider;
+    }
 
     private final Cache<DavPath, AliasEntry> localAliases = Caffeine.newBuilder()
             .maximumSize(MAX_LOCAL_ENTRIES)

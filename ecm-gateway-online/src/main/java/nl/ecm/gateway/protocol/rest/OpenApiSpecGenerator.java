@@ -5,7 +5,7 @@ import io.vertx.core.json.JsonObject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 
 /**
- * Generates the complete OpenAPI 3.1.0 JSON specification covering all 36 REST/JSON v1 endpoints
+ * Generates the complete OpenAPI 3.1.0 JSON specification covering all 35 REST/JSON v1 endpoints
  * registered in {@link RestApiRouterRegistrar}, complete with reusable {@code components.schemas}
  * for strongly typed portal / enterprise API-gateway integration.
  */
@@ -22,8 +22,7 @@ public final class OpenApiSpecGenerator {
                 .put("/api/v1/auth/webdav-token", op("get", "Retrieve short-lived personal WebDAV OIDC token & UNC details", "System", "WebDavTokenInfo", null))
 
                 // Search & FileNet CBR
-                .put("/api/v1/search", op("get", "Server-side search (OpenSearch DLS/FLS, FileNet CBR/SearchSQL, or tree scan)", "Search", "SearchResult", null))
-                .put("/api/v1/search/reindex", op("post", "Trigger OpenSearch full or subtree reindex (central admin)", "Search", "GenericObject", null))
+                .put("/api/v1/search", op("get", "Server-side search (FileNet CPE native CBR/SearchSQL or tree scan)", "Search", "SearchResult", null))
                 .put("/api/v1/search/filenet/cbr-status", op("get", "Inspect FileNet P8 native CBR OpenSearch configuration (central admin)", "Search", "GenericObject", null))
                 .put("/api/v1/search/filenet/setup-cbr", op("post", "Configure FileNet P8 native CBR OpenSearch cluster & index area (central admin)", "Search", "GenericObject", "GenericObject"))
 

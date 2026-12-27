@@ -45,8 +45,6 @@ public interface GatewayConfig {
 
     ConcurrencyConfig concurrency();
 
-    OpenSearchConfig opensearch();
-
     interface VersioningConfig {
         @WithDefault("MINOR_ON_PUT")
         VersioningPolicy policy();
@@ -379,62 +377,6 @@ public interface GatewayConfig {
          */
         @WithDefault("15")
         int shutdownDrainSeconds();
-    }
-
-    interface OpenSearchConfig {
-        /**
-         * Enables OpenSearch full-text + metadata search and FileNet/Gateway indexing.
-         */
-        @WithDefault("false")
-        boolean enabled();
-
-        /**
-         * OpenSearch HTTPS endpoint URL (e.g. {@code https://localhost:9200}).
-         */
-        @WithDefault("https://localhost:9200")
-        String url();
-
-        /**
-         * Target OpenSearch index name (matched by {@code ecm-documents*} DLS/FLS rules in {@code roles.yml}).
-         */
-        @WithDefault("ecm-documents")
-        String indexName();
-
-        /**
-         * Service-account username for indexing and non-OIDC queries.
-         */
-        @WithDefault("admin")
-        String username();
-
-        /**
-         * Service-account password (falls back to {@code .env.opensearch} in dev when omitted).
-         */
-        Optional<String> password();
-
-        /**
-         * Optional PEM Root CA certificate file used to verify OpenSearch HTTPS TLS.
-         */
-        Optional<String> caCertFile();
-
-        /**
-         * Maximum document byte size read for full-text extraction during indexing.
-         */
-        @WithDefault("10485760")
-        long maxTextExtractBytes();
-
-        /**
-         * Number of OpenSearch index replicas on index creation ({@code -1} = auto: {@code 1} in
-         * production for HA resilience, {@code 0} in single-node dev/test).
-         */
-        @WithDefault("-1")
-        int replicas();
-
-        /**
-         * Optional URL of an isolated external Apache Tika Server sidecar (e.g. {@code http://tika:9998})
-         * for legacy binary formats ({@code .doc}, {@code .xls}, {@code .ppt}, {@code .msg}, OCR).
-         * Left empty by default so the gateway JVM stays lean with PDFBox + StAX.
-         */
-        Optional<String> tikaUrl();
     }
 
     interface RbacConfig {

@@ -74,7 +74,6 @@ class EnterpriseIteration3And4Test {
                 "/api/v1/info",
                 "/api/v1/auth/webdav-token",
                 "/api/v1/search",
-                "/api/v1/search/reindex",
                 "/api/v1/search/filenet/cbr-status",
                 "/api/v1/search/filenet/setup-cbr",
                 "/api/v1/admin/context",

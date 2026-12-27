@@ -14,7 +14,6 @@ import nl.ecm.gateway.core.port.LockManager;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.protocol.webdav.DavContext;
 import nl.ecm.gateway.protocol.webdav.WebDavMethodHandler;
-import nl.ecm.gateway.protocol.webdav.WebDavRouterRegistrar;
 import nl.ecm.gateway.protocol.webdav.xml.MultiStatusWriter;
 import nl.ecm.gateway.protocol.webdav.xml.ProppatchRequest;
 
@@ -49,9 +48,6 @@ public class ProppatchHandler implements WebDavMethodHandler {
                 && req.updates().stream().allMatch(u -> WIN32_NS.equals(u.name().namespaceUri()));
 
         if (win32Only) {
-            // Ephemeral Windows Win32 timestamps/attributes never alter ECM search index content or metadata.
-            ctx.putAttribute(WebDavRouterRegistrar.CTX_SKIP_OPENSEARCH_INDEX, Boolean.TRUE);
-
             // Fast path for FileNet when the client already holds an active lock on the file (e.g. Windows
             // MiniRedir's 2x PROPPATCH per uploaded file): FileNet does not persist Win32 dead properties,
             // so we avoid 2 redundant SOAP roundtrips (~300ms per file) with zero loss of semantics.

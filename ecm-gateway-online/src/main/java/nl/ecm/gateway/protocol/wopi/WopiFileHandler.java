@@ -44,29 +44,35 @@ public class WopiFileHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(WopiFileHandler.class);
 
-    @Inject
-    WopiConfig wopiConfig;
+    private final WopiConfig wopiConfig;
+    private final WopiTokenService tokenService;
+    private final WopiDiscoveryClient discoveryClient;
+    private final WopiSessionCoordinator sessionCoordinator;
+    private final RepositoryRegistry repositoryRegistry;
+    private final VirtualThreadExecutor virtualThreads;
+    private final TempFileUploadStreamer uploadStreamer;
+    private final ContentDownloadRateLimiter contentDownloadRateLimiter;
 
     @Inject
-    WopiTokenService tokenService;
-
-    @Inject
-    WopiDiscoveryClient discoveryClient;
-
-    @Inject
-    WopiSessionCoordinator sessionCoordinator;
-
-    @Inject
-    RepositoryRegistry repositoryRegistry;
-
-    @Inject
-    VirtualThreadExecutor virtualThreads;
-
-    @Inject
-    TempFileUploadStreamer uploadStreamer;
-
-    @Inject
-    ContentDownloadRateLimiter contentDownloadRateLimiter;
+    public WopiFileHandler(
+            WopiConfig wopiConfig,
+            WopiTokenService tokenService,
+            WopiDiscoveryClient discoveryClient,
+            WopiSessionCoordinator sessionCoordinator,
+            RepositoryRegistry repositoryRegistry,
+            VirtualThreadExecutor virtualThreads,
+            TempFileUploadStreamer uploadStreamer,
+            ContentDownloadRateLimiter contentDownloadRateLimiter
+    ) {
+        this.wopiConfig = wopiConfig;
+        this.tokenService = tokenService;
+        this.discoveryClient = discoveryClient;
+        this.sessionCoordinator = sessionCoordinator;
+        this.repositoryRegistry = repositoryRegistry;
+        this.virtualThreads = virtualThreads;
+        this.uploadStreamer = uploadStreamer;
+        this.contentDownloadRateLimiter = contentDownloadRateLimiter;
+    }
 
     public void checkFileInfo(RoutingContext ctx) {
         String fileId = ctx.pathParam("fileId");

@@ -58,14 +58,20 @@ public class AdminAuthorizationService {
         }
     }
 
-    @Inject
-    AppStateStoreRegistry stateRegistry;
+    private final AppStateStoreRegistry stateRegistry;
+    private final RepositoryRegistry repositoryRegistry;
+    private final Instance<NativeAclSyncPort> nativeAclSyncPorts;
 
     @Inject
-    RepositoryRegistry repositoryRegistry;
-
-    @Inject
-    Instance<NativeAclSyncPort> nativeAclSyncPorts;
+    public AdminAuthorizationService(
+            AppStateStoreRegistry stateRegistry,
+            RepositoryRegistry repositoryRegistry,
+            Instance<NativeAclSyncPort> nativeAclSyncPorts
+    ) {
+        this.stateRegistry = stateRegistry;
+        this.repositoryRegistry = repositoryRegistry;
+        this.nativeAclSyncPorts = nativeAclSyncPorts;
+    }
 
     public AdminContext resolveAdminContext(GatewayPrincipal principal) {
         AppStateStore state = stateRegistry.active();

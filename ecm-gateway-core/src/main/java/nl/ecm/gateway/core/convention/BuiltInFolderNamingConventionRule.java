@@ -36,23 +36,23 @@ public class BuiltInFolderNamingConventionRule implements NamingConventionRule {
     // Windows-safe dossier template prefix (no colons):
     // @dossier=Z-2026-0050 Bakker | [dossier=Z-2026-0050] Bakker | @dossier Bakker | [dossier] Bakker
     private static final Pattern DOSSIER_WITH_ID_PATTERN = Pattern.compile(
-            "^(?:@dossier=|\\[dossier=)([A-Za-z0-9._\\-]+)\\]?(?:\\s+|__)?(.*)$",
+            "^(?:@dossier=|\\[dossier=)([A-Za-z0-9._\\-]++)\\]?(?:\\s++|__)?(.*+)$",
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern DOSSIER_SIMPLE_PATTERN = Pattern.compile(
-            "^(?:@dossier(?:\\s+|__)|\\[dossier\\]\\s+|dossier__)(.+)$",
+            "^(?:@dossier(?:\\s++|__)|\\[dossier\\]\\s++|dossier__)(.++)$",
             Pattern.CASE_INSENSITIVE
     );
 
     // Windows-safe zaak folder prefix (no colons): @zaak=Z-2026-0042 KlantA | [zaak=Z-2026-0042] KlantA | zaak=Z-2026-0042
     private static final Pattern ZAAK_PATTERN = Pattern.compile(
-            "^(?:@zaak=|\\[zaak=|zaak=)([A-Za-z0-9._\\-]+)\\]?(?:\\s+|__)?(.*)$",
+            "^(?:@zaak=|\\[zaak=|zaak=)([A-Za-z0-9._\\-]++)\\]?(?:\\s++|__)?(.*+)$",
             Pattern.CASE_INSENSITIVE
     );
 
     // Windows-safe folder keyword prefix (no colons): @structuur Naam | [structuur] Naam | structuur__Naam
     private static final Pattern KEYWORD_PATTERN = Pattern.compile(
-            "^(?:@(structuur|pdf|office|archief)(?:\\s+|__)|\\[(structuur|pdf|office|archief)\\]\\s+|(structuur|pdf|office|archief)__)(.+)$",
+            "^(?:@(structuur|pdf|office|archief)(?:\\s++|__)|\\[(structuur|pdf|office|archief)\\]\\s++|(structuur|pdf|office|archief)__)(.++)$",
             Pattern.CASE_INSENSITIVE
     );
 

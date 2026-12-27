@@ -1,7 +1,9 @@
 package nl.ecm.gateway.core.state;
 
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Map;
+import java.util.Objects;
 
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavPath;
@@ -69,5 +71,41 @@ public record StagedTempFile(
                 false,
                 Map.of()
         );
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof StagedTempFile other)) {
+            return false;
+        }
+        return Objects.equals(path, other.path)
+                && Objects.equals(ownerUser, other.ownerUser)
+                && Objects.equals(contentType, other.contentType)
+                && Arrays.equals(content, other.content)
+                && Objects.equals(backupOfPath, other.backupOfPath)
+                && Objects.equals(etag, other.etag)
+                && Objects.equals(createdAt, other.createdAt)
+                && Objects.equals(updatedAt, other.updatedAt)
+                && Objects.equals(expiresAt, other.expiresAt);
+    }
+
+    @Override
+    public int hashCode() {
+        int result = Objects.hash(path, ownerUser, contentType, backupOfPath, etag, createdAt, updatedAt, expiresAt);
+        return 31 * result + Arrays.hashCode(content);
+    }
+
+    @Override
+    public String toString() {
+        return "StagedTempFile[path=" + path
+                + ", ownerUser=" + ownerUser
+                + ", contentType=" + contentType
+                + ", contentLength=" + content.length
+                + ", backupOfPath=" + backupOfPath
+                + ", etag=" + etag
+                + ", expiresAt=" + expiresAt + "]";
     }
 }

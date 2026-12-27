@@ -32,7 +32,7 @@ class FNClientTest {
 
     @Test
     void connectionIsCachedPerUriAndClearedOnReset() {
-        FNClient client = new FNClient();
+        FNClient client = new FNClient(null);
         String uri1 = "https://cpe-a.example.invalid/wsi/FNCEWS40MTOM/";
         String uri2 = "https://cpe-b.example.invalid/wsi/FNCEWS40MTOM/";
 
@@ -133,7 +133,7 @@ class FNClientTest {
 
     @Test
     void oidcTokenSubjectCarriesOpenTokenCredentials() {
-        FNClient client = new FNClient();
+        FNClient client = new FNClient(null);
         GatewayPrincipal oidcPrincipal = GatewayPrincipal.oidc("alice", "Alice", Set.of("USER"), Set.of(), "jwt.token.value");
 
         assertTrue(client.shouldPropagateOidcToken(oidcPrincipal));
@@ -144,7 +144,7 @@ class FNClientTest {
 
     @Test
     void folderAndNodeCachesIsolatePrincipalsAndInvalidateTrees() {
-        FNClient client = new FNClient();
+        FNClient client = new FNClient(null);
         GatewayPrincipal alice = GatewayPrincipal.basic("alice", "pw1");
         GatewayPrincipal bob = GatewayPrincipal.basic("bob", "pw2");
         Id folderId = Id.createId();
@@ -170,7 +170,7 @@ class FNClientTest {
 
     @Test
     void cachesIsolateDifferentBasicPasswordsAndRootInvalidationClearsAll() {
-        FNClient client = new FNClient();
+        FNClient client = new FNClient(null);
         GatewayPrincipal aliceGood = GatewayPrincipal.basic("alice", "correct-password");
         GatewayPrincipal aliceWrong = GatewayPrincipal.basic("alice", "wrong-password");
         Id folderId = Id.createId();

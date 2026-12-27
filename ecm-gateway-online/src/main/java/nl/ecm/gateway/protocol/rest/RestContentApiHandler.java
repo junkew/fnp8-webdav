@@ -36,7 +36,6 @@ import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
-import nl.ecm.gateway.core.search.EcmOpenSearchIndexer;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.GatewaySearchService;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
@@ -72,9 +71,6 @@ public class RestContentApiHandler {
 
     @Inject
     GatewayMetrics metrics;
-
-    @Inject
-    EcmOpenSearchIndexer openSearchIndexer;
 
     @Inject
     FileNetCbrOpenSearchSetup fileNetCbrSetup;
@@ -183,14 +179,6 @@ public class RestContentApiHandler {
 
         JsonObject json = serializeNode(node, perms, roleIndex());
         RestApiRouterRegistrar.sendJson(ctx, 200, json);
-    }
-
-    public void reindexOpenSearch(RoutingContext ctx, GatewayPrincipal principal) {
-        rbacAdminApi.requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen een OpenSearch-herindexatie starten.");
-        DavPath root = parsePathParam(ctx, "/");
-        JsonObject summary = openSearchIndexer.reindexTree(principal, root);
-        int status = Boolean.TRUE.equals(summary.getBoolean("ok")) ? 200 : 400;
-        RestApiRouterRegistrar.sendJson(ctx, status, summary);
     }
 
     public void fileNetCbrStatus(RoutingContext ctx, GatewayPrincipal principal) {
@@ -310,7 +298,6 @@ public class RestContentApiHandler {
 
         DavPath target = parentPath.resolve(name.trim());
         DavCollection created = repositoryRegistry.active().createCollection(principal, target);
-        openSearchIndexer.indexNodeAsync(principal, created.path());
         RestApiRouterRegistrar.sendJson(ctx, 201, new JsonObject()
                 .put("ok", true)
                 .put("node", serializeNode(created, permissionEvaluator.evaluate(principal, created.path()), roleIndex())));
@@ -381,7 +368,6 @@ public class RestContentApiHandler {
                     principal, path, in, length, contentType, null
             );
         }
-        openSearchIndexer.indexNodeAsync(principal, saved.path());
         RestApiRouterRegistrar.sendJson(ctx, 201, new JsonObject()
                 .put("ok", true)
                 .put("node", serializeNode(saved, permissionEvaluator.evaluate(principal, saved.path()), roleIndex())));
@@ -398,7 +384,6 @@ public class RestContentApiHandler {
         enforceIfEnabled(perms, EcmCapability.NODE_TRASH_RESTORE, isFolder);
 
         repo.delete(principal, path);
-        openSearchIndexer.deleteNodeAsync(path);
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject().put("ok", true).put("deleted", path.value()));
     }
 
