@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import nl.ecm.gateway.core.domain.ChildQueryHint;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
 import nl.ecm.gateway.core.domain.DavDocument;
@@ -152,6 +153,19 @@ public interface DavRepository {
     }
 
     List<DavNode> listChildren(GatewayPrincipal principal, DavPath collectionPath);
+
+    /**
+     * Lists direct children of {@code collectionPath} using an optional server-side
+     * {@link ChildQueryHint} push-down (e.g. IBM FileNet P8 {@code SearchSQL INFOLDER + LIKE}).
+     * Backends without native server-side filtering inherit the default {@link #listChildren} fallback.
+     */
+    default List<DavNode> queryChildren(
+            GatewayPrincipal principal,
+            DavPath collectionPath,
+            ChildQueryHint hint
+    ) {
+        return listChildren(principal, collectionPath);
+    }
 
     DavContentStream openContent(GatewayPrincipal principal, DavPath documentPath);
 

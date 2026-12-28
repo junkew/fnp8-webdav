@@ -41,6 +41,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import nl.ecm.gateway.backend.filenet.FNClient.AuthenticatedScope;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.domain.ChildQueryHint;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
 import nl.ecm.gateway.core.domain.DavDocument;
@@ -283,6 +284,119 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
             children.sort(Comparator.comparing(DavNode::path));
             return children;
         });
+    }
+
+    @Override
+    public List<DavNode> queryChildren(
+            GatewayPrincipal principal,
+            DavPath collectionPath,
+            ChildQueryHint hint
+    ) {
+        if (hint == null || !hint.hasServerSideFilter()) {
+            return listChildren(principal, collectionPath);
+        }
+        String fnFolder = toFileNetPath(collectionPath);
+        int cap = hint.maxItems();
+        return fnClient.execute(principal, os -> {
+            List<DavNode> children = new ArrayList<>();
+            SearchScope scope = new SearchScope(os);
+            int pageSize = fnClient.defaultPageSize();
+
+            if (hint.includeFolders() && children.size() < cap) {
+                SearchSQL folderSql = buildPushdownFolderSql(fnFolder, hint, cap - children.size());
+                IndependentObjectSet fSet = scope.fetchObjects(folderSql, cap - children.size(),
+                        FNClient.folderSearchFilter(), Boolean.FALSE);
+                for (Folder sub : FNClient.toListBounded(fSet, Folder.class, pageSize, cap - children.size())) {
+                    String name = mapper.safeString(sub.get_FolderName(), "");
+                    if (name.isBlank()) {
+                        continue;
+                    }
+                    DavPath subPath = collectionPath.resolve(name);
+                    DavCollection col = mapper.toCollection(subPath, sub);
+                    fnClient.putCachedFolderId(principal, toFileNetPath(subPath), sub.get_Id());
+                    fnClient.putCachedNode(principal, subPath, col);
+                    children.add(col);
+                }
+            }
+
+            if (hint.includeDocuments() && children.size() < cap) {
+                int remaining = cap - children.size();
+                SearchSQL docSql = buildPushdownDocumentSql(fnFolder, hint, remaining);
+                IndependentObjectSet dSet = scope.fetchObjects(docSql, remaining,
+                        FNClient.documentSearchFilter(), Boolean.FALSE);
+                for (Document doc : FNClient.toListBounded(dSet, Document.class, pageSize, remaining)) {
+                    String name = mapper.safeString(doc.get_Name(), "");
+                    if (name.isBlank()) {
+                        continue;
+                    }
+                    DavPath docPath = collectionPath.resolve(name);
+                    DavDocument mapped = mapper.toDocument(docPath, name, doc);
+                    fnClient.putCachedNode(principal, docPath, mapped);
+                    children.add(mapped);
+                }
+            }
+
+            children.sort(Comparator.comparing(DavNode::path));
+            return children;
+        });
+    }
+
+    /**
+     * Builds an injection-safe FileNet P8 {@code SearchSQL} for direct child folders matching an
+     * OData {@link ChildQueryHint}.
+     */
+    public static SearchSQL buildPushdownFolderSql(String fnFolderPath, ChildQueryHint hint, int maxRecords) {
+        List<String> where = new ArrayList<>();
+        where.add("This INFOLDER '" + escapeSqlString(fnFolderPath) + "'");
+        appendLikeAndDatePredicates(where, "FolderName", hint);
+        SearchSQL sql = new SearchSQL();
+        sql.setSelectList("Id, FolderName, PathName, DateLastModified");
+        sql.setFromClauseInitialValue("Folder", null, true);
+        sql.setWhereClause(String.join(" AND ", where));
+        sql.setMaxRecords(Math.max(1, maxRecords));
+        return sql;
+    }
+
+    /**
+     * Builds an injection-safe FileNet P8 {@code SearchSQL} for direct child documents matching an
+     * OData {@link ChildQueryHint}.
+     */
+    public static SearchSQL buildPushdownDocumentSql(String fnFolderPath, ChildQueryHint hint, int maxRecords) {
+        List<String> where = new ArrayList<>();
+        where.add("IsCurrentVersion = TRUE");
+        where.add("This INFOLDER '" + escapeSqlString(fnFolderPath) + "'");
+        appendLikeAndDatePredicates(where, "DocumentTitle", hint);
+        SearchSQL sql = new SearchSQL();
+        sql.setSelectList("Id, DocumentTitle, Name, MimeType, ContentSize, DateLastModified, MajorVersionNumber, MinorVersionNumber, FoldersFiledIn");
+        sql.setFromClauseInitialValue("Document", null, true);
+        sql.setWhereClause(String.join(" AND ", where));
+        sql.setMaxRecords(Math.max(1, maxRecords));
+        return sql;
+    }
+
+    private static void appendLikeAndDatePredicates(List<String> where, String nameColumn, ChildQueryHint hint) {
+        if (hint.namePrefix() != null) {
+            String safe = FileNetSearchAdapter.sanitizeLikeLiteral(hint.namePrefix());
+            if (!safe.isEmpty()) {
+                where.add(nameColumn + " LIKE '" + safe + "%'");
+            }
+        }
+        if (hint.nameContains() != null) {
+            String safe = FileNetSearchAdapter.sanitizeLikeLiteral(hint.nameContains());
+            if (!safe.isEmpty()) {
+                where.add(nameColumn + " LIKE '%" + safe + "%'");
+            }
+        }
+        if (hint.modifiedAfter() != null) {
+            String iso = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'")
+                    .withZone(ZoneOffset.UTC)
+                    .format(hint.modifiedAfter());
+            where.add("DateLastModified >= " + iso);
+        }
+    }
+
+    private static String escapeSqlString(String raw) {
+        return raw == null ? "/" : raw.replace("'", "''");
     }
 
     @Override

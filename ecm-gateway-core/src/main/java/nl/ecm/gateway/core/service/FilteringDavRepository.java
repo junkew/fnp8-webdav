@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import nl.ecm.gateway.core.convention.OfficeTempFileClassifier;
 import nl.ecm.gateway.core.convention.ShortLivedPathAliasCache;
 import nl.ecm.gateway.core.convention.WindowsNameValidator;
+import nl.ecm.gateway.core.domain.ChildQueryHint;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
 import nl.ecm.gateway.core.domain.DavDocument;
@@ -313,6 +314,31 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
                 rebased.add(withAliasPath(child, collectionPath.resolve(child.path().name())));
             }
             return List.copyOf(rebased);
+        }
+        return List.copyOf(visible);
+    }
+
+    @Override
+    public List<DavNode> queryChildren(
+            GatewayPrincipal principal,
+            DavPath collectionPath,
+            ChildQueryHint hint
+    ) {
+        if (hint == null || !hint.hasServerSideFilter()) {
+            return listChildren(principal, collectionPath);
+        }
+        DavPath effectivePath = resolveAlias(collectionPath).orElse(collectionPath);
+        if (!isPathVisible(principal, effectivePath)) {
+            throw DavException.notFound("Collection not found: " + collectionPath);
+        }
+        List<DavNode> raw = delegate.queryChildren(principal, effectivePath, hint);
+        List<DavNode> visible = new ArrayList<>(raw.size());
+        for (DavNode enriched : overlaySupport.mergeOverlays(raw)) {
+            if (isNodeVisible(principal, enriched)) {
+                visible.add(effectivePath.equals(collectionPath)
+                        ? enriched
+                        : withAliasPath(enriched, collectionPath.resolve(enriched.path().name())));
+            }
         }
         return List.copyOf(visible);
     }

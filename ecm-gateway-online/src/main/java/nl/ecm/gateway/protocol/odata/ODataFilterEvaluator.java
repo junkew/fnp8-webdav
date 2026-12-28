@@ -8,6 +8,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
+import nl.ecm.gateway.core.domain.ChildQueryHint;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavNode;
@@ -46,6 +47,121 @@ public final class ODataFilterEvaluator {
             throw DavException.badRequest("Unexpected token in $filter: " + parser.peek().value());
         }
         return expr;
+    }
+
+    /**
+     * Extracts safe, server-side push-down hints ({@code startswith(name,'...')},
+     * {@code contains(name,'...')}, {@code substringof('...',name)},
+     * {@code lastModifiedDateTime ge/gt '...'}, {@code file ne null}, {@code folder ne null})
+     * from simple top-level AND-only OData {@code $filter} clauses for FileNet P8 {@code SearchSQL}.
+     *
+     * <p>Conservative by design: if the filter contains {@code or} or {@code not}, returns a
+     * non-restrictive hint so in-process evaluation never drops valid results.
+     */
+    public static ChildQueryHint extractPushdownHint(
+            String rawFilter,
+            boolean defaultIncludeFolders,
+            boolean defaultIncludeDocuments,
+            int maxItems
+    ) {
+        if (rawFilter == null || rawFilter.isBlank()) {
+            if (defaultIncludeFolders && defaultIncludeDocuments) {
+                return ChildQueryHint.NONE;
+            }
+            return new ChildQueryHint(null, null, null, defaultIncludeFolders, defaultIncludeDocuments, maxItems);
+        }
+        List<Token> tokens = tokenize(rawFilter);
+        // Never push down when 'or' or 'not' is present (would risk dropping valid matches)
+        for (Token t : tokens) {
+            if (t.type() == TokenType.IDENT
+                    && ("or".equalsIgnoreCase(t.value()) || "not".equalsIgnoreCase(t.value()))) {
+                return new ChildQueryHint(null, null, null, defaultIncludeFolders, defaultIncludeDocuments, maxItems);
+            }
+        }
+
+        String prefix = null;
+        String contains = null;
+        Instant modifiedAfter = null;
+        boolean includeFolders = defaultIncludeFolders;
+        boolean includeDocuments = defaultIncludeDocuments;
+
+        for (int i = 0; i < tokens.size(); i++) {
+            Token cur = tokens.get(i);
+            if (cur.type() != TokenType.IDENT) {
+                continue;
+            }
+            String ident = cur.value().toLowerCase(Locale.ROOT);
+            // startswith(name,'foo') or contains(name,'foo')
+            if (("startswith".equals(ident) || "contains".equals(ident))
+                    && i + 5 < tokens.size()
+                    && tokens.get(i + 1).type() == TokenType.LPAREN
+                    && tokens.get(i + 2).type() == TokenType.IDENT
+                    && isNameField(tokens.get(i + 2).value())
+                    && tokens.get(i + 3).type() == TokenType.COMMA
+                    && tokens.get(i + 4).type() == TokenType.STRING
+                    && tokens.get(i + 5).type() == TokenType.RPAREN) {
+                if ("startswith".equals(ident)) {
+                    prefix = tokens.get(i + 4).value();
+                } else {
+                    contains = tokens.get(i + 4).value();
+                }
+            }
+            // SharePoint v3 substringof('foo', Name)
+            if ("substringof".equals(ident)
+                    && i + 5 < tokens.size()
+                    && tokens.get(i + 1).type() == TokenType.LPAREN
+                    && tokens.get(i + 2).type() == TokenType.STRING
+                    && tokens.get(i + 3).type() == TokenType.COMMA
+                    && tokens.get(i + 4).type() == TokenType.IDENT
+                    && isNameField(tokens.get(i + 4).value())
+                    && tokens.get(i + 5).type() == TokenType.RPAREN) {
+                contains = tokens.get(i + 2).value();
+            }
+            // file ne null / folder ne null
+            if ("file".equals(ident) && i + 2 < tokens.size()
+                    && tokens.get(i + 1).type() == TokenType.IDENT
+                    && tokens.get(i + 2).type() == TokenType.IDENT
+                    && "null".equalsIgnoreCase(tokens.get(i + 2).value())) {
+                if ("ne".equalsIgnoreCase(tokens.get(i + 1).value())) {
+                    includeFolders = false;
+                } else if ("eq".equalsIgnoreCase(tokens.get(i + 1).value())) {
+                    includeDocuments = false;
+                }
+            }
+            if ("folder".equals(ident) && i + 2 < tokens.size()
+                    && tokens.get(i + 1).type() == TokenType.IDENT
+                    && tokens.get(i + 2).type() == TokenType.IDENT
+                    && "null".equalsIgnoreCase(tokens.get(i + 2).value())) {
+                if ("ne".equalsIgnoreCase(tokens.get(i + 1).value())) {
+                    includeDocuments = false;
+                } else if ("eq".equalsIgnoreCase(tokens.get(i + 1).value())) {
+                    includeFolders = false;
+                }
+            }
+            // lastModifiedDateTime ge/gt 2026-01-01T00:00:00Z
+            if (("lastmodifieddatetime".equals(ident) || "timelastmodified".equals(ident) || "modified".equals(ident))
+                    && i + 2 < tokens.size()
+                    && tokens.get(i + 1).type() == TokenType.IDENT
+                    && ("ge".equalsIgnoreCase(tokens.get(i + 1).value()) || "gt".equalsIgnoreCase(tokens.get(i + 1).value()))) {
+                int valIdx = i + 2;
+                if (tokens.get(valIdx).type() == TokenType.IDENT
+                        && ("datetime".equalsIgnoreCase(tokens.get(valIdx).value())
+                                || "datetimeoffset".equalsIgnoreCase(tokens.get(valIdx).value()))
+                        && valIdx + 1 < tokens.size()) {
+                    valIdx++;
+                }
+                Instant parsed = toInstant(tokens.get(valIdx).value());
+                if (parsed != null) {
+                    modifiedAfter = parsed;
+                }
+            }
+        }
+        return new ChildQueryHint(prefix, contains, modifiedAfter, includeFolders, includeDocuments, maxItems);
+    }
+
+    private static boolean isNameField(String field) {
+        String f = field.trim().toLowerCase(Locale.ROOT);
+        return "name".equals(f) || "displayname".equals(f) || "fileleafref".equals(f) || "title".equals(f);
     }
 
     private enum TokenType {
@@ -344,11 +460,12 @@ public final class ODataFilterEvaluator {
         }
         return switch (f) {
             case "id", "uniqueid" -> node.id();
-            case "name", "displayname" -> node.displayName();
-            case "path", "serverrelativeurl" -> node.path().value();
+            case "name", "displayname", "fileleafref", "title" -> node.displayName();
+            case "path", "serverrelativeurl", "fileref" -> node.path().value();
+            case "fsobjtype" -> node.isCollection() ? 1.0d : 0.0d;
             case "size", "length", "contentlength" -> node instanceof DavDocument d ? (double) d.contentLength() : 0.0d;
-            case "createddatetime", "timecreated", "createdat" -> node.createdAt();
-            case "lastmodifieddatetime", "timelastmodified", "lastmodifiedat" -> node.lastModifiedAt();
+            case "createddatetime", "timecreated", "createdat", "created" -> node.createdAt();
+            case "lastmodifieddatetime", "timelastmodified", "lastmodifiedat", "modified" -> node.lastModifiedAt();
             case "mimetype", "file/mimetype", "contenttype" -> node instanceof DavDocument d ? d.contentType() : null;
             case "file" -> node.isCollection() ? null : Boolean.TRUE;
             case "folder" -> node.isCollection() ? Boolean.TRUE : null;

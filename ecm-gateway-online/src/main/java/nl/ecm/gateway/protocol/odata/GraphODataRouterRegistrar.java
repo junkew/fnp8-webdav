@@ -34,18 +34,21 @@ public class GraphODataRouterRegistrar {
     private final RepositoryRegistry repositoryRegistry;
     private final ODataRequestDispatcher dispatcher;
     private final GraphDriveApiHandler driveApi;
+    private final GraphBatchHandler batchHandler;
 
     @Inject
     public GraphODataRouterRegistrar(
             GatewayConfig config,
             RepositoryRegistry repositoryRegistry,
             ODataRequestDispatcher dispatcher,
-            GraphDriveApiHandler driveApi
+            GraphDriveApiHandler driveApi,
+            GraphBatchHandler batchHandler
     ) {
         this.config = config;
         this.repositoryRegistry = repositoryRegistry;
         this.dispatcher = dispatcher;
         this.driveApi = driveApi;
+        this.batchHandler = batchHandler;
     }
 
     void registerRoutes(@Observes Router router) {
@@ -59,6 +62,9 @@ public class GraphODataRouterRegistrar {
                 .putHeader("Content-Type", "application/xml; charset=utf-8")
                 .putHeader("OData-Version", "4.0")
                 .end(GraphDriveItemMapper.buildCsdlMetadataXml()));
+
+        router.post(GRAPH_PREFIX + "/$batch").order(10).handler(ctx ->
+                dispatcher.runAuthWithJson(ctx, batchHandler::handleBatch, GraphODataRouterRegistrar::sendError));
 
         router.get(GRAPH_PREFIX + "/drives").order(10).handler(ctx ->
                 dispatcher.runAuth(ctx, driveApi::listDrives, GraphODataRouterRegistrar::sendError));

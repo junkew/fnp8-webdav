@@ -179,6 +179,16 @@ public class SharePointCompatRouterRegistrar {
             return;
         }
 
+        // /_api/web/Lists and /_api/web/Lists/GetByTitle('Documents')[/Items|/RootFolder...]
+        if ("lists".equals(lower) && "GET".equals(method)) {
+            spApi.listDocumentLibraries(ctx, principal, sitePrefix);
+            return;
+        }
+        if (lower.startsWith("lists/getbytitle(")) {
+            handleListRoute(ctx, principal, webTail.substring("lists/".length()), sitePrefix, method, body);
+            return;
+        }
+
         SelectorAndAction split = splitSelectorAndAction(webTail);
         String selectorLower = split.selector().toLowerCase(Locale.ROOT);
         String action = split.action();
@@ -333,6 +343,68 @@ public class SharePointCompatRouterRegistrar {
             return;
         }
         throw DavException.notFound("Unsupported SharePoint file action: " + action);
+    }
+
+    private void handleListRoute(
+            RoutingContext ctx,
+            GatewayPrincipal principal,
+            String listTail,
+            String sitePrefix,
+            String method,
+            JsonObject body
+    ) {
+        SelectorAndAction split = splitSelectorAndAction(listTail);
+        Map<String, String> args = SharePointCompatHandler.parseSpFunctionArgs(extractParenContent(split.selector()));
+        String title = firstNonBlank(args.get("title"), args.get("_0"));
+        if (title == null || title.isBlank()) {
+            throw DavException.badRequest("Missing list title in GetByTitle(...)");
+        }
+        String action = split.action();
+        String actionLower = action.toLowerCase(Locale.ROOT);
+
+        if (action.isEmpty() && "GET".equals(method)) {
+            spApi.getDocumentLibrary(ctx, principal, title, sitePrefix);
+            return;
+        }
+        if ("items".equals(actionLower) && "GET".equals(method)) {
+            spApi.listLibraryItems(ctx, principal, title, sitePrefix);
+            return;
+        }
+        if (actionLower.startsWith("items(")) {
+            Map<String, String> itemArgs = SharePointCompatHandler.parseSpFunctionArgs(extractParenContent(action));
+            String itemId = firstNonBlank(itemArgs.get("id"), itemArgs.get("_0"));
+            if (itemId == null || itemId.isBlank()) {
+                throw DavException.badRequest("Missing item identifier in Items(...)");
+            }
+            if ("GET".equals(method)) {
+                spApi.getLibraryItemById(ctx, principal, title, itemId, sitePrefix);
+                return;
+            }
+            DavNode node = repositoryRegistry.active().findById(principal, itemId)
+                    .orElseThrow(() -> DavException.notFound("List item not found: " + itemId));
+            if ("POST".equals(method) || "PATCH".equals(method) || "MERGE".equals(method)) {
+                spApi.updateListItemAllFields(ctx, principal, node, body);
+                return;
+            }
+            if ("DELETE".equals(method)) {
+                spApi.deleteNode(ctx, principal, node);
+                return;
+            }
+        }
+        if ("rootfolder".equals(actionLower) || actionLower.startsWith("rootfolder/")) {
+            FilteringDavRepository repo = repositoryRegistry.active();
+            SharePointCompatHandler.ResolvedList list = spApi.resolveListByTitle(title, repo, principal);
+            DavNode rootNode = repo.find(principal, list.rootPath())
+                    .orElseThrow(() -> DavException.notFound("Library root folder not found: " + list.rootPath()));
+            if ("rootfolder".equals(actionLower) && "GET".equals(method)) {
+                spApi.getFolder(ctx, principal, rootNode, sitePrefix);
+                return;
+            }
+            String subAction = action.substring("rootfolder/".length());
+            dispatchFolderAction(ctx, principal, rootNode, subAction, subAction.toLowerCase(Locale.ROOT), sitePrefix, method, body);
+            return;
+        }
+        throw DavException.notFound("Unsupported SharePoint list action: " + action);
     }
 
     private DavNode resolveTargetNode(GatewayPrincipal principal, String selector, String sitePrefix) {

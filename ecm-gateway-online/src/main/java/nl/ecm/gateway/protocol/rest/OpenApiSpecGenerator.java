@@ -79,7 +79,36 @@ public final class OpenApiSpecGenerator {
                 .put("/api/v1/subscriptions", new JsonObject()
                         .put("get", singleOp("List caller's notification subscriptions", "UserState", "GenericObject", null))
                         .put("post", singleOp("Subscribe to node events", "UserState", "OkResponse", "UserSubscriptionRequest"))
-                        .put("delete", singleOp("Unsubscribe from node events", "UserState", "OkResponse", null)));
+                        .put("delete", singleOp("Unsubscribe from node events", "UserState", "OkResponse", null)))
+
+                // OASIS OData v4 / Microsoft Graph Files & Folders
+                .put("/graph/v1.0/$metadata", op("get", "OASIS OData v4 CSDL XML metadata document", "ODataGraph", "GenericObject", null))
+                .put("/graph/v1.0/$batch", op("post", "Execute up to 20 Graph OData JSON batch requests (supports dependsOn)", "ODataGraph", "GenericObject", "ODataBatchRequest"))
+                .put("/graph/v1.0/drives", op("get", "List available ECM drives (default ObjectStore & DepartmentScopes)", "ODataGraph", "GenericObject", null))
+                .put("/graph/v1.0/drives/{driveId}/root/children", new JsonObject()
+                        .put("get", singleOp("List drive root children with OData v4 $filter/$orderby/$select/$top/$count", "ODataGraph", "GenericObject", null))
+                        .put("post", singleOp("Create folder or item in drive root (supports conflictBehavior)", "ODataGraph", "GenericObject", "GenericObject")))
+                .put("/graph/v1.0/drives/{driveId}/items/{itemId}", new JsonObject()
+                        .put("get", singleOp("Get driveItem by stable FileNet GUID (supports $expand=listItem,versions,permissions,children)", "ODataGraph", "GenericObject", null))
+                        .put("patch", singleOp("Rename or move driveItem (supports If-Match ETag concurrency)", "ODataGraph", "GenericObject", "GenericObject"))
+                        .put("delete", singleOp("Delete driveItem (enforces WebDAV/WOPI locks & If-Match)", "ODataGraph", "OkResponse", null)))
+                .put("/graph/v1.0/drives/{driveId}/items/{itemId}/content", new JsonObject()
+                        .put("get", singleOp("Stream/download driveItem binary content (enforces DLP & rate limits)", "ODataGraph", "BinaryStream", null))
+                        .put("put", singleOp("Stream/upload driveItem binary content", "ODataGraph", "GenericObject", "BinaryStream")))
+                .put("/graph/v1.0/drives/{driveId}/root/delta", op("get", "Incremental OData delta sync with @odata.deltaLink token", "ODataGraph", "GenericObject", null))
+                .put("/graph/v1.0/uploadSessions/{sessionId}", new JsonObject()
+                        .put("get", singleOp("Inspect resumable upload session progress", "ODataGraph", "GenericObject", null))
+                        .put("put", singleOp("Upload Content-Range chunk (stateless multi-pod PostgreSQL when active)", "ODataGraph", "GenericObject", "BinaryStream"))
+                        .put("delete", singleOp("Cancel resumable upload session", "ODataGraph", "OkResponse", null)))
+
+                // SharePoint 2013/2016 On-Premise & SharePoint Online Compatibility Facade
+                .put("/_api/contextinfo", op("post", "SharePoint 2013/2016 FormDigestValue context bootstrap", "SharePointCompat", "GenericObject", null))
+                .put("/_api/web", op("get", "SharePoint Web metadata (OData v3 Verbose & v4)", "SharePointCompat", "GenericObject", null))
+                .put("/_api/web/Folders", new JsonObject()
+                        .put("get", singleOp("List root folders (SharePoint OData v3/v4)", "SharePointCompat", "GenericObject", null))
+                        .put("post", singleOp("Create folder by ServerRelativeUrl", "SharePointCompat", "GenericObject", "GenericObject")))
+                .put("/_api/web/Lists", op("get", "List SharePoint Document Libraries mapped to ECM root & DepartmentScopes", "SharePointCompat", "GenericObject", null))
+                .put("/_api/web/Lists/GetByTitle('{title}')/Items", op("get", "Query Document Library list items with $filter/$expand=File,Folder", "SharePointCompat", "GenericObject", null));
 
         String backend = config != null ? config.backend() : "unknown";
         String stateBackend = (config != null && config.state() != null) ? config.state().backend() : "unknown";
@@ -117,6 +146,7 @@ public final class OpenApiSpecGenerator {
                         prop("code", "string")))
                 .put("OkResponse", objSchema(prop("ok", "boolean")))
                 .put("GenericObject", new JsonObject().put("type", "object").put("additionalProperties", true))
+                .put("ODataBatchRequest", objSchema(prop("requests", "array")))
                 .put("BinaryStream", new JsonObject().put("type", "string").put("format", "binary"))
                 .put("GatewayInfo", objSchema(
                         prop("service", "string"),

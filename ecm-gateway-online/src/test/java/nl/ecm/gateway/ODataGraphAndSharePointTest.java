@@ -13,8 +13,11 @@ import io.quarkus.test.junit.QuarkusTest;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Inject;
+import nl.ecm.gateway.backend.filenet.FileNetDavRepository;
 import nl.ecm.gateway.backend.memory.InMemoryDavRepository;
+import nl.ecm.gateway.core.domain.ChildQueryHint;
 import nl.ecm.gateway.core.lock.InMemoryLockManager;
+import nl.ecm.gateway.protocol.odata.ODataFilterEvaluator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -324,6 +327,115 @@ class ODataGraphAndSharePointTest {
         // 8. SharePoint 2013 X-HTTP-Method: DELETE
         assertEquals(200, send("POST", "/_api/web/GetFileByServerRelativeUrl('/SP2013/kopie.txt')",
                 "", Map.of("X-HTTP-Method", "DELETE")).statusCode());
+    }
+
+    @Test
+    void graphBatchAndSharePointListsAndFileNetFilterPushdownAndOpenApiWork() throws Exception {
+        // 1. OData JSON $batch with dependsOn success + 424 Failed Dependency on failed prerequisite
+        JsonObject batchPayload = new JsonObject().put("requests", new JsonArray()
+                .add(new JsonObject()
+                        .put("id", "1")
+                        .put("method", "POST")
+                        .put("url", "/drives/default/root/children")
+                        .put("body", new JsonObject().put("name", "BatchMap").put("folder", new JsonObject())))
+                .add(new JsonObject()
+                        .put("id", "2")
+                        .put("dependsOn", new JsonArray().add("1"))
+                        .put("method", "GET")
+                        .put("url", "/drives/default/root:/BatchMap:"))
+                .add(new JsonObject()
+                        .put("id", "3")
+                        .put("method", "GET")
+                        .put("url", "/drives/default/root:/BestaatNiet:"))
+                .add(new JsonObject()
+                        .put("id", "4")
+                        .put("dependsOn", new JsonArray().add("3"))
+                        .put("method", "GET")
+                        .put("url", "/drives/default/drives")));
+
+        HttpResponse<String> batchRes = send("POST", "/graph/v1.0/$batch", batchPayload.encode(),
+                Map.of("Content-Type", "application/json"));
+        assertEquals(200, batchRes.statusCode());
+        JsonArray responses = new JsonObject(batchRes.body()).getJsonArray("responses");
+        assertEquals(4, responses.size());
+        assertEquals(201, responses.getJsonObject(0).getInteger("status"));
+        assertEquals(200, responses.getJsonObject(1).getInteger("status"));
+        assertEquals("BatchMap", responses.getJsonObject(1).getJsonObject("body").getString("name"));
+        assertEquals(404, responses.getJsonObject(2).getInteger("status"));
+        assertEquals(424, responses.getJsonObject(3).getInteger("status"));
+
+        // Batch > 20 requests rejected with 400
+        JsonArray tooMany = new JsonArray();
+        for (int i = 0; i < 21; i++) {
+            tooMany.add(new JsonObject().put("id", String.valueOf(i)).put("method", "GET").put("url", "/drives"));
+        }
+        assertEquals(400, send("POST", "/graph/v1.0/$batch",
+                new JsonObject().put("requests", tooMany).encode(),
+                Map.of("Content-Type", "application/json")).statusCode());
+
+        // 2. SharePoint Lists & Lists/GetByTitle('Documents')/Items + RootFolder + MERGE + DELETE
+        assertEquals(201, send("PUT", "/BatchMap/besluit-2026.pdf", "BESLUIT-PDF", Map.of()).statusCode());
+        HttpResponse<String> listsRes = send("GET", "/_api/web/Lists", null,
+                Map.of("Accept", "application/json;odata=verbose"));
+        assertEquals(200, listsRes.statusCode());
+        assertFalse(new JsonObject(listsRes.body()).getJsonObject("d").getJsonArray("results").isEmpty());
+
+        HttpResponse<String> libMeta = send("GET", "/_api/web/Lists/GetByTitle('Documents')", null,
+                Map.of("Accept", "application/json"));
+        assertEquals(200, libMeta.statusCode());
+        assertEquals(101, new JsonObject(libMeta.body()).getInteger("BaseTemplate"));
+
+        String listFilter = URLEncoder.encode("FSObjType eq 0 and substringof('besluit',FileLeafRef)", StandardCharsets.UTF_8);
+        HttpResponse<String> libItems = send("GET",
+                "/_api/web/Lists/GetByTitle('Documents')/Items?$filter=" + listFilter + "&$expand=File",
+                null, Map.of("Accept", "application/json"));
+        assertEquals(200, libItems.statusCode());
+        JsonArray itemArr = new JsonObject(libItems.body()).getJsonArray("value");
+        assertEquals(1, itemArr.size());
+        JsonObject spItem = itemArr.getJsonObject(0);
+        String itemId = spItem.getString("UniqueId");
+        assertEquals("besluit-2026.pdf", spItem.getString("FileLeafRef"));
+        assertNotNull(spItem.getJsonObject("File"));
+
+        assertEquals(204, send("POST", "/_api/web/Lists/GetByTitle('Documents')/Items('" + itemId + "')",
+                new JsonObject().put("ZaakNummer", "Z-LIST-99").encode(),
+                Map.of("Content-Type", "application/json", "X-HTTP-Method", "MERGE")).statusCode());
+        HttpResponse<String> itemById = send("GET",
+                "/_api/web/Lists/GetByTitle('Documents')/Items('" + itemId + "')",
+                null, Map.of("Accept", "application/json"));
+        assertEquals(200, itemById.statusCode());
+        assertEquals("Z-LIST-99", new JsonObject(itemById.body()).getString("ZaakNummer"));
+
+        HttpResponse<String> rootFolders = send("GET",
+                "/_api/web/Lists/GetByTitle('Documents')/RootFolder/Folders",
+                null, Map.of("Accept", "application/json"));
+        assertEquals(200, rootFolders.statusCode());
+        assertEquals(1, new JsonObject(rootFolders.body()).getJsonArray("value").size());
+
+        // 3. Push-down $filter extraction & FileNet SearchSQL generation (SQL-injection safe)
+        ChildQueryHint hint = ODataFilterEvaluator.extractPushdownHint(
+                "startswith(name,'O''Brien%_*') and file ne null and lastModifiedDateTime ge 2026-01-01T00:00:00Z",
+                true, true, 100);
+        assertFalse(hint.includeFolders());
+        assertTrue(hint.includeDocuments());
+        String docSql = FileNetDavRepository.buildPushdownDocumentSql("/Dossiers", hint, 100).toString();
+        assertTrue(docSql.contains("This INFOLDER '/Dossiers'"));
+        assertTrue(docSql.contains("DocumentTitle LIKE 'O''Brien%'"));
+        assertTrue(docSql.contains("DateLastModified >= 20260101T000000Z"));
+
+        // Conservative: OR filter never pushes down name prefix
+        ChildQueryHint orHint = ODataFilterEvaluator.extractPushdownHint(
+                "startswith(name,'A') or startswith(name,'B')", true, true, 100);
+        assertEquals(null, orHint.namePrefix());
+
+        // 4. OpenAPI 3.1.0 documents Graph $batch, $metadata, and SharePoint Lists + V8 Flyway migration exists
+        HttpResponse<String> specRes = send("GET", "/api/v1/openapi.json", null, Map.of());
+        assertEquals(200, specRes.statusCode());
+        JsonObject paths = new JsonObject(specRes.body()).getJsonObject("paths");
+        assertTrue(paths.containsKey("/graph/v1.0/$batch"));
+        assertTrue(paths.containsKey("/graph/v1.0/$metadata"));
+        assertTrue(paths.containsKey("/_api/web/Lists"));
+        assertNotNull(getClass().getClassLoader().getResource("db/migration/V8__upload_sessions.sql"));
     }
 
     private HttpResponse<String> send(String method, String path, String body, Map<String, String> headers) throws Exception {

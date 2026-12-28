@@ -158,8 +158,13 @@ public class GraphDriveApiHandler {
             return;
         }
 
+        List<DavNode> rawChildren = repo.queryChildren(
+                principal,
+                folder.path(),
+                ODataFilterEvaluator.extractPushdownHint(opts.filter(), true, true, 5_000)
+        );
         List<DavNode> visible = new ArrayList<>();
-        for (DavNode child : repo.listChildren(principal, folder.path())) {
+        for (DavNode child : rawChildren) {
             EffectivePermissions childPerms = permissionEvaluator.evaluate(principal, child.path());
             if (!isAllowed(childPerms, EcmCapability.NODE_VIEW_META, child.isCollection())) {
                 continue;
@@ -667,7 +672,7 @@ public class GraphDriveApiHandler {
 
         boolean existed = repo.find(principal, finalPath).isPresent();
         DavDocument saved;
-        try (InputStream in = Files.newInputStream(session.tempFile())) {
+        try (InputStream in = uploadSessions.openAssembledContent(session)) {
             saved = repo.putDocument(principal, finalPath, in, res.totalBytes(), session.contentType(), null);
         } finally {
             uploadSessions.complete(sessionId);

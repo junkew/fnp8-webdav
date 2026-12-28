@@ -38,6 +38,8 @@ import nl.ecm.gateway.core.rbac.EffectivePermissionEvaluator;
 import nl.ecm.gateway.core.rbac.EffectivePermissions;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
+import nl.ecm.gateway.core.state.AppStateStoreRegistry;
+import nl.ecm.gateway.core.state.DepartmentScope;
 
 /**
  * SharePoint 2013/2016 On-Premise &amp; SharePoint Online legacy REST compatibility facade
@@ -56,6 +58,7 @@ public class SharePointCompatHandler {
 
     private final GatewayConfig config;
     private final RepositoryRegistry repositoryRegistry;
+    private final AppStateStoreRegistry stateRegistry;
     private final EffectivePermissionEvaluator permissionEvaluator;
     private final LockManager lockManager;
     private final ODataRequestDispatcher dispatcher;
@@ -64,12 +67,14 @@ public class SharePointCompatHandler {
     public SharePointCompatHandler(
             GatewayConfig config,
             RepositoryRegistry repositoryRegistry,
+            AppStateStoreRegistry stateRegistry,
             EffectivePermissionEvaluator permissionEvaluator,
             LockManager lockManager,
             ODataRequestDispatcher dispatcher
     ) {
         this.config = config;
         this.repositoryRegistry = repositoryRegistry;
+        this.stateRegistry = stateRegistry;
         this.permissionEvaluator = permissionEvaluator;
         this.lockManager = lockManager;
         this.dispatcher = dispatcher;
@@ -103,6 +108,136 @@ public class SharePointCompatHandler {
         sendEntity(ctx, 200, baseUrl, "SP.Web", web, sitePrefix + "/_api/web");
     }
 
+    public record ResolvedList(String id, String title, DavPath rootPath) {
+    }
+
+    public ResolvedList resolveListByTitle(String rawTitle, FilteringDavRepository repo, GatewayPrincipal principal) {
+        String title = rawTitle == null ? "" : rawTitle.trim();
+        String defaultTitle = config.odata().defaultDriveName();
+        if (title.equalsIgnoreCase(defaultTitle)
+                || "Documents".equalsIgnoreCase(title)
+                || "Shared Documents".equalsIgnoreCase(title)
+                || "Gedeelde documenten".equalsIgnoreCase(title)) {
+            return new ResolvedList(config.odata().defaultDriveId(), defaultTitle, DavPath.ROOT);
+        }
+        for (DepartmentScope scope : stateRegistry.active().listDepartmentScopes()) {
+            if (scope.label().equalsIgnoreCase(title) || scope.scopeId().equalsIgnoreCase(title)) {
+                DavPath root = DavPath.of(scope.rootPath());
+                if (repo.find(principal, root).isPresent()) {
+                    return new ResolvedList(scope.scopeId(), scope.label(), root);
+                }
+            }
+        }
+        throw DavException.notFound("SharePoint list/document library not found: " + rawTitle);
+    }
+
+    public void listDocumentLibraries(RoutingContext ctx, GatewayPrincipal principal, String sitePrefix) {
+        FilteringDavRepository repo = repositoryRegistry.active();
+        String baseUrl = resolveBaseUrl(ctx);
+        List<JsonObject> out = new ArrayList<>();
+        out.add(toSpList(baseUrl, sitePrefix, config.odata().defaultDriveId(), config.odata().defaultDriveName(), DavPath.ROOT));
+        for (DepartmentScope scope : stateRegistry.active().listDepartmentScopes()) {
+            DavPath sp = DavPath.of(scope.rootPath());
+            if (!sp.isRoot() && repo.find(principal, sp).isPresent()) {
+                out.add(toSpList(baseUrl, sitePrefix, scope.scopeId(), scope.label(), sp));
+            }
+        }
+        sendCollection(ctx, 200, out);
+    }
+
+    public void getDocumentLibrary(RoutingContext ctx, GatewayPrincipal principal, String title, String sitePrefix) {
+        FilteringDavRepository repo = repositoryRegistry.active();
+        ResolvedList list = resolveListByTitle(title, repo, principal);
+        String baseUrl = resolveBaseUrl(ctx);
+        JsonObject spList = toSpList(baseUrl, sitePrefix, list.id(), list.title(), list.rootPath());
+        sendEntity(ctx, 200, baseUrl, "SP.List", spList,
+                sitePrefix + "/_api/web/Lists/GetByTitle('" + list.title() + "')");
+    }
+
+    public void listLibraryItems(RoutingContext ctx, GatewayPrincipal principal, String title, String sitePrefix) {
+        FilteringDavRepository repo = repositoryRegistry.active();
+        ResolvedList list = resolveListByTitle(title, repo, principal);
+        enforceRbac(permissionEvaluator.evaluate(principal, list.rootPath()), EcmCapability.NODE_VIEW_META, true);
+
+        ODataQueryOptions opts = ODataQueryOptions.fromRoutingContext(ctx, 100, config.odata().maxPageSize());
+        List<DavNode> all = repo.listModifiedSince(principal, list.rootPath(), null, 2_000);
+        List<DavNode> visible = new ArrayList<>();
+        for (DavNode n : all) {
+            if (n.path().equals(list.rootPath())) {
+                continue;
+            }
+            if (isAllowed(permissionEvaluator.evaluate(principal, n.path()), EcmCapability.NODE_VIEW_META, n.isCollection())) {
+                visible.add(n);
+            }
+        }
+        List<DavNode> filtered = opts.paginate(opts.filterAndSort(visible));
+        String baseUrl = resolveBaseUrl(ctx);
+        List<JsonObject> out = new ArrayList<>(filtered.size());
+        for (DavNode n : filtered) {
+            out.add(GraphDriveItemMapper.applySelect(toSpListItem(baseUrl, sitePrefix, list, n, opts), opts));
+        }
+        sendCollection(ctx, 200, out);
+    }
+
+    public void getLibraryItemById(
+            RoutingContext ctx,
+            GatewayPrincipal principal,
+            String title,
+            String itemId,
+            String sitePrefix
+    ) {
+        FilteringDavRepository repo = repositoryRegistry.active();
+        ResolvedList list = resolveListByTitle(title, repo, principal);
+        DavNode node = repo.findById(principal, itemId)
+                .orElseThrow(() -> DavException.notFound("List item not found: " + itemId));
+        if (!list.rootPath().isRoot() && !list.rootPath().isAncestorOf(node.path())) {
+            throw DavException.notFound("List item not in library '" + list.title() + "': " + itemId);
+        }
+        enforceRbac(permissionEvaluator.evaluate(principal, node.path()), EcmCapability.NODE_VIEW_META, node.isCollection());
+        ODataQueryOptions opts = ODataQueryOptions.fromRoutingContext(ctx, 100, config.odata().maxPageSize());
+        String baseUrl = resolveBaseUrl(ctx);
+        JsonObject item = GraphDriveItemMapper.applySelect(toSpListItem(baseUrl, sitePrefix, list, node, opts), opts);
+        sendEntity(ctx, 200, baseUrl, "SP.ListItem", item,
+                sitePrefix + "/_api/web/Lists/GetByTitle('" + list.title() + "')/Items('"
+                        + DavRepository.normalizeNodeId(node.id()) + "')");
+    }
+
+    private JsonObject toSpList(String baseUrl, String sitePrefix, String id, String title, DavPath rootPath) {
+        return new JsonObject()
+                .put("Id", id)
+                .put("Title", title)
+                .put("BaseTemplate", 101) // SharePoint Document Library
+                .put("BaseType", 1)
+                .put("RootFolder", new JsonObject().put("ServerRelativeUrl", rootPath.value()))
+                .put("Items", new JsonObject().put("__deferred", new JsonObject()
+                        .put("uri", baseUrl + sitePrefix + "/_api/web/Lists/GetByTitle('" + title + "')/Items")));
+    }
+
+    private JsonObject toSpListItem(
+            String baseUrl,
+            String sitePrefix,
+            ResolvedList list,
+            DavNode node,
+            ODataQueryOptions opts
+    ) {
+        String uid = DavRepository.normalizeNodeId(node.id());
+        JsonObject item = GraphDriveItemMapper.extractFields(node);
+        item.put("Id", uid)
+                .put("ID", uid)
+                .put("UniqueId", uid)
+                .put("FSObjType", node.isCollection() ? 1 : 0)
+                .put("Created", formatInstant(node.createdAt()))
+                .put("Modified", formatInstant(node.lastModifiedAt()))
+                .put("ParentListTitle", list.title());
+        if (opts != null && opts.hasExpand("file") && node instanceof DavDocument doc) {
+            item.put("File", toSpFile(baseUrl, sitePrefix, doc));
+        }
+        if (opts != null && opts.hasExpand("folder") && node.isCollection()) {
+            item.put("Folder", toSpFolder(baseUrl, sitePrefix, node));
+        }
+        return item;
+    }
+
     public void listFolders(RoutingContext ctx, GatewayPrincipal principal, DavPath folderPath, String sitePrefix) {
         FilteringDavRepository repo = repositoryRegistry.active();
         EffectivePermissions parentPerms = permissionEvaluator.evaluate(principal, folderPath);
@@ -110,7 +245,8 @@ public class SharePointCompatHandler {
 
         ODataQueryOptions opts = ODataQueryOptions.fromRoutingContext(ctx, 100, config.odata().maxPageSize());
         List<DavNode> folders = new ArrayList<>();
-        for (DavNode child : repo.listChildren(principal, folderPath)) {
+        for (DavNode child : repo.queryChildren(principal, folderPath,
+                ODataFilterEvaluator.extractPushdownHint(opts.filter(), true, false, 5_000))) {
             if (!child.isCollection()) {
                 continue;
             }
@@ -134,7 +270,8 @@ public class SharePointCompatHandler {
 
         ODataQueryOptions opts = ODataQueryOptions.fromRoutingContext(ctx, 100, config.odata().maxPageSize());
         List<DavNode> files = new ArrayList<>();
-        for (DavNode child : repo.listChildren(principal, folderPath)) {
+        for (DavNode child : repo.queryChildren(principal, folderPath,
+                ODataFilterEvaluator.extractPushdownHint(opts.filter(), false, true, 5_000))) {
             if (child.isCollection()) {
                 continue;
             }
