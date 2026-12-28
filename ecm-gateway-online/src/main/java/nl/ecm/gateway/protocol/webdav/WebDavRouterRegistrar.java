@@ -291,6 +291,9 @@ public class WebDavRouterRegistrar {
         String p = ctx.request().path();
         return p != null && ("/q".equals(p) || p.startsWith("/q/")
                 || "/wopi".equals(p) || p.startsWith("/wopi/")
-                || "/api".equals(p) || p.startsWith("/api/"));
+                || "/api".equals(p) || p.startsWith("/api/")
+                || "/graph".equals(p) || p.startsWith("/graph/")
+                || "/_api".equals(p) || p.startsWith("/_api/")
+                || (p.startsWith("/sites/") && p.contains("/_api")));
     }
 }

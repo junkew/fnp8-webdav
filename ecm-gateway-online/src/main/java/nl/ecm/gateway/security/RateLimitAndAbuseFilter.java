@@ -220,7 +220,6 @@ public class RateLimitAndAbuseFilter {
                 || p.startsWith("/api/v1/roles")
                 || p.startsWith("/api/v1/scopes")
                 || p.startsWith("/api/v1/directory/")
-                || p.startsWith("/api/v1/search/filenet/")
-                || p.startsWith("/api/v1/search/reindex");
+                || p.startsWith("/api/v1/search/filenet/");
     }
 }

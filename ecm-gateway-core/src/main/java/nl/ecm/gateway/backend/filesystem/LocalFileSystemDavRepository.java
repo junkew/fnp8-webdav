@@ -109,6 +109,18 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
     }
 
     @Override
+    public Optional<DavNode> findById(GatewayPrincipal principal, String id) {
+        String target = DavRepository.normalizeNodeId(id);
+        if (target.isEmpty()) {
+            return Optional.empty();
+        }
+        if ("root".equalsIgnoreCase(target)) {
+            return find(principal, DavPath.ROOT);
+        }
+        return DavRepository.super.findById(principal, target);
+    }
+
+    @Override
     public List<DavNode> listChildren(GatewayPrincipal principal, DavPath collectionPath) {
         Path dir = resolveFsPath(collectionPath);
         if (!Files.exists(dir)) {

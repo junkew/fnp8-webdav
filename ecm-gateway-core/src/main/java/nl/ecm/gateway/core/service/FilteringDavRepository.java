@@ -228,6 +228,36 @@ public final class FilteringDavRepository implements DavRepository, DavVersionRe
     }
 
     @Override
+    public Optional<DavNode> findById(GatewayPrincipal principal, String id) {
+        return delegate.findById(principal, id)
+                .filter(node -> isPathVisible(principal, node.path()))
+                .map(this::mergeOverlay)
+                .filter(node -> isNodeVisible(principal, node));
+    }
+
+    @Override
+    public List<DavNode> listModifiedSince(
+            GatewayPrincipal principal,
+            DavPath rootPath,
+            Instant since,
+            int maxItems
+    ) {
+        DavPath effectiveRoot = rootPath == null ? DavPath.ROOT : rootPath;
+        if (!isPathVisible(principal, effectiveRoot)) {
+            return List.of();
+        }
+        List<DavNode> raw = delegate.listModifiedSince(principal, effectiveRoot, since, maxItems);
+        List<DavNode> merged = overlaySupport.mergeOverlays(raw);
+        List<DavNode> visible = new ArrayList<>(merged.size());
+        for (DavNode node : merged) {
+            if (isPathVisible(principal, node.path()) && isNodeVisible(principal, node)) {
+                visible.add(node);
+            }
+        }
+        return List.copyOf(visible);
+    }
+
+    @Override
     public List<DavNode> listChildren(GatewayPrincipal principal, DavPath collectionPath) {
         Optional<DavPath> activeAlias = resolveAlias(collectionPath);
         Optional<DavPath> conventionFallback = activeAlias.isPresent()

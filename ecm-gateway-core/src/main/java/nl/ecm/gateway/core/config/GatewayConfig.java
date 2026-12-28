@@ -45,6 +45,8 @@ public interface GatewayConfig {
 
     ConcurrencyConfig concurrency();
 
+    ODataConfig odata();
+
     interface VersioningConfig {
         @WithDefault("MINOR_ON_PUT")
         VersioningPolicy policy();
@@ -377,6 +379,45 @@ public interface GatewayConfig {
          */
         @WithDefault("15")
         int shutdownDrainSeconds();
+    }
+
+    interface ODataConfig {
+        /**
+         * Enables the OASIS OData v4 &amp; Microsoft Graph Files/Folders API ({@code /graph/v1.0/*}).
+         */
+        @WithDefault("true")
+        boolean enabled();
+
+        /**
+         * Enables the SharePoint 2013/2016/Online legacy REST compatibility facade ({@code /_api/web/*}).
+         */
+        @WithDefault("true")
+        boolean sharepointCompatEnabled();
+
+        /**
+         * Default Microsoft Graph drive identifier (also accepts the active backend name or a configured
+         * {@code DepartmentScope} id).
+         */
+        @WithDefault("default")
+        String defaultDriveId();
+
+        /**
+         * Display name exposed for the default document library / drive.
+         */
+        @WithDefault("Documents")
+        String defaultDriveName();
+
+        /**
+         * Maximum items returned per OData v4 page ({@code $top} upper bound).
+         */
+        @WithDefault("200")
+        int maxPageSize();
+
+        /**
+         * Maximum total file size in bytes accepted by a resumable {@code createUploadSession}.
+         */
+        @WithDefault("536870912")
+        long maxUploadSessionBytes();
     }
 
     interface RbacConfig {

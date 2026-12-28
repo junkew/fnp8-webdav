@@ -100,6 +100,45 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
     }
 
     @Override
+    public Optional<DavNode> findById(GatewayPrincipal principal, String id) {
+        String target = DavRepository.normalizeNodeId(id);
+        if (target.isEmpty()) {
+            return Optional.empty();
+        }
+        if ("root".equalsIgnoreCase(target)) {
+            return find(principal, DavPath.ROOT);
+        }
+        for (Entry entry : entries.values()) {
+            if (DavRepository.normalizeNodeId(entry.id).equalsIgnoreCase(target)) {
+                return Optional.of(entry.toNode());
+            }
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public List<DavNode> listModifiedSince(
+            GatewayPrincipal principal,
+            DavPath rootPath,
+            Instant since,
+            int maxItems
+    ) {
+        DavPath scope = rootPath == null ? DavPath.ROOT : rootPath;
+        int cap = Math.max(1, Math.min(maxItems, 2_000));
+        List<DavNode> matched = new ArrayList<>();
+        for (Entry entry : entries.values()) {
+            if (!scope.isRoot() && !entry.path.equals(scope) && !scope.isAncestorOf(entry.path)) {
+                continue;
+            }
+            if (since == null || !entry.lastModifiedAt.isBefore(since)) {
+                matched.add(entry.toNode());
+            }
+        }
+        matched.sort(Comparator.comparing(DavNode::lastModifiedAt).thenComparing(DavNode::path));
+        return matched.size() > cap ? List.copyOf(matched.subList(0, cap)) : List.copyOf(matched);
+    }
+
+    @Override
     public List<DavNode> listChildren(GatewayPrincipal principal, DavPath collectionPath) {
         Entry parent = entries.get(collectionPath);
         if (parent == null) {
@@ -268,6 +307,10 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
     }
 
     private void copyLocked(DavPath source, DavPath destination, boolean overwrite) {
+        copyLocked(source, destination, overwrite, false);
+    }
+
+    private void copyLocked(DavPath source, DavPath destination, boolean overwrite, boolean preserveIdentity) {
         requireWritable();
         Entry src = entries.get(source);
         if (src == null) {
@@ -294,7 +337,7 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
 
         for (DavPath p : subtree) {
             DavPath mapped = remapPath(p, source, destination);
-            entries.put(mapped, entries.get(p).copyTo(mapped));
+            entries.put(mapped, entries.get(p).copyTo(mapped, preserveIdentity));
         }
     }
 
@@ -306,7 +349,7 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
             if (source.isRoot()) {
                 throw DavException.forbidden("Cannot move root collection");
             }
-            copyLocked(source, destination, overwrite);
+            copyLocked(source, destination, overwrite, true);
             deleteLocked(source);
         } finally {
             rwLock.writeLock().unlock();
@@ -634,15 +677,21 @@ public class InMemoryDavRepository implements DavRepository, DavVersionRepositor
             );
         }
 
-        Entry copyTo(DavPath targetPath) {
+        Entry copyTo(DavPath targetPath, boolean preserveIdentity) {
             Instant now = Instant.now();
-            Entry copy = new Entry("{" + UUID.randomUUID().toString().toUpperCase() + "}", targetPath, collection, now);
+            String targetId = preserveIdentity ? this.id : "{" + UUID.randomUUID().toString().toUpperCase() + "}";
+            Entry copy = new Entry(targetId, targetPath, collection, preserveIdentity ? this.createdAt : now);
+            copy.lastModifiedAt = now;
             copy.contentType = this.contentType;
             copy.bytes = this.bytes == null ? null : this.bytes.clone();
+            copy.reservationBytes = preserveIdentity && this.reservationBytes != null ? this.reservationBytes.clone() : null;
             copy.majorVersion = this.majorVersion;
             copy.minorVersion = this.minorVersion;
+            copy.checkedOut = preserveIdentity && this.checkedOut;
             copy.customProperties.putAll(this.customProperties);
-            if (!collection) {
+            if (preserveIdentity) {
+                copy.versions.addAll(this.versions);
+            } else if (!collection) {
                 copy.recordVersion("copy", now);
             }
             return copy;

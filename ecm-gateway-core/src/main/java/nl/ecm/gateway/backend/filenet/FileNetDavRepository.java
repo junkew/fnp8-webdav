@@ -2,6 +2,9 @@ package nl.ecm.gateway.backend.filenet;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -9,8 +12,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import com.filenet.api.collection.FolderSet;
+import com.filenet.api.collection.IndependentObjectSet;
 import com.filenet.api.constants.AutoClassify;
 import com.filenet.api.constants.AutoUniqueName;
 import com.filenet.api.constants.CheckinType;
@@ -29,6 +34,8 @@ import com.filenet.api.core.UpdatingBatch;
 import com.filenet.api.core.VersionSeries;
 import com.filenet.api.property.Properties;
 import com.filenet.api.property.PropertyFilter;
+import com.filenet.api.query.SearchSQL;
+import com.filenet.api.query.SearchScope;
 import com.filenet.api.util.Id;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -107,6 +114,140 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         Optional<DavNode> resolved = fnClient.execute(principal, os -> resolveNode(principal, os, path));
         resolved.ifPresent(node -> fnClient.putCachedNode(principal, path, node));
         return resolved;
+    }
+
+    @Override
+    public Optional<DavNode> findById(GatewayPrincipal principal, String id) {
+        String normalized = DavRepository.normalizeNodeId(id);
+        if (normalized.isEmpty()) {
+            return Optional.empty();
+        }
+        if ("root".equalsIgnoreCase(normalized)) {
+            return find(principal, DavPath.ROOT);
+        }
+        Id fnId;
+        try {
+            UUID.fromString(normalized);
+            fnId = new Id("{" + normalized + "}");
+        } catch (IllegalArgumentException e) {
+            return Optional.empty();
+        }
+        return fnClient.execute(principal, os -> {
+            // Fast path 1: direct FileNet Document GUID fetch (1 SOAP call)
+            try {
+                Document doc = Factory.Document.fetchInstance(os, fnId, null);
+                Document current = mapper.resolveCurrentVersion(os, doc);
+                Optional<DavPath> parentPath = resolveFirstScopedParentPath(current);
+                if (parentPath.isPresent()) {
+                    String title = mapper.safeString(current.get_Name(), normalized);
+                    DavPath docPath = parentPath.get().resolve(title);
+                    DavDocument mapped = mapper.toDocument(docPath, title, current);
+                    fnClient.putCachedNode(principal, docPath, mapped);
+                    return Optional.of(mapped);
+                }
+            } catch (RuntimeException e) {
+                if (!FNClient.isNotFound(e)) {
+                    throw FNClient.mapFileNetException(e);
+                }
+            }
+            // Fast path 2: direct FileNet Folder GUID fetch (1 SOAP call)
+            try {
+                Folder folder = Factory.Folder.fetchInstance(os, fnId, null);
+                Optional<DavPath> davPath = fnClient.fromFileNetPath(folder.get_PathName());
+                if (davPath.isPresent()) {
+                    DavCollection mapped = mapper.toCollection(davPath.get(), folder);
+                    fnClient.putCachedFolderId(principal, folder.get_PathName(), folder.get_Id());
+                    fnClient.putCachedNode(principal, davPath.get(), mapped);
+                    return Optional.of(mapped);
+                }
+            } catch (RuntimeException e) {
+                if (!FNClient.isNotFound(e)) {
+                    throw FNClient.mapFileNetException(e);
+                }
+            }
+            return Optional.empty();
+        });
+    }
+
+    @Override
+    public List<DavNode> listModifiedSince(
+            GatewayPrincipal principal,
+            DavPath rootPath,
+            Instant since,
+            int maxItems
+    ) {
+        DavPath scopePath = rootPath == null ? DavPath.ROOT : rootPath;
+        int cap = Math.max(1, Math.min(maxItems, 2_000));
+        String fnFolderScope = toFileNetPath(scopePath);
+        String sinceLiteral = since == null ? null
+                : DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC).format(since);
+        return fnClient.execute(principal, os -> {
+            List<DavNode> out = new ArrayList<>();
+            SearchScope scope = new SearchScope(os);
+            List<String> folderPredicates = new ArrayList<>();
+            if (sinceLiteral != null) {
+                folderPredicates.add("DateLastModified >= " + sinceLiteral);
+            }
+            if (!"/".equals(fnFolderScope)) {
+                folderPredicates.add("This INSUBFOLDER '" + fnFolderScope.replace("'", "''") + "'");
+            }
+            SearchSQL folderSql = new SearchSQL();
+            folderSql.setSelectList("Id, FolderName, PathName, DateLastModified");
+            folderSql.setFromClauseInitialValue("Folder", null, true);
+            if (!folderPredicates.isEmpty()) {
+                folderSql.setWhereClause(String.join(" AND ", folderPredicates));
+            }
+            folderSql.setOrderByClause("DateLastModified ASC");
+            folderSql.setMaxRecords(cap);
+            IndependentObjectSet fSet = scope.fetchObjects(folderSql, cap, FNClient.folderSearchFilter(), Boolean.FALSE);
+            for (Folder folder : FNClient.toListBounded(fSet, Folder.class, fnClient.defaultPageSize(), cap)) {
+                Optional<DavPath> mappedPath = fnClient.fromFileNetPath(folder.get_PathName());
+                if (mappedPath.isPresent()) {
+                    out.add(mapper.toCollection(mappedPath.get(), folder));
+                }
+            }
+
+            int remaining = Math.max(0, cap - out.size());
+            if (remaining > 0) {
+                StringBuilder docWhere = new StringBuilder("IsCurrentVersion = TRUE");
+                if (sinceLiteral != null) {
+                    docWhere.append(" AND DateLastModified >= ").append(sinceLiteral);
+                }
+                if (!"/".equals(fnFolderScope)) {
+                    docWhere.append(" AND This INSUBFOLDER '").append(fnFolderScope.replace("'", "''")).append("'");
+                }
+                SearchSQL docSql = new SearchSQL();
+                docSql.setSelectList("Id, DocumentTitle, Name, MimeType, ContentSize, DateLastModified, MajorVersionNumber, MinorVersionNumber, FoldersFiledIn");
+                docSql.setFromClauseInitialValue("Document", null, true);
+                docSql.setWhereClause(docWhere.toString());
+                docSql.setOrderByClause("DateLastModified ASC");
+                docSql.setMaxRecords(remaining);
+                IndependentObjectSet dSet = scope.fetchObjects(docSql, remaining, FNClient.documentSearchFilter(), Boolean.FALSE);
+                for (Document doc : FNClient.toListBounded(dSet, Document.class, fnClient.defaultPageSize(), remaining)) {
+                    Optional<DavPath> parentPath = resolveFirstScopedParentPath(doc);
+                    if (parentPath.isPresent()) {
+                        String name = mapper.safeString(doc.get_Name(), "document");
+                        out.add(mapper.toDocument(parentPath.get().resolve(name), name, doc));
+                    }
+                }
+            }
+            out.sort(Comparator.comparing(n -> n.lastModifiedAt() == null ? Instant.EPOCH : n.lastModifiedAt()));
+            return out.size() > cap ? List.copyOf(out.subList(0, cap)) : List.copyOf(out);
+        });
+    }
+
+    private Optional<DavPath> resolveFirstScopedParentPath(Document doc) {
+        FolderSet folders = doc.get_FoldersFiledIn();
+        if (folders == null) {
+            return Optional.empty();
+        }
+        for (Folder f : FNClient.toList(folders, Folder.class)) {
+            Optional<DavPath> mapped = fnClient.fromFileNetPath(f.get_PathName());
+            if (mapped.isPresent()) {
+                return mapped;
+            }
+        }
+        return Optional.empty();
     }
 
     @Override

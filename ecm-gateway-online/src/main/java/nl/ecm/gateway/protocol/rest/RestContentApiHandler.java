@@ -44,6 +44,8 @@ import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.observability.GatewayMetrics;
 import nl.ecm.gateway.protocol.http.HttpStreamUtil;
+import nl.ecm.gateway.protocol.odata.GraphDriveItemMapper;
+import nl.ecm.gateway.protocol.odata.ODataQueryOptions;
 import nl.ecm.gateway.protocol.wopi.WopiIdentityResolver;
 import nl.ecm.gateway.security.ContentDownloadRateLimiter;
 import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
@@ -235,18 +237,19 @@ public class RestContentApiHandler {
 
     public void listChildren(RoutingContext ctx, GatewayPrincipal principal) {
         DavPath path = parsePathParam(ctx, "/");
-        int offset = parseIntParam(ctx, "offset", 0, 0, 100_000);
-        int limit = parseIntParam(ctx, "limit", 100, 1, 500);
+        ODataQueryOptions odata = ODataQueryOptions.fromRoutingContext(ctx, 100, 500);
+        int offset = odata.skip();
+        int limit = odata.top();
 
         FilteringDavRepository repo = repositoryRegistry.active();
         EffectivePermissions parentPerms = permissionEvaluator.evaluate(principal, path);
         enforceIfEnabled(parentPerms, EcmCapability.NODE_VIEW_META, true);
 
-        List<DavNode> allChildren = repo.listChildren(principal, path);
+        List<DavNode> allChildren = odata.filterAndSort(repo.listChildren(principal, path));
         Map<String, RoleDefinition> roles = roleIndex();
         AppStateStore state = stateRegistry.active();
 
-        List<DavNode> slice = allChildren.stream().skip(offset).limit(limit).toList();
+        List<DavNode> slice = odata.paginate(allChildren);
         JsonArray items = new JsonArray();
         for (DavNode child : slice) {
             EffectivePermissions childPerms = permissionEvaluator.evaluate(principal, child.path());
@@ -256,15 +259,19 @@ public class RestContentApiHandler {
             }
             JsonObject item = serializeNode(child, childPerms, roles);
             item.put("aclSummary", buildAclSummary(state, child.path(), roles));
-            items.add(item);
+            items.add(odata.hasSelect() ? GraphDriveItemMapper.applySelect(item, odata) : item);
         }
 
-        RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
+        JsonObject payload = new JsonObject()
                 .put("path", path.value())
                 .put("total", allChildren.size())
                 .put("offset", offset)
                 .put("limit", limit)
-                .put("items", items));
+                .put("items", items);
+        if (odata.count()) {
+            payload.put("@odata.count", allChildren.size());
+        }
+        RestApiRouterRegistrar.sendJson(ctx, 200, payload);
     }
 
     public void getTree(RoutingContext ctx, GatewayPrincipal principal) {
