@@ -116,6 +116,7 @@ public class SharePointCompatHandler {
         String defaultTitle = config.odata().defaultDriveName();
         if (title.equalsIgnoreCase(defaultTitle)
                 || "Documents".equalsIgnoreCase(title)
+                || "Documenten".equalsIgnoreCase(title)
                 || "Shared Documents".equalsIgnoreCase(title)
                 || "Gedeelde documenten".equalsIgnoreCase(title)) {
             return new ResolvedList(config.odata().defaultDriveId(), defaultTitle, DavPath.ROOT);

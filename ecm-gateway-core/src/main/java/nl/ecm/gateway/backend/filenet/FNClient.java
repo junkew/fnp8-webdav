@@ -92,12 +92,12 @@ public class FNClient {
             1, "Id", "ContainmentName", "Head"
     );
     private static final PropertyFilter FOLDER_SEARCH_FILTER = buildIncludeFilter(
-            0, "Id", "FolderName", "PathName", "DateLastModified"
+            0, "Id", "FolderName", "PathName", "DateCreated", "DateLastModified"
     );
     private static final PropertyFilter DOCUMENT_SEARCH_FILTER = buildIncludeFilter(
             1, "Id", "DocumentTitle", "Name", "MimeType", "ContentSize",
-            "DateLastModified", "MajorVersionNumber", "MinorVersionNumber",
-            "FoldersFiledIn", "PathName"
+            "DateCreated", "DateLastModified", "MajorVersionNumber", "MinorVersionNumber",
+            "IsReserved", "FoldersFiledIn", "PathName"
     );
     private static final PropertyFilter FOLDER_CONTAINEE_LINK_FILTER = buildIncludeFilter(
             1, "Id", "PathName", "Containees", "ContainmentName", "Head"
@@ -273,10 +273,21 @@ public class FNClient {
                 : cfg.uri();
 
         Connection connection = getConnection(targetUri);
-        ResolvedSubject resolved = resolveSubject(connection, cfg, targetUri, principal, useOidcToken, passthrough);
+        final Runnable popAction;
+        final String cacheKey;
+        if (useOidcToken) {
+            ScopedOpenTokenCredentials oidcCreds = createScopedOidcCredentials(principal);
+            oidcCreds.pushCredential();
+            popAction = oidcCreds::popCredential;
+            cacheKey = null;
+        } else {
+            ResolvedSubject resolved = resolveSubject(connection, cfg, targetUri, principal, passthrough);
+            UserContext uc = UserContext.get();
+            uc.pushSubject(resolved.subject());
+            popAction = uc::popSubject;
+            cacheKey = resolved.cacheKey();
+        }
 
-        UserContext uc = UserContext.get();
-        uc.pushSubject(resolved.subject());
         try {
             boolean eager = gatewayConfig != null && gatewayConfig.filenet().eagerFetchObjectStore();
             Domain domain = eager
@@ -285,12 +296,12 @@ public class FNClient {
             ObjectStore os = eager
                     ? Factory.ObjectStore.fetchInstance(domain, cfg.objectStoreName(), null)
                     : Factory.ObjectStore.getInstance(domain, cfg.objectStoreName());
-            return new AuthenticatedScope(os, resolved.cacheKey(), Thread.currentThread());
+            return new AuthenticatedScope(os, cacheKey, Thread.currentThread(), popAction);
         } catch (Throwable t) {
-            uc.popSubject();
+            popAction.run();
             if (t instanceof RuntimeException e) {
-                if (isNotAuthenticated(e) && resolved.cacheKey() != null) {
-                    subjectCache.invalidate(resolved.cacheKey());
+                if (isNotAuthenticated(e) && cacheKey != null) {
+                    subjectCache.invalidate(cacheKey);
                 }
                 throw mapFileNetException(e);
             }
@@ -357,25 +368,36 @@ public class FNClient {
                 && !principal.bearerToken().isBlank();
     }
 
-    public Subject createOidcTokenSubject(GatewayPrincipal principal) {
+    /**
+     * Builds JACE {@link OpenTokenCredentials} for passwordless OIDC Bearer token propagation.
+     * Note: JACE WSI ({@code ClientOperation.getCredential()}) requires {@link OpenTokenCredentials}
+     * to be pushed directly onto the JACE credentials stack ({@code Credentials.push()}/{@code doAs()}),
+     * NOT wrapped inside a JAAS {@link Subject}.
+     */
+    public OpenTokenCredentials createOidcTokenCredentials(GatewayPrincipal principal) {
+        return createScopedOidcCredentials(principal);
+    }
+
+    private ScopedOpenTokenCredentials createScopedOidcCredentials(GatewayPrincipal principal) {
         String customHeader = (gatewayConfig != null && gatewayConfig.filenet().oidcTokenHeader().isPresent())
                 ? gatewayConfig.filenet().oidcTokenHeader().get().trim()
                 : null;
         String token = principal.bearerToken().trim();
-        OpenTokenCredentials creds;
-        if (customHeader != null && !customHeader.isEmpty()) {
-            String headerValue = "Authorization".equalsIgnoreCase(customHeader)
-                    && !token.regionMatches(true, 0, "Bearer ", 0, 7)
-                    ? "Bearer " + token
-                    : token;
-            creds = new OpenTokenCredentials(principal.userId(), headerValue, null, customHeader);
-        } else {
-            creds = new OpenTokenCredentials(principal.userId(), token, null);
-        }
+        String effectiveHeader = (customHeader != null && !customHeader.isEmpty()) ? customHeader : null;
+        String effectiveToken = (effectiveHeader != null
+                && "Authorization".equalsIgnoreCase(effectiveHeader)
+                && !token.regionMatches(true, 0, "Bearer ", 0, 7))
+                ? "Bearer " + token
+                : token;
+        LOG.debug("Created passwordless FileNet CPE OpenTokenCredentials for user='{}' (customHeader={})",
+                principal.userId(), effectiveHeader == null ? "default" : effectiveHeader);
+        return new ScopedOpenTokenCredentials(principal.userId(), effectiveToken, null, effectiveHeader);
+    }
+
+    public Subject createOidcTokenSubject(GatewayPrincipal principal) {
+        OpenTokenCredentials creds = createOidcTokenCredentials(principal);
         Subject subject = new Subject();
         subject.getPrivateCredentials().add(creds);
-        LOG.debug("Created passwordless FileNet CPE OpenTokenCredentials Subject for user='{}' (customHeader={})",
-                principal.userId(), customHeader == null ? "default" : customHeader);
         return subject;
     }
 
@@ -708,22 +730,15 @@ public class FNClient {
             FileNetEnvironmentConfig cfg,
             String targetUri,
             GatewayPrincipal principal,
-            boolean useOidcToken,
             boolean passthrough
     ) {
         long ttlMs = subjectCacheTtlMs();
-        String user = useOidcToken
-                ? principal.userId()
-                : (passthrough ? principal.userId() : cfg.username());
-        String secret = useOidcToken
-                ? principal.bearerToken().trim()
-                : (passthrough ? principal.delegatedPassword() : cfg.password());
-        String mode = useOidcToken ? "oidc" : (passthrough ? "basic" : "service");
+        String user = passthrough ? principal.userId() : cfg.username();
+        String secret = passthrough ? principal.delegatedPassword() : cfg.password();
+        String mode = passthrough ? "basic" : "service";
 
-        // Skip Subject cache for OpenTokenCredentials: constructing an in-memory OpenToken Subject
-        // costs microseconds and avoids retaining raw bearer JWTs in heap across requests.
-        if (ttlMs <= 0 || useOidcToken) {
-            Subject subject = buildSubject(connection, cfg, principal, useOidcToken, user, secret);
+        if (ttlMs <= 0) {
+            Subject subject = UserContext.createSubject(connection, user, secret, cfg.stanza());
             return new ResolvedSubject(subject, null);
         }
 
@@ -734,22 +749,9 @@ public class FNClient {
             return new ResolvedSubject(cached.subject(), cacheKey);
         }
 
-        Subject fresh = buildSubject(connection, cfg, principal, false, user, secret);
+        Subject fresh = UserContext.createSubject(connection, user, secret, cfg.stanza());
         subjectCache.put(cacheKey, new CachedSubject(fresh, now + ttlMs));
         return new ResolvedSubject(fresh, cacheKey);
-    }
-
-    private Subject buildSubject(
-            Connection connection,
-            FileNetEnvironmentConfig cfg,
-            GatewayPrincipal principal,
-            boolean useOidcToken,
-            String user,
-            String secret
-    ) {
-        return useOidcToken
-                ? createOidcTokenSubject(principal)
-                : UserContext.createSubject(connection, user, secret, cfg.stanza());
     }
 
     private long subjectCacheTtlMs() {
@@ -808,16 +810,32 @@ public class FNClient {
     private record ResolvedSubject(Subject subject, String cacheKey) {
     }
 
+    private static final class ScopedOpenTokenCredentials extends OpenTokenCredentials {
+        ScopedOpenTokenCredentials(String userName, String token, String realm, String httpCustomHeader) {
+            super(userName, token, realm, httpCustomHeader);
+        }
+
+        void pushCredential() {
+            super.push();
+        }
+
+        void popCredential() {
+            super.pop();
+        }
+    }
+
     public static final class AuthenticatedScope implements AutoCloseable {
         private final ObjectStore objectStore;
         private final String subjectCacheKey;
         private final Thread ownerThread;
+        private final Runnable popAction;
         private boolean closed;
 
-        AuthenticatedScope(ObjectStore objectStore, String subjectCacheKey, Thread ownerThread) {
+        AuthenticatedScope(ObjectStore objectStore, String subjectCacheKey, Thread ownerThread, Runnable popAction) {
             this.objectStore = objectStore;
             this.subjectCacheKey = subjectCacheKey;
             this.ownerThread = ownerThread;
+            this.popAction = popAction;
         }
 
         public ObjectStore objectStore() {
@@ -833,11 +851,11 @@ public class FNClient {
             if (!closed) {
                 closed = true;
                 if (Thread.currentThread() != ownerThread) {
-                    LOG.warn("AuthenticatedScope closed on thread '{}' instead of owner thread '{}' — skipping cross-thread UserContext.popSubject()",
+                    LOG.warn("AuthenticatedScope closed on thread '{}' instead of owner thread '{}' — skipping cross-thread credential pop",
                             Thread.currentThread().getName(), ownerThread.getName());
                     return;
                 }
-                UserContext.get().popSubject();
+                popAction.run();
             }
         }
     }

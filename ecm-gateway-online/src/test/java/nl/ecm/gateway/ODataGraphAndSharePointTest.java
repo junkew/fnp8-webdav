@@ -412,6 +412,19 @@ class ODataGraphAndSharePointTest {
         assertEquals(200, rootFolders.statusCode());
         assertEquals(1, new JsonObject(rootFolders.body()).getJsonArray("value").size());
 
+        HttpResponse<String> listFileAdd = send("POST",
+                "/_api/web/Lists/GetByTitle('Documents')/RootFolder/Files/Add(url='list-upload.txt',overwrite=true)",
+                "UPLOADED-VIA-LIST-ROOTFOLDER",
+                Map.of("Content-Type", "text/plain; charset=utf-8", "Accept", "application/json"));
+        assertEquals(200, listFileAdd.statusCode());
+        assertEquals("list-upload.txt", new JsonObject(listFileAdd.body()).getString("Name"));
+
+        HttpResponse<String> nlLibFiles = send("GET",
+                "/_api/web/Lists/GetByTitle('Documenten')/RootFolder/Files",
+                null, Map.of("Accept", "application/json"));
+        assertEquals(200, nlLibFiles.statusCode());
+        assertTrue(nlLibFiles.body().contains("list-upload.txt"));
+
         // 3. Push-down $filter extraction & FileNet SearchSQL generation (SQL-injection safe)
         ChildQueryHint hint = ODataFilterEvaluator.extractPushdownHint(
                 "startswith(name,'O''Brien%_*') and file ne null and lastModifiedDateTime ge 2026-01-01T00:00:00Z",

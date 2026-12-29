@@ -49,22 +49,32 @@ public class FileNetNodeMapper {
 
     public DavCollection toCollection(DavPath path, Folder folder) {
         String id = String.valueOf(folder.get_Id());
-        Instant created = toInstant(folder.get_DateCreated());
-        Instant modified = folder.get_DateLastModified() != null ? toInstant(folder.get_DateLastModified()) : created;
-        String display = path.isRoot() ? "/" : safeString(folder.get_FolderName(), path.name());
+        Properties props = folder.getProperties();
+        Date modifiedDate = isPresent(props, "DateLastModified") ? folder.get_DateLastModified() : null;
+        Date createdDate = isPresent(props, "DateCreated") ? folder.get_DateCreated() : modifiedDate;
+        Instant created = toInstant(createdDate);
+        Instant modified = modifiedDate != null ? toInstant(modifiedDate) : created;
+        String folderName = isPresent(props, "FolderName") ? folder.get_FolderName() : null;
+        String display = path.isRoot() ? "/" : safeString(folderName, path.name());
         String etag = "\"" + id + "-" + modified.toEpochMilli() + "\"";
-        return new DavCollection(path, id, display, created, modified, etag, extractScalarProps(folder.getProperties()));
+        return new DavCollection(path, id, display, created, modified, etag, extractScalarProps(props));
     }
 
     public DavDocument toDocument(DavPath path, String containmentName, Document doc) {
         String id = String.valueOf(doc.get_Id());
-        Instant created = toInstant(doc.get_DateCreated());
-        Instant modified = toInstant(doc.get_DateLastModified());
-        long size = doc.get_ContentSize() != null ? doc.get_ContentSize().longValue() : 0L;
-        String mime = safeString(doc.get_MimeType(), "application/octet-stream");
-        int major = doc.get_MajorVersionNumber() != null ? doc.get_MajorVersionNumber() : 1;
-        int minor = doc.get_MinorVersionNumber() != null ? doc.get_MinorVersionNumber() : 0;
-        boolean reserved = Boolean.TRUE.equals(doc.get_IsReserved());
+        Properties props = doc.getProperties();
+        Date modifiedDate = isPresent(props, "DateLastModified") ? doc.get_DateLastModified() : null;
+        Date createdDate = isPresent(props, "DateCreated") ? doc.get_DateCreated() : modifiedDate;
+        Instant created = toInstant(createdDate);
+        Instant modified = toInstant(modifiedDate);
+        Double contentSize = isPresent(props, "ContentSize") ? doc.get_ContentSize() : null;
+        long size = contentSize != null ? contentSize.longValue() : 0L;
+        String mime = safeString(isPresent(props, "MimeType") ? doc.get_MimeType() : null, "application/octet-stream");
+        Integer majObj = isPresent(props, "MajorVersionNumber") ? doc.get_MajorVersionNumber() : null;
+        Integer minObj = isPresent(props, "MinorVersionNumber") ? doc.get_MinorVersionNumber() : null;
+        int major = majObj != null ? majObj : 1;
+        int minor = minObj != null ? minObj : 0;
+        boolean reserved = isPresent(props, "IsReserved") && Boolean.TRUE.equals(doc.get_IsReserved());
         return new DavDocument(
                 path,
                 id,
@@ -73,11 +83,19 @@ public class FileNetNodeMapper {
                 size,
                 created,
                 modified,
-                buildDocumentEtag(doc),
+                buildDocumentEtag(id, major, minor, size),
                 major + "." + minor,
                 reserved,
-                extractScalarProps(doc.getProperties())
+                extractScalarProps(props)
         );
+    }
+
+    private static boolean isPresent(Properties props, String name) {
+        return props != null && props.isPropertyPresent(name);
+    }
+
+    private String buildDocumentEtag(String id, int major, int minor, long size) {
+        return "\"" + id + "-" + major + "." + minor + "-" + size + "\"";
     }
 
     /**

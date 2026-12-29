@@ -431,6 +431,21 @@ public class SharePointCompatRouterRegistrar {
     }
 
     private DavPath resolveFolderPath(GatewayPrincipal principal, String folderSelector, String sitePrefix) {
+        String lower = folderSelector == null ? "" : folderSelector.trim().toLowerCase(Locale.ROOT);
+        if ("rootfolder".equals(lower)) {
+            return DavPath.ROOT;
+        }
+        if (lower.startsWith("lists/getbytitle(") && lower.endsWith("/rootfolder")) {
+            String listTail = folderSelector.trim().substring("lists/".length());
+            SelectorAndAction split = splitSelectorAndAction(listTail);
+            Map<String, String> args = SharePointCompatHandler.parseSpFunctionArgs(extractParenContent(split.selector()));
+            String title = firstNonBlank(args.get("title"), args.get("_0"));
+            if (title == null || title.isBlank()) {
+                throw DavException.badRequest("Missing list title in GetByTitle(...)");
+            }
+            SharePointCompatHandler.ResolvedList list = spApi.resolveListByTitle(title, repositoryRegistry.active(), principal);
+            return list.rootPath();
+        }
         DavNode node = resolveTargetNode(principal, folderSelector, sitePrefix);
         if (!node.isCollection()) {
             throw DavException.badRequest("Target is not a folder: " + node.path());

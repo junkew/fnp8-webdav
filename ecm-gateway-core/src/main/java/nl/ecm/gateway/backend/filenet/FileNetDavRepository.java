@@ -193,7 +193,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
                 folderPredicates.add("This INSUBFOLDER '" + fnFolderScope.replace("'", "''") + "'");
             }
             SearchSQL folderSql = new SearchSQL();
-            folderSql.setSelectList("Id, FolderName, PathName, DateLastModified");
+            folderSql.setSelectList("Id, FolderName, PathName, DateCreated, DateLastModified");
             folderSql.setFromClauseInitialValue("Folder", null, true);
             if (!folderPredicates.isEmpty()) {
                 folderSql.setWhereClause(String.join(" AND ", folderPredicates));
@@ -218,7 +218,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
                     docWhere.append(" AND This INSUBFOLDER '").append(fnFolderScope.replace("'", "''")).append("'");
                 }
                 SearchSQL docSql = new SearchSQL();
-                docSql.setSelectList("Id, DocumentTitle, Name, MimeType, ContentSize, DateLastModified, MajorVersionNumber, MinorVersionNumber, FoldersFiledIn");
+                docSql.setSelectList("Id, DocumentTitle, Name, MimeType, ContentSize, DateCreated, DateLastModified, MajorVersionNumber, MinorVersionNumber, IsReserved, FoldersFiledIn");
                 docSql.setFromClauseInitialValue("Document", null, true);
                 docSql.setWhereClause(docWhere.toString());
                 docSql.setOrderByClause("DateLastModified ASC");
@@ -350,7 +350,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         where.add("This INFOLDER '" + escapeSqlString(fnFolderPath) + "'");
         appendLikeAndDatePredicates(where, "FolderName", hint);
         SearchSQL sql = new SearchSQL();
-        sql.setSelectList("Id, FolderName, PathName, DateLastModified");
+        sql.setSelectList("Id, FolderName, PathName, DateCreated, DateLastModified");
         sql.setFromClauseInitialValue("Folder", null, true);
         sql.setWhereClause(String.join(" AND ", where));
         sql.setMaxRecords(Math.max(1, maxRecords));
@@ -367,7 +367,7 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
         where.add("This INFOLDER '" + escapeSqlString(fnFolderPath) + "'");
         appendLikeAndDatePredicates(where, "DocumentTitle", hint);
         SearchSQL sql = new SearchSQL();
-        sql.setSelectList("Id, DocumentTitle, Name, MimeType, ContentSize, DateLastModified, MajorVersionNumber, MinorVersionNumber, FoldersFiledIn");
+        sql.setSelectList("Id, DocumentTitle, Name, MimeType, ContentSize, DateCreated, DateLastModified, MajorVersionNumber, MinorVersionNumber, IsReserved");
         sql.setFromClauseInitialValue("Document", null, true);
         sql.setWhereClause(String.join(" AND ", where));
         sql.setMaxRecords(Math.max(1, maxRecords));

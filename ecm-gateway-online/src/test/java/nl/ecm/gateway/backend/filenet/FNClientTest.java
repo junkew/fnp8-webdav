@@ -8,6 +8,7 @@ import java.util.Set;
 
 import javax.security.auth.Subject;
 
+import com.filenet.api.authentication.Credentials;
 import com.filenet.api.authentication.OpenTokenCredentials;
 import com.filenet.api.collection.EngineCollection;
 import com.filenet.api.core.Connection;
@@ -132,11 +133,20 @@ class FNClientTest {
     }
 
     @Test
-    void oidcTokenSubjectCarriesOpenTokenCredentials() {
+    void oidcTokenSubjectCarriesOpenTokenCredentials() throws Exception {
         FNClient client = new FNClient(null);
         GatewayPrincipal oidcPrincipal = GatewayPrincipal.oidc("alice", "Alice", Set.of("USER"), Set.of(), "jwt.token.value");
 
         assertTrue(client.shouldPropagateOidcToken(oidcPrincipal));
+        OpenTokenCredentials creds = client.createOidcTokenCredentials(oidcPrincipal);
+        assertEquals("alice", creds.getUsername());
+        assertEquals("jwt.token.value", creds.getToken());
+
+        // Verify JACE Credentials.getCurrent() resolves OpenTokenCredentials directly (required by WSI ClientOperation)
+        Credentials activeInside = creds.doAs(Credentials::getCurrent);
+        assertTrue(activeInside instanceof OpenTokenCredentials);
+        assertEquals("jwt.token.value", ((OpenTokenCredentials) activeInside).getToken());
+
         Subject subject = client.createOidcTokenSubject(oidcPrincipal);
         assertNotNull(subject);
         assertFalse(subject.getPrivateCredentials(OpenTokenCredentials.class).isEmpty());
