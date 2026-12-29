@@ -52,6 +52,9 @@ public class KeycloakOidcClient {
     @Inject
     OidcSessionStore sessionStore;
 
+    @Inject
+    WebDavTokenStore webDavTokenStore;
+
     private final ReentrantLock clientLock = new ReentrantLock();
     private final ReentrantLock discoveryLock = new ReentrantLock();
     private volatile HttpClient httpClient;
@@ -199,6 +202,7 @@ public class KeycloakOidcClient {
 
     public String logout(String sessionId) {
         OidcSessionStore.OidcSession removed = sessionStore.remove(sessionId);
+        webDavTokenStore.revokeBySessionId(sessionId);
         String postLogout = RedirectUrlValidator.requireSafeRedirect(
                 config.oidcPostLogoutRedirectUri(),
                 "wopi.oidc-post-logout-redirect-uri",

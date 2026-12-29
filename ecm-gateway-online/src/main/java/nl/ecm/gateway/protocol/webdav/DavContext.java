@@ -283,6 +283,10 @@ public final class DavContext {
         return InputStream.nullInputStream();
     }
 
+    public Optional<Path> streamedBodyFile() {
+        return Optional.ofNullable(streamedBodyFile);
+    }
+
     public long requestBodyLength() throws IOException {
         if (streamedBodyFile != null) {
             return Files.size(streamedBodyFile);

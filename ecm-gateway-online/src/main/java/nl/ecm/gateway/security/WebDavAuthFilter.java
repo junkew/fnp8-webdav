@@ -5,6 +5,8 @@ import java.util.Base64;
 import java.util.Locale;
 import java.util.Optional;
 
+import io.vertx.core.Context;
+import io.vertx.core.Vertx;
 import io.vertx.core.http.Cookie;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.ext.web.RoutingContext;
@@ -16,6 +18,7 @@ import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
 import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
 import nl.ecm.gateway.security.oidc.OidcSessionStore;
+import nl.ecm.gateway.security.oidc.WebDavTokenStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,6 +50,9 @@ public class WebDavAuthFilter {
     KeycloakOidcClient oidcClient;
 
     @Inject
+    WebDavTokenStore webDavTokenStore;
+
+    @Inject
     VirtualThreadExecutor virtualThreads;
 
     public void handle(RoutingContext ctx) {
@@ -64,10 +70,14 @@ public class WebDavAuthFilter {
             return;
         }
 
-        // 1. Explicit Authorization: Bearer <jwt> (takes precedence over ambient cookies)
+        // 1. Explicit Authorization: Bearer <jwt|ecm_dav_...> (takes precedence over ambient cookies)
         if (authHeader != null && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
-            String jwt = authHeader.substring(7).trim();
-            verifyJwtAsync(ctx, jwt, mode);
+            String token = authHeader.substring(7).trim();
+            if (WebDavTokenStore.looksLikeWebDavToken(token)) {
+                verifyOpaqueWebDavTokenAsync(ctx, null, token, mode);
+            } else {
+                verifyJwtAsync(ctx, token, mode);
+            }
             return;
         }
 
@@ -82,36 +92,39 @@ public class WebDavAuthFilter {
     }
 
     private void resolveOidcCookieAsync(RoutingContext ctx, String sessionId, String authHeader, String mode) {
+        Context reqContext = Vertx.currentContext();
         ctx.request().pause();
         virtualThreads.execute(() -> {
             Optional<GatewayPrincipal> cookiePrincipal = oidcClient.findSession(sessionId)
                     .map(OidcSessionStore.OidcSession::principal);
-            ctx.vertx().runOnContext(v -> {
+            runOnRequestContext(reqContext, ctx, () -> {
                 if (cookiePrincipal.isPresent()) {
                     attachAndContinue(ctx, cookiePrincipal.get());
                 } else {
                     continueAfterCookieCheck(ctx, authHeader, mode);
                 }
             });
-        }, () -> sendBusy(ctx));
+        }, () -> runOnRequestContext(reqContext, ctx, () -> sendBusy(ctx)));
     }
 
     private void continueAfterCookieCheck(RoutingContext ctx, String authHeader, String mode) {
-        // 3. Windows Mini-Redirector carrying a scoped JWT inside Basic password (user:<jwt>)
+        // 3. Windows Mini-Redirector carrying a short opaque Phantom WebDAV token (user:ecm_dav_...)
+        //    or a scoped Keycloak JWT (user:<jwt>) inside HTTP Basic password
         GatewayPrincipal basic = parseBasicHeader(authHeader);
+        if (basic != null && WebDavTokenStore.looksLikeWebDavToken(basic.delegatedPassword())) {
+            verifyOpaqueWebDavTokenAsync(ctx, basic.userId(), basic.delegatedPassword(), mode);
+            return;
+        }
         if (basic != null && looksLikeJwt(basic.delegatedPassword())) {
             verifyJwtAsync(ctx, basic.delegatedPassword(), mode);
             return;
         }
 
         if ("oidc-token".equals(mode) || "oidc".equals(mode)) {
-            var resp = ctx.response().setStatusCode(401);
-            resp.headers()
-                    .add("WWW-Authenticate", "Bearer realm=\"" + config.webdav().basicRealm() + "\", error=\"invalid_token\"")
-                    .add("WWW-Authenticate", "Basic realm=\"" + config.webdav().basicRealm() + "\"")
-                    .add("X-FORMS_BASED_AUTH_REQUIRED", "t")
-                    .add("X-FORMS_BASED_AUTH_RETURN_URL", "/wopi/oidc/login");
-            resp.end("OIDC Bearer token or SSO session required (plain passwords are disabled; paste your Keycloak JWT token)");
+            sendOidcTokenChallenge(
+                    ctx,
+                    "OIDC Bearer token, WebDAV app-token (ecm_dav_...), or SSO session required (plain passwords are disabled)"
+            );
             return;
         }
 
@@ -147,11 +160,55 @@ public class WebDavAuthFilter {
                 .end("Server authentication mode misconfiguration");
     }
 
+    private void verifyOpaqueWebDavTokenAsync(
+            RoutingContext ctx,
+            String expectedUserId,
+            String rawToken,
+            String mode
+    ) {
+        Context reqContext = Vertx.currentContext();
+        ctx.request().pause();
+        virtualThreads.execute(() -> {
+            Optional<GatewayPrincipal> resolved = webDavTokenStore.resolve(expectedUserId, rawToken);
+            runOnRequestContext(reqContext, ctx, () -> {
+                if (resolved.isPresent()) {
+                    attachAndContinue(ctx, resolved.get());
+                    return;
+                }
+                if ("service-account".equals(mode) && !RuntimeMode.current().isProduction()) {
+                    attachAndContinue(ctx, GatewayPrincipal.serviceAccount("service-account"));
+                    return;
+                }
+                sendOidcTokenChallenge(ctx, "Invalid, revoked, or expired WebDAV app-token");
+            });
+        }, () -> runOnRequestContext(reqContext, ctx, () -> sendBusy(ctx)));
+    }
+
+    private void sendOidcTokenChallenge(RoutingContext ctx, String body) {
+        var resp = ctx.response().setStatusCode(401);
+        String ua = ctx.request().getHeader("User-Agent");
+        boolean windowsMiniRedir = ua != null && ua.contains("Microsoft-WebDAV-MiniRedir");
+        if (windowsMiniRedir) {
+            // Windows WebClient (MRxDAV / net use) refuses to submit Basic credentials if a 401
+            // includes X-FORMS_BASED_AUTH_REQUIRED: t or advertises Bearer before Basic.
+            // Sending a clean Basic challenge makes Windows submit user:ecm_dav_... immediately.
+            resp.putHeader("WWW-Authenticate", "Basic realm=\"" + config.webdav().basicRealm() + "\"")
+                    .putHeader("MS-Author-Via", "DAV");
+        } else {
+            resp.headers()
+                    .add("WWW-Authenticate",
+                            "Bearer realm=\"" + config.webdav().basicRealm() + "\", error=\"invalid_token\"")
+                    .add("WWW-Authenticate", "Basic realm=\"" + config.webdav().basicRealm() + "\"");
+        }
+        resp.end(body);
+    }
+
     private void verifyJwtAsync(RoutingContext ctx, String jwt, String mode) {
+        Context reqContext = Vertx.currentContext();
         ctx.request().pause();
         virtualThreads.execute(() -> {
             Optional<GatewayPrincipal> verified = oidcClient.verifyBearerToken(jwt);
-            ctx.vertx().runOnContext(v -> {
+            runOnRequestContext(reqContext, ctx, () -> {
                 if (verified.isPresent()) {
                     attachAndContinue(ctx, verified.get());
                     return;
@@ -166,7 +223,15 @@ public class WebDavAuthFilter {
                                 "Bearer realm=\"" + config.webdav().basicRealm() + "\", error=\"invalid_token\"")
                         .end("Invalid or expired OIDC Bearer token");
             });
-        }, () -> sendBusy(ctx));
+        }, () -> runOnRequestContext(reqContext, ctx, () -> sendBusy(ctx)));
+    }
+
+    private static void runOnRequestContext(Context reqContext, RoutingContext ctx, Runnable task) {
+        if (reqContext != null) {
+            reqContext.runOnContext(v -> task.run());
+        } else {
+            ctx.vertx().runOnContext(v -> task.run());
+        }
     }
 
     private static void sendBusy(RoutingContext ctx) {

@@ -118,6 +118,11 @@ public interface GatewayConfig {
         int rateLimitRequestsPerMinute();
 
         /**
+         * Maximum WebDAV chunked-upload {@code PUT} requests per minute per client IP.
+         */
+        int rateLimitChunkRequestsPerMinute();
+
+        /**
          * Stricter limit per minute per client IP for auth/OIDC/token/policy endpoints.
          */
         int rateLimitAuthRequestsPerMinute();
@@ -164,6 +169,52 @@ public interface GatewayConfig {
          * Enables Microsoft WebDAV Mini-Redirector / Office compatibility headers ({@code MS-Author-Via: DAV}, Win32 props).
          */
         boolean msWdvmeEnabled();
+
+        /**
+         * Default lifetime in minutes for short opaque WebDAV Phantom Tokens ({@code ecm_dav_...}).
+         * When {@code gateway.filenet.propagate-oidc-token=true}, tokens are automatically capped
+         * to the underlying Keycloak JWT expiration.
+         */
+        int tokenTtlMinutes();
+
+        ChunkedUploadConfig chunkedUploads();
+    }
+
+    interface ChunkedUploadConfig {
+        /**
+         * Enables Nextcloud/ownCloud-compatible {@code /dav/uploads/{user}/{transfer-id}} chunked uploads.
+         */
+        boolean enabled();
+
+        /**
+         * Virtual WebDAV path prefix for chunk staging (default {@code /dav/uploads}).
+         */
+        String stagingPrefix();
+
+        /**
+         * Local directory (dev) or shared OpenShift RWX PVC mount storing in-progress upload chunks.
+         */
+        String stagingDir();
+
+        /**
+         * Maximum size in bytes of a single uploaded chunk ({@code PUT}).
+         */
+        long maxChunkBytes();
+
+        /**
+         * Maximum total assembled size in bytes allowed for a chunked transfer.
+         */
+        long maxTotalBytes();
+
+        /**
+         * Time-to-live in minutes before an incomplete/abandoned staging transfer is purged.
+         */
+        int ttlMinutes();
+
+        /**
+         * Maximum number of concurrent active chunk transfers allowed per user.
+         */
+        int maxActivePerUser();
     }
 
     interface FileSystemConfig {

@@ -51,7 +51,12 @@ public class GatewayWireTapFilter {
             "If-Match",
             "If-None-Match",
             "X-MSDAVEXT",
-            "X-WOPI-Override"
+            "X-WOPI-Override",
+            "OC-Total-Length",
+            "X-Upload-Total-Size",
+            "OC-Checksum",
+            "X-Checksum-SHA256",
+            "X-OC-Mtime"
     );
 
     public static final String CTX_REQ_XML = "gateway.audit.reqXml";

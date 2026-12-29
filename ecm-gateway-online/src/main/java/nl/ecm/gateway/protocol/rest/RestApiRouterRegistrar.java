@@ -7,6 +7,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
+import io.vertx.core.Context;
+import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.json.JsonObject;
@@ -104,6 +106,7 @@ public class RestApiRouterRegistrar {
         // Gateway info & caller identity
         router.get("/api/v1/info").order(10).handler(ctx -> runAuth(ctx, contentApi::info));
         router.get("/api/v1/auth/webdav-token").order(10).handler(ctx -> runAuth(ctx, contentApi::webdavToken));
+        router.delete("/api/v1/auth/webdav-token").order(10).handler(ctx -> runAuth(ctx, contentApi::revokeWebdavTokens));
 
         // Content & Structure (REST/JSON counterpart of WebDAV)
         router.get("/api/v1/search").order(10).handler(ctx -> runAuth(ctx, contentApi::search));
@@ -282,12 +285,13 @@ public class RestApiRouterRegistrar {
     }
 
     private void authenticateBeforeBody(RoutingContext ctx, Consumer<GatewayPrincipal> onAuthenticated) {
+        Context reqContext = Vertx.currentContext();
         if (!ctx.request().isEnded()) {
             ctx.request().pause();
         }
         virtualThreads.execute(() -> {
             Optional<GatewayPrincipal> principal = identityResolver.resolve(ctx);
-            ctx.vertx().runOnContext(v -> {
+            Runnable resume = () -> {
                 if (principal.isEmpty()) {
                     sendError(ctx, DavException.unauthorized("Authentication required (Bearer JWT or OIDC session)"));
                     return;
@@ -295,9 +299,20 @@ public class RestApiRouterRegistrar {
                 ctx.put(WebDavAuthFilter.CTX_PRINCIPAL, principal.get());
                 ctx.put(WebDavAuthFilter.CTX_PRINCIPAL_NAME, principal.get().userId());
                 onAuthenticated.accept(principal.get());
-            });
-        }, () -> ctx.vertx().runOnContext(v ->
-                sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly."))));
+            };
+            if (reqContext != null) {
+                reqContext.runOnContext(v -> resume.run());
+            } else {
+                ctx.vertx().runOnContext(v -> resume.run());
+            }
+        }, () -> {
+            Runnable busy = () -> sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly."));
+            if (reqContext != null) {
+                reqContext.runOnContext(v -> busy.run());
+            } else {
+                ctx.vertx().runOnContext(v -> busy.run());
+            }
+        });
     }
 
     private void executeSafely(RoutingContext ctx, CheckedAction action) {

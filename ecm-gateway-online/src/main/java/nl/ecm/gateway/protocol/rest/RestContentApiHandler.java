@@ -50,6 +50,8 @@ import nl.ecm.gateway.protocol.odata.ODataQueryOptions;
 import nl.ecm.gateway.protocol.wopi.WopiIdentityResolver;
 import nl.ecm.gateway.security.ContentDownloadRateLimiter;
 import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
+import nl.ecm.gateway.security.oidc.OidcSessionStore;
+import nl.ecm.gateway.security.oidc.WebDavTokenStore;
 
 /**
  * REST/JSON v1 content &amp; structure endpoints — protocol-agnostic JSON counterpart of WebDAV
@@ -92,6 +94,9 @@ public class RestContentApiHandler {
 
     @Inject
     KeycloakOidcClient oidcClient;
+
+    @Inject
+    WebDavTokenStore webDavTokenStore;
 
     public void info(RoutingContext ctx, GatewayPrincipal principal) {
         FilteringDavRepository repo = repositoryRegistry.active();
@@ -136,12 +141,27 @@ public class RestContentApiHandler {
     public void webdavToken(RoutingContext ctx, GatewayPrincipal principal) {
         if (!principal.isKeycloakOidc() || principal.bearerToken() == null || principal.bearerToken().isBlank()) {
             throw DavException.unauthorized(
-                    "Log eerst in via Keycloak/ISVD om een persoonlijk WebDAV OIDC-token op te halen."
+                    "Log eerst in via Keycloak/ISVD om een persoonlijk WebDAV-token op te halen."
             );
         }
-        String token = principal.bearerToken().trim();
-        // Never embed a raw Bearer JWT on a CLI command line (leaks into PowerShell history & process lists).
-        // Prompt interactively via Get-Credential / net use * so the secret stays off argv.
+        String rawJwt = principal.bearerToken().trim();
+        Optional<OidcSessionStore.OidcSession> oidcSession = identityResolver.resolveOidcSession(ctx);
+        String sessionId = oidcSession.map(OidcSessionStore.OidcSession::sessionId).orElse(null);
+        Instant maxExpiry = null;
+        if (config.filenet() != null && config.filenet().propagateOidcToken()) {
+            maxExpiry = oidcSession.map(OidcSessionStore.OidcSession::expiresAt).orElse(null);
+            if (maxExpiry == null) {
+                maxExpiry = oidcClient.verifyJwt(rawJwt)
+                        .map(claims -> claims.getLong("exp"))
+                        .filter(exp -> exp != null && exp > 0L)
+                        .map(Instant::ofEpochSecond)
+                        .orElse(null);
+            }
+        }
+        WebDavTokenStore.IssuedWebDavToken issued = webDavTokenStore.issue(principal, sessionId, maxExpiry);
+
+        // Never embed a raw token on a CLI command line (leaks into PowerShell history & process lists).
+        // Prompt interactively via net use * so the secret stays off argv.
         String safeHost = Optional.ofNullable(ctx.request().authority())
                 .map(Object::toString)
                 .filter(s -> !s.isBlank())
@@ -150,13 +170,25 @@ public class RestContentApiHandler {
         if (!uncHost.contains("@SSL@")) {
             uncHost = uncHost + "@SSL";
         }
-        String safeNetUseCmd = "net use Z: https://" + safeHost + " /user:" + principal.userId() + " *";
+        String safeNetUseCmd = "net use Z: https://" + safeHost + "/ /user:" + principal.userId() + " *";
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
                 .put("userId", principal.userId())
-                .put("token", token)
+                .put("token", issued.rawToken())
+                .put("tokenType", "opaque-webdav")
+                .put("expiresAt", issued.expiresAt().toString())
+                .put("bearerToken", rawJwt)
+                .put("webdavUrl", "https://" + safeHost + "/")
                 .put("webdavUnc", "\\\\" + uncHost + "\\DavWWWRoot\\")
                 .put("netUseCommand", safeNetUseCmd));
+    }
+
+    public void revokeWebdavTokens(RoutingContext ctx, GatewayPrincipal principal) {
+        int revoked = webDavTokenStore.revokeByUserId(principal.userId());
+        RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
+                .put("ok", true)
+                .put("userId", principal.userId())
+                .put("revoked", revoked));
     }
 
     public void search(RoutingContext ctx, GatewayPrincipal principal) {

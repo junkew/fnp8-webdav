@@ -7,6 +7,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import io.vertx.core.Context;
+import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -155,6 +157,7 @@ public class WopiUiHandler {
         if (!requireSameOriginCsrf(ctx)) {
             return;
         }
+        Context reqContext = Vertx.currentContext();
         if (!ctx.request().isEnded()) {
             ctx.request().pause();
         }
@@ -172,7 +175,7 @@ public class WopiUiHandler {
                         .put("error", "Gebruiker '" + user.userId() + "' heeft alleen-lezen rechten en mag geen mapregels wijzigen."));
                 return;
             }
-            ctx.vertx().runOnContext(v -> readJsonBody(ctx, body -> virtualThreads.execute(() -> {
+            Runnable readBody = () -> readJsonBody(ctx, body -> virtualThreads.execute(() -> {
                 try {
                     String rawPath = body.getString("path", "/");
                     DavPath folderPath = DavPath.of(rawPath);
@@ -231,7 +234,12 @@ public class WopiUiHandler {
                             .put("ok", false)
                             .put("error", "Opslaan van mapregels mislukt"));
                 }
-            }, () -> sendBusyJson(ctx))));
+            }, () -> sendBusyJson(ctx)));
+            if (reqContext != null) {
+                reqContext.runOnContext(v -> readBody.run());
+            } else {
+                ctx.vertx().runOnContext(v -> readBody.run());
+            }
         }, () -> sendBusyJson(ctx));
     }
 
@@ -239,6 +247,7 @@ public class WopiUiHandler {
         if (!requireSameOriginCsrf(ctx)) {
             return;
         }
+        Context reqContext = Vertx.currentContext();
         if (!ctx.request().isEnded()) {
             ctx.request().pause();
         }
@@ -256,7 +265,7 @@ public class WopiUiHandler {
                         .put("error", "Gebruiker '" + user.userId() + "' heeft alleen-lezen rechten."));
                 return;
             }
-            ctx.vertx().runOnContext(v -> readJsonBody(ctx, body -> virtualThreads.execute(() -> {
+            Runnable readBody = () -> readJsonBody(ctx, body -> virtualThreads.execute(() -> {
                 try {
                     DavPath folderPath = DavPath.of(body.getString("folder", "/"));
                     String type = body.getString("type", "file");
@@ -318,7 +327,12 @@ public class WopiUiHandler {
                             .put("ok", false)
                             .put("error", "Aanmaken mislukt"));
                 }
-            }, () -> sendBusyJson(ctx))));
+            }, () -> sendBusyJson(ctx)));
+            if (reqContext != null) {
+                reqContext.runOnContext(v -> readBody.run());
+            } else {
+                ctx.vertx().runOnContext(v -> readBody.run());
+            }
         }, () -> sendBusyJson(ctx));
     }
 

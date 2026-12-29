@@ -7,6 +7,8 @@ import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Optional;
 
+import io.vertx.core.Context;
+import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
@@ -171,6 +173,7 @@ public class WopiFileHandler {
         String fileId = ctx.pathParam("fileId");
         String rawToken = extractToken(ctx);
         String wopiLockId = ctx.request().getHeader("X-WOPI-Lock");
+        Context reqContext = Vertx.currentContext();
         if (!ctx.request().isEnded()) {
             ctx.request().pause();
         }
@@ -186,7 +189,7 @@ public class WopiFileHandler {
                 sendText(ctx, 403, "User does not have write permission (RBAC)");
                 return;
             }
-            ctx.vertx().runOnContext(v -> uploadStreamer.streamToTempFile(
+            Runnable streamBody = () -> uploadStreamer.streamToTempFile(
                     ctx,
                     "ecm-wopi-put-",
                     tempFile -> executePutFile(ctx, fileId, wopiLockId, user, tempFile),
@@ -197,7 +200,12 @@ public class WopiFileHandler {
                             sendText(ctx, 500, "Failed streaming WOPI PutFile body");
                         }
                     }
-            ));
+            );
+            if (reqContext != null) {
+                reqContext.runOnContext(v -> streamBody.run());
+            } else {
+                ctx.vertx().runOnContext(v -> streamBody.run());
+            }
         }, () -> sendBusy(ctx));
     }
 

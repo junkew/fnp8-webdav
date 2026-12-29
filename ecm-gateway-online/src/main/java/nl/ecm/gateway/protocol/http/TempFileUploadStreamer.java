@@ -35,12 +35,23 @@ public class TempFileUploadStreamer {
             Consumer<Path> onReady,
             Consumer<Throwable> onError
     ) {
+        streamToTempFile(ctx, tempPrefix, MAX_UPLOAD_BYTES, onReady, onError);
+    }
+
+    public void streamToTempFile(
+            RoutingContext ctx,
+            String tempPrefix,
+            long maxUploadBytes,
+            Consumer<Path> onReady,
+            Consumer<Throwable> onError
+    ) {
+        long effectiveLimit = maxUploadBytes > 0L ? maxUploadBytes : MAX_UPLOAD_BYTES;
         if (!ctx.request().isEnded()) {
             ctx.request().pause();
         }
         long declaredLength = parseContentLength(ctx.request().getHeader("Content-Length"));
-        if (declaredLength > MAX_UPLOAD_BYTES) {
-            onError.accept(new DavException(413, "Upload exceeds maximum size of " + MAX_UPLOAD_BYTES + " bytes"));
+        if (declaredLength > effectiveLimit) {
+            onError.accept(new DavException(413, "Upload exceeds maximum size of " + effectiveLimit + " bytes"));
             return;
         }
 
@@ -53,7 +64,7 @@ public class TempFileUploadStreamer {
                     Path tempFile = Path.of(tempPathStr);
                     OpenOptions opts = new OpenOptions().setWrite(true).setCreate(true).setTruncateExisting(true);
                     vertx.fileSystem().open(tempPathStr, opts)
-                            .onSuccess(asyncFile -> pipeWithLimit(ctx, tempFile, asyncFile, onReady, onError))
+                            .onSuccess(asyncFile -> pipeWithLimit(ctx, tempFile, asyncFile, effectiveLimit, onReady, onError))
                             .onFailure(err -> {
                                 vertx.fileSystem().delete(tempPathStr);
                                 ctx.request().resume();
@@ -66,6 +77,7 @@ public class TempFileUploadStreamer {
             RoutingContext ctx,
             Path tempFile,
             AsyncFile asyncFile,
+            long maxUploadBytes,
             Consumer<Path> onReady,
             Consumer<Throwable> onError
     ) {
@@ -81,6 +93,22 @@ public class TempFileUploadStreamer {
         AtomicLong totalBytes = new AtomicLong(0L);
         AtomicBoolean finished = new AtomicBoolean(false);
 
+        // Increase AsyncFile write queue from Vert.x default 128 KB to 512 KB for smooth multi-MB streaming,
+        // and register drain/exception handlers ONCE before attaching the request chunk handler.
+        asyncFile.setWriteQueueMaxSize(512 * 1024);
+        asyncFile.exceptionHandler(err -> {
+            if (finished.compareAndSet(false, true)) {
+                ctx.request().pause();
+                asyncFile.close().onComplete(v -> vertx.fileSystem().delete(tempFile.toString()));
+                onError.accept(err);
+            }
+        });
+        asyncFile.drainHandler(v -> {
+            if (!finished.get()) {
+                ctx.request().resume();
+            }
+        });
+
         ctx.request()
                 .exceptionHandler(err -> {
                     if (finished.compareAndSet(false, true)) {
@@ -92,18 +120,21 @@ public class TempFileUploadStreamer {
                     if (finished.get()) {
                         return;
                     }
-                    if (totalBytes.addAndGet(chunk.length()) > MAX_UPLOAD_BYTES) {
+                    if (totalBytes.addAndGet(chunk.length()) > maxUploadBytes) {
                         if (finished.compareAndSet(false, true)) {
                             ctx.request().pause();
                             asyncFile.close().onComplete(v -> vertx.fileSystem().delete(tempFile.toString()));
-                            onError.accept(new DavException(413, "Upload exceeds maximum size of " + MAX_UPLOAD_BYTES + " bytes"));
+                            onError.accept(new DavException(413, "Upload exceeds maximum size of " + maxUploadBytes + " bytes"));
                         }
                         return;
                     }
                     asyncFile.write(chunk);
                     if (asyncFile.writeQueueFull()) {
                         ctx.request().pause();
-                        asyncFile.drainHandler(v -> ctx.request().resume());
+                        // Guard against drain completing before pause() took effect
+                        if (!asyncFile.writeQueueFull() && !finished.get()) {
+                            ctx.request().resume();
+                        }
                     }
                 })
                 .endHandler(v -> {

@@ -114,6 +114,7 @@ public class RateLimitAndAbuseFilter {
 
         boolean authSensitive = isAuthOrManagementPath(path);
         boolean readMethod = !authSensitive && isReadMethod(ctx.request().method().name());
+        boolean chunkUpload = !authSensitive && !readMethod && isChunkUploadPut(ctx.request().method().name(), path);
 
         int limit;
         String tierLabel;
@@ -126,6 +127,12 @@ public class RateLimitAndAbuseFilter {
             limit = readLimitOverride != null ? readLimitOverride : config.security().rateLimitReadRequestsPerMinute();
             tierLabel = "read";
             bucketPrefix = "read:";
+        } else if (chunkUpload) {
+            limit = generalLimitOverride != null
+                    ? generalLimitOverride
+                    : config.security().rateLimitChunkRequestsPerMinute();
+            tierLabel = "chunk-upload";
+            bucketPrefix = "chunk:";
         } else {
             limit = generalLimitOverride != null ? generalLimitOverride : config.security().rateLimitRequestsPerMinute();
             tierLabel = "write";
@@ -176,6 +183,28 @@ public class RateLimitAndAbuseFilter {
         }
 
         ctx.next();
+    }
+
+    private boolean isChunkUploadPut(String method, String path) {
+        if (!"PUT".equalsIgnoreCase(method) || path == null) {
+            return false;
+        }
+        if (config == null || config.webdav() == null || config.webdav().chunkedUploads() == null
+                || !config.webdav().chunkedUploads().enabled()) {
+            return false;
+        }
+        String rawPrefix = config.webdav().chunkedUploads().stagingPrefix();
+        if (rawPrefix == null || rawPrefix.isBlank()) {
+            return false;
+        }
+        String normalized = rawPrefix.trim();
+        if (!normalized.startsWith("/")) {
+            normalized = "/" + normalized;
+        }
+        while (normalized.endsWith("/") && normalized.length() > 1) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return path.startsWith(normalized + "/");
     }
 
     private static boolean isReadMethod(String method) {

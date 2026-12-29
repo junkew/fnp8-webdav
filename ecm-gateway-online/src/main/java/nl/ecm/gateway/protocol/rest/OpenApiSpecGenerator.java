@@ -19,7 +19,9 @@ public final class OpenApiSpecGenerator {
                 // System & Auth
                 .put("/api/v1/openapi.json", op("get", "OpenAPI 3.1.0 JSON contract", "System", "GenericObject", null))
                 .put("/api/v1/info", op("get", "Gateway capabilities, active backends, and caller identity", "System", "GatewayInfo", null))
-                .put("/api/v1/auth/webdav-token", op("get", "Retrieve short-lived personal WebDAV OIDC token & UNC details", "System", "WebDavTokenInfo", null))
+                .put("/api/v1/auth/webdav-token", new JsonObject()
+                        .put("get", singleOp("Issue short revocable WebDAV Phantom Token (ecm_dav_...) & mount details", "System", "WebDavTokenInfo", null))
+                        .put("delete", singleOp("Revoke all active WebDAV Phantom Tokens for caller", "System", "OkResponse", null)))
 
                 // Search & FileNet CBR
                 .put("/api/v1/search", op("get", "Server-side search (FileNet CPE native CBR/SearchSQL or tree scan)", "Search", "SearchResult", null))

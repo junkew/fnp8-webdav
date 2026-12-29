@@ -31,13 +31,25 @@ public class OptionsHandler implements WebDavMethodHandler {
         String allow = registry.allowHeader(ctx.repository());
         String dav = registry.davComplianceHeader(ctx.repository());
 
-        ctx.response()
+        var res = ctx.response()
                 .setStatusCode(200)
                 .putHeader("Allow", allow)
                 .putHeader("Public", allow)
                 .putHeader("DAV", dav)
                 .putHeader("Accept-Ranges", "bytes")
-                .putHeader("Content-Length", "0")
-                .end();
+                .putHeader("Content-Length", "0");
+
+        if (!ctx.repository().isReadOnly()
+                && ctx.config() != null
+                && ctx.config().webdav() != null
+                && ctx.config().webdav().chunkedUploads() != null
+                && ctx.config().webdav().chunkedUploads().enabled()) {
+            res.putHeader("OC-Chunked", "1");
+            String prefix = ctx.config().webdav().chunkedUploads().stagingPrefix();
+            if (prefix != null && !prefix.isBlank()) {
+                res.putHeader("X-ECM-Chunked-Upload-Prefix", prefix.trim());
+            }
+        }
+        res.end();
     }
 }

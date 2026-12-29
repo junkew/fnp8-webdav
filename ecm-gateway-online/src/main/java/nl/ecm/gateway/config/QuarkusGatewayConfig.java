@@ -119,6 +119,10 @@ public interface QuarkusGatewayConfig extends GatewayConfig {
         int rateLimitRequestsPerMinute();
 
         @Override
+        @WithDefault("2000")
+        int rateLimitChunkRequestsPerMinute();
+
+        @Override
         @WithDefault("60")
         int rateLimitAuthRequestsPerMinute();
 
@@ -165,6 +169,43 @@ public interface QuarkusGatewayConfig extends GatewayConfig {
         @Override
         @WithDefault("true")
         boolean msWdvmeEnabled();
+
+        @Override
+        @WithDefault("480")
+        int tokenTtlMinutes();
+
+        @Override
+        QuarkusChunkedUploadConfig chunkedUploads();
+    }
+
+    interface QuarkusChunkedUploadConfig extends ChunkedUploadConfig {
+        @Override
+        @WithDefault("true")
+        boolean enabled();
+
+        @Override
+        @WithDefault("/dav/uploads")
+        String stagingPrefix();
+
+        @Override
+        @WithDefault("./sandbox-state/uploads")
+        String stagingDir();
+
+        @Override
+        @WithDefault("104857600")
+        long maxChunkBytes();
+
+        @Override
+        @WithDefault("5368709120")
+        long maxTotalBytes();
+
+        @Override
+        @WithDefault("120")
+        int ttlMinutes();
+
+        @Override
+        @WithDefault("10")
+        int maxActivePerUser();
     }
 
     interface QuarkusFileSystemConfig extends FileSystemConfig {

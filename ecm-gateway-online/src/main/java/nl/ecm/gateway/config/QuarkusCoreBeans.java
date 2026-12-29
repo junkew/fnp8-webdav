@@ -42,6 +42,7 @@ import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.core.state.FileSystemAppStateStore;
 import nl.ecm.gateway.core.state.PostgresAppStateStore;
 import nl.ecm.gateway.core.state.PostgresDataSourceProvider;
+import nl.ecm.gateway.core.upload.FileSystemChunkedUploadStore;
 import nl.ecm.gateway.core.visibility.FolderAttributeWritePolicy;
 import nl.ecm.gateway.core.visibility.HiddenContainerPropertyPolicy;
 import nl.ecm.gateway.core.visibility.HiddenPathVisibilityPolicy;
@@ -129,6 +130,12 @@ public class QuarkusCoreBeans {
             PostgresLockManager postgresLockManager
     ) {
         return new DelegatingLockManager(config, postgresProvider, inMemoryLockManager, postgresLockManager);
+    }
+
+    @Produces
+    @ApplicationScoped
+    public FileSystemChunkedUploadStore fileSystemChunkedUploadStore(GatewayConfig config) {
+        return new FileSystemChunkedUploadStore(config);
     }
 
     // --- Repositories & FileNet P8 Backend ---

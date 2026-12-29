@@ -63,6 +63,9 @@ public class WebDavRouterRegistrar {
     @Inject
     WebDavRbacEnforcer rbacEnforcer;
 
+    @Inject
+    WebDavChunkedUploadHandler chunkedUploadHandler;
+
     void registerRoutes(@Observes Router router) {
         router.route("/*").order(-1000).handler(ctx -> {
             if (isNonWebDavRoute(ctx)) {
@@ -111,14 +114,27 @@ public class WebDavRouterRegistrar {
             return;
         }
         if (handler.streamsRequestBody()) {
-            uploadStreamer.streamToTempFile(
-                    ctx,
-                    "ecm-webdav-put-",
-                    tempFile -> runOnVirtualThread(ctx, handler, null, tempFile),
-                    err -> sendError(ctx, err instanceof DavException de
-                            ? de
-                            : DavException.internalError("Failed streaming request body", err))
-            );
+            boolean staging = chunkedUploadHandler.isStagingPath(ctx.request().path());
+            if (staging) {
+                uploadStreamer.streamToTempFile(
+                        ctx,
+                        "ecm-webdav-chunk-",
+                        chunkedUploadHandler.maxChunkBytes(),
+                        tempFile -> runOnVirtualThread(ctx, handler, null, tempFile),
+                        err -> sendError(ctx, err instanceof DavException de
+                                ? de
+                                : DavException.internalError("Failed streaming chunk upload body", err))
+                );
+            } else {
+                uploadStreamer.streamToTempFile(
+                        ctx,
+                        "ecm-webdav-put-",
+                        tempFile -> runOnVirtualThread(ctx, handler, null, tempFile),
+                        err -> sendError(ctx, err instanceof DavException de
+                                ? de
+                                : DavException.internalError("Failed streaming request body", err))
+                );
+            }
             return;
         }
 
@@ -179,6 +195,13 @@ public class WebDavRouterRegistrar {
                 GatewayPrincipal principal = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL);
                 if (principal == null) {
                     throw DavException.unauthorized("Authentication required");
+                }
+                if (chunkedUploadHandler.isStagingPath(path)) {
+                    DavContext davContext = new DavContext(
+                            ctx, path, principal, repo, config, wireTapFilter, bufferedBody, streamedBodyFile
+                    );
+                    chunkedUploadHandler.handle(davContext);
+                    return;
                 }
                 rbacEnforcer.enforce(handler.method(), principal, path, repo);
                 DavContext davContext = new DavContext(
