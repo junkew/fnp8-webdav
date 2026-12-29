@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -19,12 +20,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.json.CoreJson;
 import nl.ecm.gateway.core.rbac.DefaultRoleCatalog;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
@@ -36,14 +36,20 @@ import nl.ecm.gateway.core.rbac.RoleDefinition;
  * <p>Persists {@code roles.json}, {@code acls.json}, {@code favorites/<hash>.json}, and
  * {@code subscriptions/<hash>.json} atomically under {@code gateway.state.filesystem-dir}.
  */
-@ApplicationScoped
 public class FileSystemAppStateStore implements AppStateStore {
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
 
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private volatile Path rootDirOverride;
+
+    public FileSystemAppStateStore() {
+        this(null);
+    }
+
+    public FileSystemAppStateStore(GatewayConfig config) {
+        this.config = config;
+    }
 
     public void setRootDirOverride(Path override) {
         this.rootDirOverride = override;
@@ -464,11 +470,11 @@ public class FileSystemAppStateStore implements AppStateStore {
             if (all.size() > 1000) {
                 all = new ArrayList<>(all.subList(0, 1000));
             }
-            JsonArray arr = new JsonArray();
+            ArrayNode arr = CoreJson.arrayNode();
             for (AclAuditEntry e : all) {
                 arr.add(e.toJson());
             }
-            writeAtomic(rootDir().resolve("acl-audit.json"), arr.encodePrettily());
+            writeAtomic(rootDir().resolve("acl-audit.json"), CoreJson.encodePrettily(arr));
         } finally {
             lock.writeLock().unlock();
         }
@@ -507,9 +513,9 @@ public class FileSystemAppStateStore implements AppStateStore {
         if (!Files.isRegularFile(file)) {
             return list;
         }
-        JsonArray arr = readJsonArray(file);
+        ArrayNode arr = readJsonArray(file);
         for (int i = 0; i < arr.size(); i++) {
-            JsonObject obj = arr.getJsonObject(i);
+            ObjectNode obj = CoreJson.getObjectAt(arr, i);
             if (obj != null) {
                 list.add(AclAuditEntry.fromJson(obj));
             }
@@ -530,7 +536,7 @@ public class FileSystemAppStateStore implements AppStateStore {
             Path metaFile = dir.resolve(key + ".json");
             Path dataFile = dir.resolve(key + ".bin");
             Files.write(dataFile, file.content());
-            JsonObject meta = new JsonObject()
+            ObjectNode meta = CoreJson.objectNode()
                     .put("path", file.path())
                     .put("ownerUser", file.ownerUser())
                     .put("contentType", file.contentType())
@@ -539,7 +545,7 @@ public class FileSystemAppStateStore implements AppStateStore {
                     .put("createdAt", file.createdAt().toString())
                     .put("updatedAt", file.updatedAt().toString())
                     .put("expiresAt", file.expiresAt().toString());
-            writeAtomic(metaFile, meta.encode());
+            writeAtomic(metaFile, CoreJson.encode(meta));
         } catch (IOException e) {
             throw new IllegalStateException("Failed writing staged temp file " + file.path(), e);
         } finally {
@@ -561,21 +567,21 @@ public class FileSystemAppStateStore implements AppStateStore {
             if (!Files.isRegularFile(metaFile)) {
                 return Optional.empty();
             }
-            JsonObject meta = new JsonObject(Files.readString(metaFile, StandardCharsets.UTF_8));
-            Instant expiresAt = Instant.parse(meta.getString("expiresAt"));
+            ObjectNode meta = CoreJson.parseObject(Files.readString(metaFile, StandardCharsets.UTF_8));
+            Instant expiresAt = Instant.parse(CoreJson.getString(meta, "expiresAt"));
             if (expiresAt.isBefore(Instant.now())) {
                 return Optional.empty();
             }
             byte[] bytes = Files.isRegularFile(dataFile) ? Files.readAllBytes(dataFile) : new byte[0];
             return Optional.of(new StagedTempFile(
-                    meta.getString("path", path.value()),
-                    meta.getString("ownerUser", ""),
-                    meta.getString("contentType", "application/octet-stream"),
+                    CoreJson.getString(meta, "path", path.value()),
+                    CoreJson.getString(meta, "ownerUser", ""),
+                    CoreJson.getString(meta, "contentType", "application/octet-stream"),
                     bytes,
-                    meta.getString("backupOfPath"),
-                    meta.getString("etag", ""),
-                    Instant.parse(meta.getString("createdAt")),
-                    Instant.parse(meta.getString("updatedAt")),
+                    CoreJson.getString(meta, "backupOfPath"),
+                    CoreJson.getString(meta, "etag", ""),
+                    Instant.parse(CoreJson.getString(meta, "createdAt")),
+                    Instant.parse(CoreJson.getString(meta, "updatedAt")),
                     expiresAt
             ));
         } catch (Exception e) {
@@ -610,9 +616,9 @@ public class FileSystemAppStateStore implements AppStateStore {
         if (!Files.isRegularFile(file)) {
             return map;
         }
-        JsonArray arr = readJsonArray(file);
+        ArrayNode arr = readJsonArray(file);
         for (int i = 0; i < arr.size(); i++) {
-            JsonObject obj = arr.getJsonObject(i);
+            ObjectNode obj = CoreJson.getObjectAt(arr, i);
             if (obj != null) {
                 DepartmentScope s = DepartmentScope.fromJson(obj);
                 map.put(s.scopeId(), s);
@@ -622,11 +628,11 @@ public class FileSystemAppStateStore implements AppStateStore {
     }
 
     private void writeScopesInternal(Map<String, DepartmentScope> scopes) {
-        JsonArray arr = new JsonArray();
+        ArrayNode arr = CoreJson.arrayNode();
         for (DepartmentScope s : scopes.values()) {
             arr.add(s.toJson());
         }
-        writeAtomic(rootDir().resolve("scopes.json"), arr.encodePrettily());
+        writeAtomic(rootDir().resolve("scopes.json"), CoreJson.encodePrettily(arr));
     }
 
     private Map<String, Map<String, String>> readNodeMetadataInternal() {
@@ -640,13 +646,17 @@ public class FileSystemAppStateStore implements AppStateStore {
             if (raw.isEmpty()) {
                 return map;
             }
-            JsonObject root = new JsonObject(raw);
-            for (String pathKey : root.fieldNames()) {
-                JsonObject propsObj = root.getJsonObject(pathKey);
+            ObjectNode root = CoreJson.parseObject(raw);
+            Iterator<String> pathIt = root.fieldNames();
+            while (pathIt.hasNext()) {
+                String pathKey = pathIt.next();
+                ObjectNode propsObj = CoreJson.getObject(root, pathKey);
                 if (propsObj != null) {
                     Map<String, String> props = new LinkedHashMap<>();
-                    for (String k : propsObj.fieldNames()) {
-                        String v = propsObj.getString(k);
+                    Iterator<String> keyIt = propsObj.fieldNames();
+                    while (keyIt.hasNext()) {
+                        String k = keyIt.next();
+                        String v = CoreJson.getString(propsObj, k);
                         if (v != null) {
                             props.put(k, v);
                         }
@@ -660,15 +670,15 @@ public class FileSystemAppStateStore implements AppStateStore {
     }
 
     private void writeNodeMetadataInternal(Map<String, Map<String, String>> map) {
-        JsonObject root = new JsonObject();
+        ObjectNode root = CoreJson.objectNode();
         for (Map.Entry<String, Map<String, String>> entry : map.entrySet()) {
-            JsonObject obj = new JsonObject();
+            ObjectNode obj = CoreJson.objectNode();
             for (Map.Entry<String, String> prop : entry.getValue().entrySet()) {
                 obj.put(prop.getKey(), prop.getValue());
             }
-            root.put(entry.getKey(), obj);
+            root.set(entry.getKey(), obj);
         }
-        writeAtomic(rootDir().resolve("node-metadata.json"), root.encodePrettily());
+        writeAtomic(rootDir().resolve("node-metadata.json"), CoreJson.encodePrettily(root));
     }
 
     private Path rootDir() {
@@ -690,9 +700,9 @@ public class FileSystemAppStateStore implements AppStateStore {
             }
             return map;
         }
-        JsonArray arr = readJsonArray(file);
+        ArrayNode arr = readJsonArray(file);
         for (int i = 0; i < arr.size(); i++) {
-            JsonObject obj = arr.getJsonObject(i);
+            ObjectNode obj = CoreJson.getObjectAt(arr, i);
             if (obj != null) {
                 RoleDefinition role = RoleDefinition.fromJson(obj);
                 map.put(role.roleId(), role);
@@ -702,11 +712,11 @@ public class FileSystemAppStateStore implements AppStateStore {
     }
 
     private void writeRolesInternal(Map<String, RoleDefinition> roles) {
-        JsonArray arr = new JsonArray();
+        ArrayNode arr = CoreJson.arrayNode();
         for (RoleDefinition r : roles.values()) {
             arr.add(r.toJson());
         }
-        writeAtomic(rootDir().resolve("roles.json"), arr.encodePrettily());
+        writeAtomic(rootDir().resolve("roles.json"), CoreJson.encodePrettily(arr));
     }
 
     private Map<String, NodeAcl> readAclsInternal() {
@@ -715,9 +725,9 @@ public class FileSystemAppStateStore implements AppStateStore {
         if (!Files.isRegularFile(file)) {
             return map;
         }
-        JsonArray arr = readJsonArray(file);
+        ArrayNode arr = readJsonArray(file);
         for (int i = 0; i < arr.size(); i++) {
-            JsonObject obj = arr.getJsonObject(i);
+            ObjectNode obj = CoreJson.getObjectAt(arr, i);
             if (obj != null) {
                 NodeAcl acl = NodeAcl.fromJson(obj);
                 map.put(acl.path().value(), acl);
@@ -727,11 +737,11 @@ public class FileSystemAppStateStore implements AppStateStore {
     }
 
     private void writeAclsInternal(Map<String, NodeAcl> acls) {
-        JsonArray arr = new JsonArray();
+        ArrayNode arr = CoreJson.arrayNode();
         for (NodeAcl a : acls.values()) {
             arr.add(a.toJson());
         }
-        writeAtomic(rootDir().resolve("acls.json"), arr.encodePrettily());
+        writeAtomic(rootDir().resolve("acls.json"), CoreJson.encodePrettily(arr));
     }
 
     private Map<String, UserFavorite> readFavoritesInternal(String userId) {
@@ -740,9 +750,9 @@ public class FileSystemAppStateStore implements AppStateStore {
         if (!Files.isRegularFile(file)) {
             return map;
         }
-        JsonArray arr = readJsonArray(file);
+        ArrayNode arr = readJsonArray(file);
         for (int i = 0; i < arr.size(); i++) {
-            JsonObject obj = arr.getJsonObject(i);
+            ObjectNode obj = CoreJson.getObjectAt(arr, i);
             if (obj != null) {
                 UserFavorite fav = UserFavorite.fromJson(obj);
                 map.put(fav.nodePath(), fav);
@@ -752,11 +762,11 @@ public class FileSystemAppStateStore implements AppStateStore {
     }
 
     private void writeFavoritesInternal(String userId, Map<String, UserFavorite> favs) {
-        JsonArray arr = new JsonArray();
+        ArrayNode arr = CoreJson.arrayNode();
         for (UserFavorite f : favs.values()) {
             arr.add(f.toJson());
         }
-        writeAtomic(userFile("favorites", userId), arr.encodePrettily());
+        writeAtomic(userFile("favorites", userId), CoreJson.encodePrettily(arr));
     }
 
     private Map<String, UserSubscription> readSubscriptionsInternal(String userId) {
@@ -765,9 +775,9 @@ public class FileSystemAppStateStore implements AppStateStore {
         if (!Files.isRegularFile(file)) {
             return map;
         }
-        JsonArray arr = readJsonArray(file);
+        ArrayNode arr = readJsonArray(file);
         for (int i = 0; i < arr.size(); i++) {
-            JsonObject obj = arr.getJsonObject(i);
+            ObjectNode obj = CoreJson.getObjectAt(arr, i);
             if (obj != null) {
                 UserSubscription sub = UserSubscription.fromJson(obj);
                 map.put(sub.nodePath(), sub);
@@ -777,21 +787,21 @@ public class FileSystemAppStateStore implements AppStateStore {
     }
 
     private void writeSubscriptionsInternal(String userId, Map<String, UserSubscription> subs) {
-        JsonArray arr = new JsonArray();
+        ArrayNode arr = CoreJson.arrayNode();
         for (UserSubscription s : subs.values()) {
             arr.add(s.toJson());
         }
-        writeAtomic(userFile("subscriptions", userId), arr.encodePrettily());
+        writeAtomic(userFile("subscriptions", userId), CoreJson.encodePrettily(arr));
     }
 
     private Path userFile(String category, String userId) {
         return rootDir().resolve(category).resolve(hashKey(userId.trim().toLowerCase(Locale.ROOT)) + ".json");
     }
 
-    private static JsonArray readJsonArray(Path file) {
+    private static ArrayNode readJsonArray(Path file) {
         try {
             String content = Files.readString(file, StandardCharsets.UTF_8).trim();
-            return content.isEmpty() ? new JsonArray() : new JsonArray(content);
+            return content.isEmpty() ? CoreJson.arrayNode() : CoreJson.parseArray(content);
         } catch (IOException e) {
             throw new IllegalStateException("Failed reading app state file " + file, e);
         }

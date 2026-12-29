@@ -14,8 +14,6 @@ import com.filenet.api.core.Document;
 import com.filenet.api.core.Folder;
 import com.filenet.api.query.SearchSQL;
 import com.filenet.api.query.SearchScope;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
@@ -33,20 +31,20 @@ import org.slf4j.LoggerFactory;
  * {@code setTimeLimit} safety guards) so searching across thousands of folders takes a single
  * millisecond-range call rather than thousands of WebDAV {@code PROPFIND} requests.
  */
-@ApplicationScoped
 public class FileNetSearchAdapter implements NodeSearchPort {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileNetSearchAdapter.class);
     private static final int QUERY_TIME_LIMIT_SECONDS = 10;
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
+    private final FNClient fnClient;
+    private final FileNetNodeMapper mapper;
 
-    @Inject
-    FNClient fnClient;
-
-    @Inject
-    FileNetNodeMapper mapper;
+    public FileNetSearchAdapter(GatewayConfig config, FNClient fnClient, FileNetNodeMapper mapper) {
+        this.config = config;
+        this.fnClient = fnClient;
+        this.mapper = mapper;
+    }
 
     @Override
     public String backendName() {

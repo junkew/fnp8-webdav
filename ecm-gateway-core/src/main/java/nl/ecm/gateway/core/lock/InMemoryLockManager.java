@@ -10,8 +10,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.enterprise.inject.Typed;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.port.DavLock;
@@ -24,8 +22,6 @@ import nl.ecm.gateway.core.port.LockManager;
  *
  * <p>Selected by {@link DelegatingLockManager} in single-pod / local dev / test mode.
  */
-@ApplicationScoped
-@Typed(InMemoryLockManager.class)
 public class InMemoryLockManager implements LockManager {
 
     private final Map<String, DavLock> locksByToken = new ConcurrentHashMap<>();

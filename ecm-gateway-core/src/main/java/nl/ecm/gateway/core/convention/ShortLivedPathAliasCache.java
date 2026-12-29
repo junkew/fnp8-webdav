@@ -11,8 +11,6 @@ import java.util.Optional;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.state.PostgresDataSourceProvider;
 import org.slf4j.Logger;
@@ -26,7 +24,6 @@ import org.slf4j.LoggerFactory;
  * <p>Uses bounded Caffeine cache locally and automatically persists aliases in PostgreSQL
  * ({@code ecm_path_aliases}) when multi-pod PostgreSQL state is active.
  */
-@ApplicationScoped
 public class ShortLivedPathAliasCache {
 
     private static final Logger LOG = LoggerFactory.getLogger(ShortLivedPathAliasCache.class);
@@ -38,7 +35,6 @@ public class ShortLivedPathAliasCache {
 
     private final PostgresDataSourceProvider postgresProvider;
 
-    @Inject
     public ShortLivedPathAliasCache(PostgresDataSourceProvider postgresProvider) {
         this.postgresProvider = postgresProvider;
     }

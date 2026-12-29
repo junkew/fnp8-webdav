@@ -12,8 +12,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.filenet.api.constants.AccessRight;
-import io.vertx.core.json.JsonObject;
 import nl.ecm.gateway.backend.filenet.FileNetEnvironmentConfig;
 import nl.ecm.gateway.backend.filesystem.LocalFileSystemDavRepository;
 import nl.ecm.gateway.core.convention.BuiltInFileNamingConventionRule;
@@ -48,13 +48,13 @@ class CoreHardeningAndBatchTest {
                 | AccessRight.DELETE_AS_INT
                 | AccessRight.WRITE_ACL_AS_INT;
 
-        JsonObject decodedDoc = FileNetAccessMaskDecoder.decode(dangerousMask, false);
-        assertEquals("CUSTOM", decodedDoc.getString("matchedLevelCode"));
-        assertNotEquals("VIEW_CONTENT", decodedDoc.getString("matchedLevelCode"));
+        ObjectNode decodedDoc = FileNetAccessMaskDecoder.decode(dangerousMask, false);
+        assertEquals("CUSTOM", decodedDoc.path("matchedLevelCode").asText());
+        assertNotEquals("VIEW_CONTENT", decodedDoc.path("matchedLevelCode").asText());
 
-        JsonObject decodedCleanReader = FileNetAccessMaskDecoder.decode(
+        ObjectNode decodedCleanReader = FileNetAccessMaskDecoder.decode(
                 FileNetAccessMaskDecoder.VIEW_CONTENT_MASK, false);
-        assertEquals("VIEW_CONTENT", decodedCleanReader.getString("matchedLevelCode"));
+        assertEquals("VIEW_CONTENT", decodedCleanReader.path("matchedLevelCode").asText());
     }
 
     @Test

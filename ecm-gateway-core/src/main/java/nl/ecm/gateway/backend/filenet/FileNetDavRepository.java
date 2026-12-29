@@ -37,8 +37,6 @@ import com.filenet.api.property.PropertyFilter;
 import com.filenet.api.query.SearchSQL;
 import com.filenet.api.query.SearchScope;
 import com.filenet.api.util.Id;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.backend.filenet.FNClient.AuthenticatedScope;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.ChildQueryHint;
@@ -66,7 +64,6 @@ import org.slf4j.LoggerFactory;
  * <p>Delegates node/property mapping to {@link FileNetNodeMapper}, version lifecycle operations
  * to {@link FileNetVersionOperations}, and visibility/junk filtering to {@code FilteringDavRepository}.
  */
-@ApplicationScoped
 public class FileNetDavRepository implements DavRepository, DavVersionRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileNetDavRepository.class);
@@ -74,17 +71,22 @@ public class FileNetDavRepository implements DavRepository, DavVersionRepository
     private static final String WIN32_NS = "urn:schemas-microsoft-com:";
     private static final int MAX_LIST_CHILDREN = 5_000;
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
+    private final FNClient fnClient;
+    private final FileNetNodeMapper mapper;
+    private final FileNetVersionOperations versions;
 
-    @Inject
-    FNClient fnClient;
-
-    @Inject
-    FileNetNodeMapper mapper;
-
-    @Inject
-    FileNetVersionOperations versions;
+    public FileNetDavRepository(
+            GatewayConfig config,
+            FNClient fnClient,
+            FileNetNodeMapper mapper,
+            FileNetVersionOperations versions
+    ) {
+        this.config = config;
+        this.fnClient = fnClient;
+        this.mapper = mapper;
+        this.versions = versions;
+    }
 
     @Override
     public String backendName() {

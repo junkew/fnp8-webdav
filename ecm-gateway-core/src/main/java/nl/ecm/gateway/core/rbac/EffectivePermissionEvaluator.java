@@ -15,8 +15,6 @@ import java.util.Set;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.state.AppStateStore;
@@ -27,13 +25,19 @@ import nl.ecm.gateway.core.state.AppStateStoreRegistry;
  * using top-down inheritance (matching FileNet P8 / NTFS), explicit inheritance breaks, configurable
  * {@link RoleDefinition} profiles, and strict {@code DENY}-wins precedence.
  */
-@ApplicationScoped
 public class EffectivePermissionEvaluator {
 
     private static final Duration ROLE_CACHE_TTL = Duration.ofSeconds(30);
 
-    @Inject
-    AppStateStoreRegistry stateRegistry;
+    private final AppStateStoreRegistry stateRegistry;
+
+    public EffectivePermissionEvaluator() {
+        this(null);
+    }
+
+    public EffectivePermissionEvaluator(AppStateStoreRegistry stateRegistry) {
+        this.stateRegistry = stateRegistry;
+    }
 
     private final Cache<String, Map<String, RoleDefinition>> roleIndexCache = Caffeine.newBuilder()
             .maximumSize(8)

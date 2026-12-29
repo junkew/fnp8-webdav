@@ -5,8 +5,6 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.port.DavLock;
@@ -17,20 +15,24 @@ import nl.ecm.gateway.core.state.PostgresDataSourceProvider;
  * Active {@link LockManager} facade routing lock operations to either {@link InMemoryLockManager}
  * (single-pod / local dev / tests) or {@link PostgresLockManager} (multi-pod OpenShift cluster).
  */
-@ApplicationScoped
 public class DelegatingLockManager implements LockManager {
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
+    private final PostgresDataSourceProvider postgresProvider;
+    private final InMemoryLockManager inMemoryLockManager;
+    private final PostgresLockManager postgresLockManager;
 
-    @Inject
-    PostgresDataSourceProvider postgresProvider;
-
-    @Inject
-    InMemoryLockManager inMemoryLockManager;
-
-    @Inject
-    PostgresLockManager postgresLockManager;
+    public DelegatingLockManager(
+            GatewayConfig config,
+            PostgresDataSourceProvider postgresProvider,
+            InMemoryLockManager inMemoryLockManager,
+            PostgresLockManager postgresLockManager
+    ) {
+        this.config = config;
+        this.postgresProvider = postgresProvider;
+        this.inMemoryLockManager = inMemoryLockManager;
+        this.postgresLockManager = postgresLockManager;
+    }
 
     public LockManager active() {
         String configured = config != null && config.cluster() != null && config.cluster().lockBackend() != null

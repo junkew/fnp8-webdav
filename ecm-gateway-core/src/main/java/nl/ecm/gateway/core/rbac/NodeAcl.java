@@ -4,9 +4,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Node-level ACL specification stored per ECM folder/document path, supporting top-down inheritance
@@ -31,34 +32,35 @@ public record NodeAcl(
         return new NodeAcl(path, !path.isRoot(), List.of(), Instant.now(), "system");
     }
 
-    public JsonObject toJson() {
-        JsonArray arr = new JsonArray();
+    public ObjectNode toJson() {
+        ArrayNode arr = CoreJson.arrayNode();
         for (AclAssignment a : localAssignments) {
             arr.add(a.toJson());
         }
-        return new JsonObject()
+        ObjectNode obj = CoreJson.objectNode()
                 .put("path", path.value())
                 .put("inheritFromParent", inheritFromParent)
-                .put("localAssignments", arr)
                 .put("updatedAt", updatedAt.toString())
                 .put("updatedBy", updatedBy);
+        obj.set("localAssignments", arr);
+        return obj;
     }
 
-    public static NodeAcl fromJson(JsonObject json) {
-        DavPath path = DavPath.of(json.getString("path", "/"));
-        boolean inherit = json.getBoolean("inheritFromParent", !path.isRoot());
+    public static NodeAcl fromJson(ObjectNode json) {
+        DavPath path = DavPath.of(CoreJson.getString(json, "path", "/"));
+        boolean inherit = CoreJson.getBoolean(json, "inheritFromParent", !path.isRoot());
         List<AclAssignment> list = new ArrayList<>();
-        JsonArray arr = json.getJsonArray("localAssignments");
+        ArrayNode arr = CoreJson.getArray(json, "localAssignments");
         if (arr != null) {
             for (int i = 0; i < arr.size(); i++) {
-                JsonObject item = arr.getJsonObject(i);
+                ObjectNode item = CoreJson.getObjectAt(arr, i);
                 if (item != null) {
                     list.add(AclAssignment.fromJson(item));
                 }
             }
         }
-        String updRaw = json.getString("updatedAt");
+        String updRaw = CoreJson.getString(json, "updatedAt");
         Instant upd = (updRaw == null || updRaw.isBlank()) ? Instant.now() : Instant.parse(updRaw.trim());
-        return new NodeAcl(path, inherit, list, upd, json.getString("updatedBy", "system"));
+        return new NodeAcl(path, inherit, list, upd, CoreJson.getString(json, "updatedBy", "system"));
     }
 }

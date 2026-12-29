@@ -1,12 +1,10 @@
 package nl.ecm.gateway.core.state;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.enterprise.inject.Instance;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,19 +13,20 @@ import org.slf4j.LoggerFactory;
  * CDI Plugin Registry selecting the active {@link AppStateStore} ({@code filesystem} for fast local
  * development or {@code postgresql} for MicroShift/production) via {@code gateway.state.backend}.
  */
-@ApplicationScoped
 public class AppStateStoreRegistry {
 
     private static final Logger LOG = LoggerFactory.getLogger(AppStateStoreRegistry.class);
 
-    @Inject
-    GatewayConfig config;
-
-    @Inject
-    Instance<AppStateStore> stores;
+    private final GatewayConfig config;
+    private final List<AppStateStore> stores;
 
     private volatile Map<String, AppStateStore> indexed;
     private volatile String activeOverride;
+
+    public AppStateStoreRegistry(GatewayConfig config, List<AppStateStore> stores) {
+        this.config = config;
+        this.stores = stores == null ? List.of() : List.copyOf(stores);
+    }
 
     public void setActiveOverride(String backendName) {
         this.activeOverride = backendName;

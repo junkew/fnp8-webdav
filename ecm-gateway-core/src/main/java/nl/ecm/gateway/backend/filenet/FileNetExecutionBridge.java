@@ -5,8 +5,6 @@ import java.util.function.Function;
 import javax.security.auth.Subject;
 
 import com.filenet.api.core.ObjectStore;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 
@@ -15,11 +13,13 @@ import nl.ecm.gateway.core.domain.GatewayPrincipal;
  *
  * <p>New code should inject {@link FNClient} directly.
  */
-@ApplicationScoped
 public class FileNetExecutionBridge {
 
-    @Inject
-    FNClient fnClient;
+    private final FNClient fnClient;
+
+    public FileNetExecutionBridge(FNClient fnClient) {
+        this.fnClient = fnClient;
+    }
 
     public FileNetEnvironmentConfig environmentConfig() {
         return fnClient.environmentConfig();

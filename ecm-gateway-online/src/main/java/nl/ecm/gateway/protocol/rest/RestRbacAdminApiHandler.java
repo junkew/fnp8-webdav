@@ -34,6 +34,7 @@ import nl.ecm.gateway.core.state.AclAuditEntry;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.core.state.DepartmentScope;
+import nl.ecm.gateway.protocol.http.VertxJsonBridge;
 import nl.ecm.gateway.protocol.rest.AdminAuthorizationService.AdminContext;
 import nl.ecm.gateway.security.ContentDownloadRateLimiter;
 
@@ -79,14 +80,14 @@ public class RestRbacAdminApiHandler {
 
         JsonArray effectiveArr = new JsonArray();
         for (AclAssignment a : effective) {
-            effectiveArr.add(a.toJson());
+            effectiveArr.add(VertxJsonBridge.toVertx(a.toJson()));
         }
 
         JsonObject resp = new JsonObject()
                 .put("path", path.value())
                 .put("stateBackend", state.backendName())
                 .put("inheritFromParent", local.inheritFromParent())
-                .put("localAssignments", local.toJson().getJsonArray("localAssignments"))
+                .put("localAssignments", VertxJsonBridge.toVertx(local.toJson()).getJsonArray("localAssignments"))
                 .put("effectiveAssignments", effectiveArr)
                 .put("updatedAt", local.updatedAt().toString())
                 .put("updatedBy", local.updatedBy())
@@ -103,7 +104,7 @@ public class RestRbacAdminApiHandler {
                 && !"false".equalsIgnoreCase(ctx.request().getParam("includeNative"));
         if (wantNative) {
             try {
-                JsonObject nativeAcl = nativePort.get().inspectNativeAcl(principal, path);
+                JsonObject nativeAcl = VertxJsonBridge.toVertx(nativePort.get().inspectNativeAcl(principal, path));
                 enrichNativePermissions(nativeAcl, state.listRoles(), adminCtx, matchingScope.orElse(null));
                 resp.put("nativeAcl", nativeAcl);
                 resp.put("drift", computeNativeDrift(local, nativeAcl));
@@ -122,7 +123,7 @@ public class RestRbacAdminApiHandler {
         AdminContext adminCtx = adminAuth.resolveAdminContext(principal);
         DepartmentScope matchingScope = adminAuth.enforceScopeAccess(adminCtx, path);
 
-        JsonObject beforeNative = nativePort.inspectNativeAcl(principal, path);
+        JsonObject beforeNative = VertxJsonBridge.toVertx(nativePort.inspectNativeAcl(principal, path));
         adminAuth.enforceDualPathWriteAcl(principal, adminCtx, beforeNative, path);
 
         boolean beforeInherit = !Boolean.FALSE.equals(beforeNative.getBoolean("inheritParentPermissions", Boolean.TRUE));
@@ -135,7 +136,7 @@ public class RestRbacAdminApiHandler {
                 adminCtx, matchingScope, beforeNative, rawEntries
         );
 
-        JsonObject afterNative = nativePort.saveDirectNativeAcl(principal, path, nextInherit, finalEntries);
+        JsonObject afterNative = VertxJsonBridge.toVertx(nativePort.saveDirectNativeAcl(principal, path, nextInherit, finalEntries));
         AppStateStore state = stateRegistry.active();
         enrichNativePermissions(afterNative, state.listRoles(), adminCtx, matchingScope);
 
@@ -173,11 +174,11 @@ public class RestRbacAdminApiHandler {
         AdminContext adminCtx = adminAuth.resolveAdminContext(principal);
         DepartmentScope matchingScope = adminAuth.enforceScopeAccess(adminCtx, path);
         if (!dryRun) {
-            JsonObject currentNative = nativePort.inspectNativeAcl(principal, path);
+            JsonObject currentNative = VertxJsonBridge.toVertx(nativePort.inspectNativeAcl(principal, path));
             adminAuth.enforceDualPathWriteAcl(principal, adminCtx, currentNative, path);
         }
 
-        JsonObject result = nativePort.linkDocumentsToSecurityFolder(principal, path, recursive, dryRun);
+        JsonObject result = VertxJsonBridge.toVertx(nativePort.linkDocumentsToSecurityFolder(principal, path, recursive, dryRun));
         if (!dryRun) {
             adminAuth.recordAudit(
                     principal,
@@ -206,7 +207,7 @@ public class RestRbacAdminApiHandler {
         if (!adminCtx.isCentralAdmin()) {
             adminAuth.enforceScopeAccess(adminCtx, rootPath);
         }
-        JsonObject scan = nativePort.scanSubtreeNativeAcls(principal, rootPath, maxFolders);
+        JsonObject scan = VertxJsonBridge.toVertx(nativePort.scanSubtreeNativeAcls(principal, rootPath, maxFolders));
         List<RoleDefinition> allRoles = stateRegistry.active().listRoles();
         JsonArray folders = scan.getJsonArray("folders", new JsonArray());
         for (int i = 0; i < folders.size(); i++) {
@@ -240,7 +241,7 @@ public class RestRbacAdminApiHandler {
                     continue;
                 }
             }
-            out.add(entry.toJson());
+            out.add(VertxJsonBridge.toVertx(entry.toJson()));
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("total", out.size())
@@ -260,7 +261,7 @@ public class RestRbacAdminApiHandler {
                 if (item != null) {
                     JsonObject cleaned = item.copy();
                     cleaned.remove("inheritedFrom");
-                    localAssignments.add(AclAssignment.fromJson(cleaned));
+                    localAssignments.add(AclAssignment.fromJson(VertxJsonBridge.toJackson(cleaned)));
                 }
             }
         }
@@ -277,18 +278,19 @@ public class RestRbacAdminApiHandler {
                 scope != null ? scope.scopeId() : "",
                 Optional.ofNullable(body.getString("reason")).orElse(""),
                 "Gateway ACL opgeslagen (inherit=" + inherit + ", regels=" + localAssignments.size() + ")",
-                before.map(NodeAcl::toJson).orElse(new JsonObject()),
-                saved.toJson()
+                before.map(n -> VertxJsonBridge.toVertx(n.toJson())).orElse(new JsonObject()),
+                VertxJsonBridge.toVertx(saved.toJson())
         );
 
         JsonObject resp = new JsonObject()
                 .put("ok", true)
-                .put("acl", saved.toJson());
+                .put("acl", VertxJsonBridge.toVertx(saved.toJson()));
 
         if (Boolean.TRUE.equals(body.getBoolean("syncNative", false))) {
             Optional<NativeAclSyncPort> nativePort = adminAuth.findActiveNativeAclPort();
             if (nativePort.isPresent()) {
-                resp.put("nativeSync", nativePort.get().syncToNativeAcl(principal, path, saved, state.listRoles()));
+                resp.put("nativeSync", VertxJsonBridge.toVertx(
+                        nativePort.get().syncToNativeAcl(principal, path, saved, state.listRoles())));
             } else {
                 resp.put("nativeSync", new JsonObject()
                         .put("ok", false)
@@ -313,7 +315,7 @@ public class RestRbacAdminApiHandler {
                     scope != null ? scope.scopeId() : "",
                     "",
                     "Lokale Gateway ACL verwijderd op " + path.value(),
-                    before.get().toJson(),
+                    VertxJsonBridge.toVertx(before.get().toJson()),
                     new JsonObject()
             );
         }
@@ -348,7 +350,7 @@ public class RestRbacAdminApiHandler {
         resolvedDirectoryGroups.forEach(resolvedArr::add);
         JsonArray effectiveGroupsArr = new JsonArray();
         testGroups.forEach(effectiveGroupsArr::add);
-        JsonObject out = result.toJson()
+        JsonObject out = VertxJsonBridge.toVertx(result.toJson())
                 .put("resolvedDirectoryGroups", resolvedArr)
                 .put("effectiveGroups", effectiveGroupsArr)
                 .put("contentDownloadLimitPerMin", dlQuota.limitPerMinute())
@@ -370,16 +372,16 @@ public class RestRbacAdminApiHandler {
         out.put("nativeSourceOfTruth", nativePort.isPresent());
         if (nativePort.isPresent()) {
             try {
-                JsonObject nativeAcl = nativePort.get().inspectNativeAcl(principal, path);
+                JsonObject nativeAcl = VertxJsonBridge.toVertx(nativePort.get().inspectNativeAcl(principal, path));
                 boolean isFolder = !"Document".equalsIgnoreCase(nativeAcl.getString("objectType", "Folder"));
-                JsonObject nativeEval = FileNetAccessMaskDecoder.evaluateEffectiveMask(
-                        nativeAcl.getJsonArray("permissions", new JsonArray()),
+                JsonObject nativeEval = VertxJsonBridge.toVertx(FileNetAccessMaskDecoder.evaluateEffectiveMask(
+                        VertxJsonBridge.toJackson(nativeAcl.getJsonArray("permissions", new JsonArray())),
                         isFolder,
                         testUserId,
                         testGroups,
                         nativeAcl.getString("owner", ""),
                         nativeAcl.getString("creator", "")
-                );
+                ));
                 out.put("nativeEvaluation", nativeEval);
             } catch (Exception e) {
                 out.put("nativeEvaluationError", e.getMessage());
@@ -412,8 +414,8 @@ public class RestRbacAdminApiHandler {
         Optional<NativeAclSyncPort> nativePortOpt = adminAuth.findActiveNativeAclPort();
         if (nativePortOpt.isPresent()) {
             NativeAclSyncPort nativePort = nativePortOpt.get();
-            JsonObject srcNative = nativePort.inspectNativeAcl(principal, srcPath);
-            JsonObject dstNative = nativePort.inspectNativeAcl(principal, dstPath);
+            JsonObject srcNative = VertxJsonBridge.toVertx(nativePort.inspectNativeAcl(principal, srcPath));
+            JsonObject dstNative = VertxJsonBridge.toVertx(nativePort.inspectNativeAcl(principal, dstPath));
             if (!dryRun) {
                 adminAuth.enforceDualPathWriteAcl(principal, adminCtx, dstNative, dstPath);
             }
@@ -466,7 +468,7 @@ public class RestRbacAdminApiHandler {
                     .put("previousAssignmentCount", dstDirect.size())
                     .put("newAssignmentCount", mergedEntries.size());
             if (!dryRun) {
-                JsonObject afterNative = nativePort.saveDirectNativeAcl(principal, dstPath, nextInherit, mergedEntries);
+                JsonObject afterNative = VertxJsonBridge.toVertx(nativePort.saveDirectNativeAcl(principal, dstPath, nextInherit, mergedEntries));
                 adminAuth.recordAudit(
                         principal,
                         "COPY_ACL",
@@ -515,7 +517,7 @@ public class RestRbacAdminApiHandler {
                 .put("targetPath", dstPath.value())
                 .put("previousAssignmentCount", dstExisting.localAssignments().size())
                 .put("newAssignmentCount", candidate.localAssignments().size())
-                .put("acl", candidate.toJson());
+                .put("acl", VertxJsonBridge.toVertx(candidate.toJson()));
 
         if (!dryRun) {
             state.saveNodeAcl(candidate);
@@ -526,12 +528,13 @@ public class RestRbacAdminApiHandler {
                     targetScope != null ? targetScope.scopeId() : "",
                     reason,
                     "Gateway ACL gekopieerd van " + srcPath.value() + " naar " + dstPath.value(),
-                    dstExisting.toJson(),
-                    candidate.toJson()
+                    VertxJsonBridge.toVertx(dstExisting.toJson()),
+                    VertxJsonBridge.toVertx(candidate.toJson())
             );
             if (syncNative) {
                 adminAuth.findActiveNativeAclPort().ifPresent(port ->
-                        resp.put("nativeSync", port.syncToNativeAcl(principal, dstPath, candidate, state.listRoles())));
+                        resp.put("nativeSync", VertxJsonBridge.toVertx(
+                                port.syncToNativeAcl(principal, dstPath, candidate, state.listRoles()))));
             }
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, resp);
@@ -569,7 +572,7 @@ public class RestRbacAdminApiHandler {
                             + String.join(", ", scope.groupPrefixes()) + ") vervangen.");
                 }
             }
-            JsonObject scan = nativePort.scanSubtreeNativeAcls(principal, rootPath, 500);
+            JsonObject scan = VertxJsonBridge.toVertx(nativePort.scanSubtreeNativeAcls(principal, rootPath, 500));
             JsonArray scannedFolders = scan.getJsonArray("folders", new JsonArray());
             JsonArray affected = new JsonArray();
             int replacedEntries = 0;
@@ -611,7 +614,7 @@ public class RestRbacAdminApiHandler {
                     if (!dryRun) {
                         adminAuth.enforceDualPathWriteAcl(principal, adminCtx, folderObj, folderPath);
                         boolean inherit = !Boolean.FALSE.equals(folderObj.getBoolean("inheritParentPermissions", Boolean.TRUE));
-                        JsonObject after = nativePort.saveDirectNativeAcl(principal, folderPath, inherit, updated);
+                        JsonObject after = VertxJsonBridge.toVertx(nativePort.saveDirectNativeAcl(principal, folderPath, inherit, updated));
                         adminAuth.recordAudit(
                                 principal,
                                 "REPLACE_GROUP",
@@ -694,11 +697,12 @@ public class RestRbacAdminApiHandler {
                             scope != null ? scope.scopeId() : "",
                             reason,
                             "Gateway groep '" + fromGroup + "' vervangen door '" + toGroup + "'",
-                            acl.toJson(),
-                            saved.toJson()
+                            VertxJsonBridge.toVertx(acl.toJson()),
+                            VertxJsonBridge.toVertx(saved.toJson())
                     );
                     nativePort.ifPresent(port ->
-                            item.put("nativeSync", port.syncToNativeAcl(principal, acl.path(), saved, allRoles)));
+                            item.put("nativeSync", VertxJsonBridge.toVertx(
+                                    port.syncToNativeAcl(principal, acl.path(), saved, allRoles))));
                 }
                 affected.add(item);
             }
@@ -723,7 +727,7 @@ public class RestRbacAdminApiHandler {
 
         Optional<NativeAclSyncPort> nativePortOpt = adminAuth.findActiveNativeAclPort();
         if (nativePortOpt.isPresent()) {
-            JsonObject scan = nativePortOpt.get().scanSubtreeNativeAcls(principal, rootPath, 500);
+            JsonObject scan = VertxJsonBridge.toVertx(nativePortOpt.get().scanSubtreeNativeAcls(principal, rootPath, 500));
             JsonArray folders = scan.getJsonArray("folders", new JsonArray());
             List<RoleDefinition> roles = stateRegistry.active().listRoles();
             if ("csv".equals(format)) {
@@ -745,8 +749,12 @@ public class RestRbacAdminApiHandler {
                         }
                         int mask = p.getInteger("accessMask", 0);
                         int depth = p.getInteger("inheritableDepth", 0);
-                        JsonObject decoded = p.getJsonObject("decodedMask", FileNetAccessMaskDecoder.decode(mask, true));
-                        JsonObject roleMatch = FileNetAccessMaskDecoder.matchRolePreset(mask, true, depth, roles);
+                        JsonObject decoded = p.getJsonObject("decodedMask");
+                        if (decoded == null) {
+                            decoded = VertxJsonBridge.toVertx(FileNetAccessMaskDecoder.decode(mask, true));
+                        }
+                        JsonObject roleMatch = VertxJsonBridge.toVertx(
+                                FileNetAccessMaskDecoder.matchRolePreset(mask, true, depth, roles));
                         sb.append(csvCell(fPath)).append(',')
                                 .append(inherit).append(',')
                                 .append("DIRECT,")
@@ -838,7 +846,7 @@ public class RestRbacAdminApiHandler {
                 brokenInheritanceCount++;
             }
             totalAssignments += acl.localAssignments().size();
-            entries.add(acl.toJson());
+            entries.add(VertxJsonBridge.toVertx(acl.toJson()));
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("rootPath", rootPath.value())
@@ -1037,7 +1045,8 @@ public class RestRbacAdminApiHandler {
             int depth = p.getInteger("inheritableDepth", 0);
             String grantee = p.getString("granteeName", "");
             String cat = p.getString("sourceCategory", "DIRECT");
-            JsonObject roleMatch = FileNetAccessMaskDecoder.matchRolePreset(mask, isFolder, depth, roleCatalog);
+            JsonObject roleMatch = VertxJsonBridge.toVertx(
+                    FileNetAccessMaskDecoder.matchRolePreset(mask, isFolder, depth, roleCatalog));
             if (roleMatch != null) {
                 p.put("matchedRole", roleMatch);
             }
@@ -1056,7 +1065,10 @@ public class RestRbacAdminApiHandler {
             JsonObject p = perms.getJsonObject(i);
             if (p != null && "DIRECT".equals(p.getString("sourceCategory", ""))) {
                 int mask = p.getInteger("accessMask", 0);
-                JsonObject decoded = p.getJsonObject("decodedMask", FileNetAccessMaskDecoder.decode(mask, true));
+                JsonObject decoded = p.getJsonObject("decodedMask");
+                if (decoded == null) {
+                    decoded = VertxJsonBridge.toVertx(FileNetAccessMaskDecoder.decode(mask, true));
+                }
                 directSummary.add(new JsonObject()
                         .put("granteeName", p.getString("granteeName", ""))
                         .put("accessType", p.getString("accessType", "ALLOW"))

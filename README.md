@@ -23,7 +23,7 @@ fnp8-webdav (ecm-gateway-parent — Maven Multi-Module Reactor)
 │   ├── core/state/                AppStateStore port + FileSystemAppStateStore (dev) + PostgresAppStateStore (MicroShift 10k+)
 │   ├── core/port/                 DavRepository, DavVersionRepository, LockManager, NodeVisibilityPolicy,
 │   │                              NodeWritePolicy, NamingConventionRule, MetadataEnricher, DocumentMetadataValidator, NativeAclSyncPort
-│   ├── core/service/              RepositoryRegistry (CDI), FilteringDavRepository (Decorator), MimeTypeResolver
+│   ├── core/service/              RepositoryRegistry (Plain Java), FilteringDavRepository (Decorator), MimeTypeResolver
 │   ├── core/convention/           WindowsNameValidator, BuiltInFolder/FileNamingConventionRule,
 │   │                              ParentFolderMetadataEnricher, ShortLivedPathAliasCache
 │   ├── core/visibility/           OsJunk, HiddenContainer, HiddenPath, FolderAttributeWritePolicy, RootSmartFolderGuide
@@ -49,10 +49,12 @@ Zie ook de verdiepende documentatie:
 - [OPENSEARCH-SETUP.md](OPENSEARCH-SETUP.md) — Docker OpenSearch (`:9200`) + OpenSearch Dashboards (`:5601`) met Keycloak OIDC SSO, IBM ISVD rol-mapping en DLS/FLS beveiliging ([docker-compose.opensearch.yml](docker-compose.opensearch.yml)).
 - [ecm-gateway-ingest/README.md](ecm-gateway-ingest/README.md) — MDTO sidecar-specificatie, Pre-Flight dry-run, 2-fasen bulk ingest en herstartbaarheid.
 - [SECURITY.md](SECURITY.md) — Threat model, security hardening, rate limiting en Grafana/Loki alert-regels.
+- [SPRING-BOOT-MIGRATION.md](SPRING-BOOT-MIGRATION.md) — Spring-ready architectuurstatus (`ecm-gateway-core` & `ecm-gateway-ingest` 100% Plain Java), migratieblauwdruk naar Spring Boot 3.4/3.5 + Tomcat, mandagen-inschatting en risicomatrix voor Acceptatie/Productie.
 - [TODO.md](TODO.md) — Enterprise roadmap & backlog (o.a. Windows `cfapi` Sync Client, SharePoint SPFx/Intake, OpenText-adapter, 10–30 TB MDTO-opschaling en Kubernetes/OpenShift multi-pod checklist).
 
 ### Toegepaste Patterns & Guardrails
-- **Plugin Registry (`RepositoryRegistry` via CDI `Instance<...>`):** nieuwe ECM-adapters (bijv. **OpenText**), zichtbaarheidsregels, naamconventies en metadata-verrijkers pluggen in zonder wijzigingen aan `core`, WebDAV of WOPI.
+- **Framework-agnostische kern (`ecm-gateway-core` = 100% Plain Java):** nul Quarkus-, SmallRye-, CDI- of Vert.x-afhankelijkheden in de kern en ECM-adapters; alle wiring zit geïsoleerd in de dunne compositielaag van `ecm-gateway-online` (`QuarkusCoreBeans`, `QuarkusGatewayConfig`, `QuarkusWopiConfig`).
+- **Plugin Registry (`RepositoryRegistry` via constructor-injectie):** nieuwe ECM-adapters (bijv. **OpenText**), zichtbaarheidsregels, naamconventies en metadata-verrijkers pluggen in zonder wijzigingen aan `core`, WebDAV of WOPI.
 - **Decorator + Specification Pattern (`FilteringDavRepository`):** past zichtbaarheidsfilters (`/CodeModules`, `IsHiddenContainer=true`, OS-junk), map-schrijfregels (`FolderWritePolicy`), slimme naamconventies en metadata-overerving uniform toe voor WebDAV én WOPI.
 - **Checkstyle (`checkstyle.xml`):** `AvoidStarImport`, `UnusedImports` en `RedundantImport` worden automatisch afgedwongen tijdens Maven `validate` op alle modules (**0 wildcard imports `.*`**).
 - **Contract & Security Testing:** `RepositoryContractTest`, `WebDavProtocolTest`, `WopiProtocolTest`, `VisibilityAndSecurityTest`, `FolderWritePolicyTest`, `SecurityHardeningTest` en `BulkIngestEngineTest`.

@@ -9,9 +9,6 @@ import java.util.concurrent.locks.ReentrantLock;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
-import jakarta.annotation.PreDestroy;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.output.MigrateResult;
@@ -25,13 +22,19 @@ import org.slf4j.LoggerFactory;
  * <p>Uses {@link ReentrantLock} (zero Java 21 virtual-thread carrier pinning), PostgreSQL HA
  * socket/statement timeouts, and Flyway's advisory-locked migrations under {@code db/migration}.
  */
-@ApplicationScoped
 public class PostgresDataSourceProvider {
 
     private static final Logger LOG = LoggerFactory.getLogger(PostgresDataSourceProvider.class);
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
+
+    public PostgresDataSourceProvider() {
+        this(null);
+    }
+
+    public PostgresDataSourceProvider(GatewayConfig config) {
+        this.config = config;
+    }
 
     private final ReentrantLock initLock = new ReentrantLock();
     private volatile HikariDataSource dataSource;
@@ -178,7 +181,6 @@ public class PostgresDataSourceProvider {
         }
     }
 
-    @PreDestroy
     public void closeQuietly() {
         initLock.lock();
         try {

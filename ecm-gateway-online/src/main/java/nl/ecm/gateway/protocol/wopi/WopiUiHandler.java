@@ -32,6 +32,7 @@ import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.MimeTypeResolver;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
+import nl.ecm.gateway.protocol.http.VertxJsonBridge;
 import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
 import nl.ecm.gateway.security.RedirectUrlValidator;
 import nl.ecm.gateway.security.SecurityAlertEmitter;
@@ -443,7 +444,7 @@ public class WopiUiHandler {
                     return;
                 }
 
-                JsonObject result = validator.get().validateDocument(user, docPath);
+                JsonObject result = VertxJsonBridge.toVertx(validator.get().validateDocument(user, docPath));
                 result.put("caller", new JsonObject()
                         .put("userId", user.userId())
                         .put("displayName", user.displayName())

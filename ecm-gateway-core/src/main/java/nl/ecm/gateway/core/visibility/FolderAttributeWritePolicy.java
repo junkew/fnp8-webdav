@@ -11,7 +11,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
-import jakarta.enterprise.context.ApplicationScoped;
 import nl.ecm.gateway.core.convention.BuiltInFolderNamingConventionRule;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
@@ -32,7 +31,6 @@ import nl.ecm.gateway.core.port.NodeWritePolicy;
  * hover tooltip ({@code Bestanden: _INFO_Alleen_lezen_archief.txt}), the filename itself acts as
  * an instant, zero-install hover tooltip for end users.
  */
-@ApplicationScoped
 public class FolderAttributeWritePolicy implements NodeWritePolicy {
 
     public static final String INFO_PREFIX = "_INFO_";

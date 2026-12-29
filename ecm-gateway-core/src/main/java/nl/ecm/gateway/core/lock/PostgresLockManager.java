@@ -11,9 +11,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.enterprise.inject.Typed;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.port.DavLock;
@@ -27,16 +24,17 @@ import nl.ecm.gateway.core.state.PostgresDataSourceProvider;
  * ancestor/descendant lock queries instead of full-table scans, atomic {@code RETURNING} updates/deletes
  * for {@link #refresh}, {@link #unlock}, and {@link #relock}, and per-subtree advisory locking.
  */
-@ApplicationScoped
-@Typed(PostgresLockManager.class)
 public class PostgresLockManager implements LockManager {
 
     private static final long MIN_TIMEOUT_SECONDS = 1L;
     private static final long MAX_TIMEOUT_SECONDS = 86_400L;
     private static final long ROOT_ADVISORY_KEY = 71029384712L;
 
-    @Inject
-    PostgresDataSourceProvider dataSourceProvider;
+    private final PostgresDataSourceProvider dataSourceProvider;
+
+    public PostgresLockManager(PostgresDataSourceProvider dataSourceProvider) {
+        this.dataSourceProvider = dataSourceProvider;
+    }
 
     private static long clampTimeout(long timeoutSeconds) {
         return Math.max(MIN_TIMEOUT_SECONDS, Math.min(timeoutSeconds, MAX_TIMEOUT_SECONDS));

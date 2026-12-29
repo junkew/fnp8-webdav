@@ -2,8 +2,9 @@ package nl.ecm.gateway.core.state;
 
 import java.time.Instant;
 
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Per-user favorite/pinned ECM node stored strictly in the external App State Store (Filesystem or
@@ -32,8 +33,8 @@ public record UserFavorite(
         createdAt = createdAt == null ? Instant.now() : createdAt;
     }
 
-    public JsonObject toJson() {
-        return new JsonObject()
+    public ObjectNode toJson() {
+        return CoreJson.objectNode()
                 .put("userId", userId)
                 .put("nodeId", nodeId)
                 .put("nodePath", nodePath)
@@ -42,14 +43,14 @@ public record UserFavorite(
                 .put("createdAt", createdAt.toString());
     }
 
-    public static UserFavorite fromJson(JsonObject json) {
-        String ts = json.getString("createdAt");
+    public static UserFavorite fromJson(ObjectNode json) {
+        String ts = CoreJson.getString(json, "createdAt");
         return new UserFavorite(
-                json.getString("userId"),
-                json.getString("nodeId"),
-                json.getString("nodePath"),
-                json.getString("label"),
-                Boolean.TRUE.equals(json.getBoolean("collection", false)),
+                CoreJson.getString(json, "userId"),
+                CoreJson.getString(json, "nodeId"),
+                CoreJson.getString(json, "nodePath"),
+                CoreJson.getString(json, "label"),
+                CoreJson.getBoolean(json, "collection", false),
                 (ts == null || ts.isBlank()) ? Instant.now() : Instant.parse(ts.trim())
         );
     }

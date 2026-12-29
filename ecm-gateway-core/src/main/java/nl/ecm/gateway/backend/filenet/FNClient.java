@@ -43,8 +43,6 @@ import com.filenet.api.util.Id;
 import com.filenet.api.util.UserContext;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.domain.DavException;
@@ -67,7 +65,6 @@ import org.slf4j.LoggerFactory;
  *       {@link ReferentialContainmentRelationship} lookup, and typed {@link EngineCollection} streams.</li>
  * </ul>
  */
-@ApplicationScoped
 public class FNClient {
 
     private static final Logger LOG = LoggerFactory.getLogger(FNClient.class);
@@ -105,7 +102,6 @@ public class FNClient {
 
     private final GatewayConfig gatewayConfig;
 
-    @Inject
     public FNClient(GatewayConfig gatewayConfig) {
         this.gatewayConfig = gatewayConfig;
     }

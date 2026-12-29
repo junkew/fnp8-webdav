@@ -19,6 +19,7 @@ import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.core.state.DepartmentScope;
+import nl.ecm.gateway.protocol.http.VertxJsonBridge;
 
 /**
  * Focused REST/JSON v1 handler for Admin Context, Capabilities, Configurable Roles, and
@@ -70,8 +71,8 @@ public class RestRoleAndScopeApiHandler {
                             .put("appliesToFolder", cap.appliesToFolder())
                             .put("appliesToDocument", cap.appliesToDocument())
                             .put("fileNetAccessMask", cap.fileNetAccessMask())
-                            .put("decodedMask", FileNetAccessMaskDecoder.decode(
-                                    cap.fileNetAccessMask(), cap.appliesToFolder() && !cap.appliesToDocument())));
+                            .put("decodedMask", VertxJsonBridge.toVertx(FileNetAccessMaskDecoder.decode(
+                                    cap.fileNetAccessMask(), cap.appliesToFolder() && !cap.appliesToDocument()))));
                 }
             }
             groups.add(new JsonObject()
@@ -84,7 +85,7 @@ public class RestRoleAndScopeApiHandler {
                 .put("totalCapabilities", EcmCapability.values().length)
                 .put("fileNetNativeCount", fileNetNativeCount)
                 .put("gatewayPolicyCount", gatewayPolicyCount)
-                .put("fileNetBits", FileNetAccessMaskDecoder.allBitsJson())
+                .put("fileNetBits", VertxJsonBridge.toVertx(FileNetAccessMaskDecoder.allBitsJson()))
                 .put("groups", groups));
     }
 
@@ -94,7 +95,7 @@ public class RestRoleAndScopeApiHandler {
         JsonArray groupsArr = new JsonArray();
         adminCtx.effectiveGroups().forEach(groupsArr::add);
         JsonArray scopesArr = new JsonArray();
-        adminCtx.allowedScopes().forEach(s -> scopesArr.add(s.toJson()));
+        adminCtx.allowedScopes().forEach(s -> scopesArr.add(VertxJsonBridge.toVertx(s.toJson())));
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("userId", principal.userId())
                 .put("displayName", principal.displayName())
@@ -114,7 +115,7 @@ public class RestRoleAndScopeApiHandler {
         AppStateStore state = stateRegistry.active();
         JsonArray arr = new JsonArray();
         for (RoleDefinition role : state.listRoles()) {
-            arr.add(role.toJson());
+            arr.add(VertxJsonBridge.toVertx(role.toJson()));
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("stateBackend", state.backendName())
@@ -129,7 +130,7 @@ public class RestRoleAndScopeApiHandler {
             merged.put("roleId", pathRoleId.trim());
         }
         AppStateStore state = stateRegistry.active();
-        RoleDefinition candidate = RoleDefinition.fromJson(merged);
+        RoleDefinition candidate = RoleDefinition.fromJson(VertxJsonBridge.toJackson(merged));
         Optional<RoleDefinition> before = state.findRole(candidate.roleId());
         RoleDefinition saved = state.saveRole(candidate);
         evaluator.invalidateRoleCache();
@@ -141,12 +142,12 @@ public class RestRoleAndScopeApiHandler {
                 "",
                 Optional.ofNullable(body.getString("reason")).orElse(""),
                 "Rol '" + saved.roleId() + "' opgeslagen (" + saved.label() + ")",
-                before.map(RoleDefinition::toJson).orElse(new JsonObject()),
-                saved.toJson()
+                before.map(r -> VertxJsonBridge.toVertx(r.toJson())).orElse(new JsonObject()),
+                VertxJsonBridge.toVertx(saved.toJson())
         );
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
-                .put("role", saved.toJson()));
+                .put("role", VertxJsonBridge.toVertx(saved.toJson())));
     }
 
     public void deleteRole(RoutingContext ctx, GatewayPrincipal principal) {
@@ -164,7 +165,7 @@ public class RestRoleAndScopeApiHandler {
                     "",
                     "",
                     "Rol '" + roleId + "' verwijderd",
-                    before.map(RoleDefinition::toJson).orElse(new JsonObject()),
+                    before.map(r -> VertxJsonBridge.toVertx(r.toJson())).orElse(new JsonObject()),
                     new JsonObject()
             );
         }
@@ -194,7 +195,7 @@ public class RestRoleAndScopeApiHandler {
 
         JsonArray arr = new JsonArray();
         for (RoleDefinition role : after) {
-            arr.add(role.toJson());
+            arr.add(VertxJsonBridge.toVertx(role.toJson()));
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
@@ -210,7 +211,7 @@ public class RestRoleAndScopeApiHandler {
                 : adminCtx.allowedScopes();
         JsonArray arr = new JsonArray();
         for (DepartmentScope s : scopes) {
-            arr.add(s.toJson());
+            arr.add(VertxJsonBridge.toVertx(s.toJson()));
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("stateBackend", state.backendName())
@@ -227,7 +228,7 @@ public class RestRoleAndScopeApiHandler {
         }
         merged.put("updatedAt", Instant.now().toString());
         AppStateStore state = stateRegistry.active();
-        DepartmentScope candidate = DepartmentScope.fromJson(merged);
+        DepartmentScope candidate = DepartmentScope.fromJson(VertxJsonBridge.toJackson(merged));
         Optional<DepartmentScope> before = state.listDepartmentScopes().stream()
                 .filter(s -> s.scopeId().equalsIgnoreCase(candidate.scopeId()))
                 .findFirst();
@@ -240,12 +241,12 @@ public class RestRoleAndScopeApiHandler {
                 saved.scopeId(),
                 Optional.ofNullable(body.getString("reason")).orElse(""),
                 "Afdelings-scope '" + saved.scopeId() + "' opgeslagen voor " + saved.rootPath(),
-                before.map(DepartmentScope::toJson).orElse(new JsonObject()),
-                saved.toJson()
+                before.map(s -> VertxJsonBridge.toVertx(s.toJson())).orElse(new JsonObject()),
+                VertxJsonBridge.toVertx(saved.toJson())
         );
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
-                .put("scope", saved.toJson()));
+                .put("scope", VertxJsonBridge.toVertx(saved.toJson())));
     }
 
     public void deleteScope(RoutingContext ctx, GatewayPrincipal principal) {
@@ -267,7 +268,7 @@ public class RestRoleAndScopeApiHandler {
                     scopeId,
                     "",
                     "Afdelings-scope '" + scopeId + "' verwijderd",
-                    before.map(DepartmentScope::toJson).orElse(new JsonObject()),
+                    before.map(s -> VertxJsonBridge.toVertx(s.toJson())).orElse(new JsonObject()),
                     new JsonObject()
             );
         }

@@ -6,8 +6,9 @@ import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Set;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Single ACL role assignment binding an AD/ISVD group or user to a configurable {@code roleId},
@@ -80,18 +81,18 @@ public record AclAssignment(
         );
     }
 
-    public JsonObject toJson() {
-        JsonArray allowArr = new JsonArray();
+    public ObjectNode toJson() {
+        ArrayNode allowArr = CoreJson.arrayNode();
         extraAllow.forEach(c -> allowArr.add(c.name()));
-        JsonArray denyArr = new JsonArray();
+        ArrayNode denyArr = CoreJson.arrayNode();
         explicitDeny.forEach(c -> denyArr.add(c.name()));
-        JsonObject obj = new JsonObject()
+        ObjectNode obj = CoreJson.objectNode()
                 .put("grantee", grantee)
                 .put("granteeType", granteeType.name())
                 .put("roleId", roleId)
-                .put("extraAllow", allowArr)
-                .put("explicitDeny", denyArr)
                 .put("inherited", isInherited());
+        obj.set("extraAllow", allowArr);
+        obj.set("explicitDeny", denyArr);
         if (inheritedFrom != null) {
             obj.put("inheritedFrom", inheritedFrom);
         }
@@ -105,22 +106,20 @@ public record AclAssignment(
         return obj;
     }
 
-    public static AclAssignment fromJson(JsonObject json) {
-        Set<EcmCapability> allow = parseCapArray(json.getJsonArray("extraAllow"));
-        Set<EcmCapability> deny = parseCapArray(json.getJsonArray("explicitDeny"));
-        String expRaw = json.getString("expiresAt");
+    public static AclAssignment fromJson(ObjectNode json) {
+        Set<EcmCapability> allow = parseCapArray(CoreJson.getArray(json, "extraAllow"));
+        Set<EcmCapability> deny = parseCapArray(CoreJson.getArray(json, "explicitDeny"));
+        String expRaw = CoreJson.getString(json, "expiresAt");
         Instant exp = (expRaw == null || expRaw.isBlank()) ? null : Instant.parse(expRaw.trim());
-        Integer depth = json.containsKey("inheritableDepth") && json.getValue("inheritableDepth") != null
-                ? json.getInteger("inheritableDepth")
-                : null;
+        Integer depth = CoreJson.getInteger(json, "inheritableDepth");
         return new AclAssignment(
-                json.getString("grantee"),
-                GranteeType.parse(json.getString("granteeType")),
-                json.getString("roleId"),
+                CoreJson.getString(json, "grantee"),
+                GranteeType.parse(CoreJson.getString(json, "granteeType")),
+                CoreJson.getString(json, "roleId"),
                 allow,
                 deny,
                 exp,
-                json.getString("inheritedFrom"),
+                CoreJson.getString(json, "inheritedFrom"),
                 depth
         );
     }
@@ -134,13 +133,13 @@ public record AclAssignment(
         return Collections.unmodifiableSet(copy);
     }
 
-    private static Set<EcmCapability> parseCapArray(JsonArray arr) {
+    private static Set<EcmCapability> parseCapArray(ArrayNode arr) {
         if (arr == null || arr.isEmpty()) {
             return Set.of();
         }
         EnumSet<EcmCapability> set = EnumSet.noneOf(EcmCapability.class);
         for (int i = 0; i < arr.size(); i++) {
-            String name = arr.getString(i);
+            String name = CoreJson.getStringAt(arr, i);
             if (name != null && !name.isBlank()) {
                 try {
                     set.add(EcmCapability.parse(name));

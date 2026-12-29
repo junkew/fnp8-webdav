@@ -1,7 +1,5 @@
 package nl.ecm.gateway.core.visibility;
 
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
@@ -11,11 +9,13 @@ import nl.ecm.gateway.core.port.NodeVisibilityPolicy;
  * Hides noisy OS metadata junk files ({@code .DS_Store}, {@code ._*}, {@code Thumbs.db}, {@code desktop.ini})
  * across all ECM backends and marks them as silent no-ops for {@code PUT}/{@code DELETE}.
  */
-@ApplicationScoped
 public class OsJunkVisibilityPolicy implements NodeVisibilityPolicy {
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
+
+    public OsJunkVisibilityPolicy(GatewayConfig config) {
+        this.config = config;
+    }
 
     @Override
     public boolean isPathVisible(GatewayPrincipal principal, DavPath path) {

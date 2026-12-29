@@ -1,12 +1,15 @@
 package nl.ecm.gateway.ingest.sidecar;
 
 import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import nl.ecm.gateway.core.json.CoreJson;
 import nl.ecm.gateway.ingest.domain.CanonicalIngestMetadata;
 import nl.ecm.gateway.ingest.port.MetadataSidecarParser;
 
@@ -46,35 +49,35 @@ public class MdtoJsonSidecarParser implements MetadataSidecarParser {
     @Override
     public CanonicalIngestMetadata parse(Path sidecarFile, byte[] rawBytes) {
         String text = MdtoXmlSidecarParser.stripUtf8Bom(rawBytes).trim();
-        JsonObject root = new JsonObject(text);
-        JsonObject body = root.containsKey("mdto") && root.getValue("mdto") instanceof JsonObject nested
-                ? nested
-                : root;
+        ObjectNode root = CoreJson.parseObject(text);
+        ObjectNode nested = CoreJson.getObject(root, "mdto");
+        ObjectNode body = nested != null ? nested : root;
 
-        String standard = body.getString("standard", "MDTO-1.0");
+        String standard = CoreJson.getString(body, "standard", "MDTO-1.0");
         String sourceId = extractId(body);
-        String name = body.getString("naam", "");
-        String aggregationLevel = body.getString("aggregatieniveau", "");
-        String classification = body.getString("classificatie", "");
-        String documentType = body.getString("documentType", "");
+        String name = CoreJson.getString(body, "naam", "");
+        String aggregationLevel = CoreJson.getString(body, "aggregatieniveau", "");
+        String classification = CoreJson.getString(body, "classificatie", "");
+        String documentType = CoreJson.getString(body, "documentType", "");
         String confidentiality = firstNonBlank(
-                body.getString("vertrouwelijkheid"),
-                extractBegripLabel(body.getValue("beperkingGebruik"))
+                CoreJson.getString(body, "vertrouwelijkheid"),
+                extractBegripLabel(body.get("beperkingGebruik"))
         );
         String retentionPeriod = firstNonBlank(
-                body.getString("waardering"),
-                body.getString("bewaartermijn")
+                CoreJson.getString(body, "waardering"),
+                CoreJson.getString(body, "bewaartermijn")
         );
-        String caseNumber = body.getString("zaakNummer", "");
+        String caseNumber = CoreJson.getString(body, "zaakNummer", "");
 
         String checksumAlg = "";
         String checksumVal = "";
-        if (body.getValue("checksum") instanceof JsonObject cs) {
-            checksumAlg = cs.getString("checksumAlgoritme", cs.getString("algoritme", "SHA-256"));
-            checksumVal = cs.getString("checksumWaarde", cs.getString("waarde", ""));
+        ObjectNode cs = CoreJson.getObject(body, "checksum");
+        if (cs != null) {
+            checksumAlg = CoreJson.getString(cs, "checksumAlgoritme", CoreJson.getString(cs, "algoritme", "SHA-256"));
+            checksumVal = CoreJson.getString(cs, "checksumWaarde", CoreJson.getString(cs, "waarde", ""));
         } else {
-            checksumAlg = body.getString("checksumAlgoritme", body.containsKey("sha256") ? "SHA-256" : "");
-            checksumVal = firstNonBlank(body.getString("checksumWaarde"), body.getString("sha256"));
+            checksumAlg = CoreJson.getString(body, "checksumAlgoritme", body.has("sha256") ? "SHA-256" : "");
+            checksumVal = firstNonBlank(CoreJson.getString(body, "checksumWaarde"), CoreJson.getString(body, "sha256"));
         }
 
         if (sourceId.isBlank() && name.isBlank()) {
@@ -83,13 +86,16 @@ public class MdtoJsonSidecarParser implements MetadataSidecarParser {
         }
 
         Map<String, String> extra = new LinkedHashMap<>();
-        for (String key : body.fieldNames()) {
+        Iterator<Map.Entry<String, JsonNode>> fields = body.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> entry = fields.next();
+            String key = entry.getKey();
             if (HANDLED_KEYS.contains(key)) {
                 continue;
             }
-            Object val = body.getValue(key);
-            if (val instanceof String || val instanceof Number || val instanceof Boolean) {
-                extra.put(key, String.valueOf(val));
+            JsonNode val = entry.getValue();
+            if (val != null && (val.isTextual() || val.isNumber() || val.isBoolean())) {
+                extra.put(key, val.asText());
             }
         }
 
@@ -111,19 +117,27 @@ public class MdtoJsonSidecarParser implements MetadataSidecarParser {
         );
     }
 
-    private static String extractId(JsonObject body) {
-        if (body.getValue("identificatie") instanceof JsonObject idObj) {
-            return firstNonBlank(idObj.getString("identificatieKenmerk"), idObj.getString("kenmerk"));
+    private static String extractId(ObjectNode body) {
+        ObjectNode idObj = CoreJson.getObject(body, "identificatie");
+        if (idObj != null) {
+            return firstNonBlank(CoreJson.getString(idObj, "identificatieKenmerk"), CoreJson.getString(idObj, "kenmerk"));
         }
-        return firstNonBlank(body.getString("identificatieKenmerk"), body.getString("id"));
+        return firstNonBlank(CoreJson.getString(body, "identificatieKenmerk"), CoreJson.getString(body, "id"));
     }
 
-    private static String extractBegripLabel(Object value) {
-        if (value instanceof String s) {
-            return s;
+    private static String extractBegripLabel(JsonNode value) {
+        if (value == null || value.isNull()) {
+            return "";
         }
-        if (value instanceof JsonObject obj) {
-            return firstNonBlank(obj.getString("begripLabel"), obj.getString("label"), obj.getString("type"));
+        if (value.isTextual()) {
+            return value.asText();
+        }
+        if (value instanceof ObjectNode obj) {
+            return firstNonBlank(
+                    CoreJson.getString(obj, "begripLabel"),
+                    CoreJson.getString(obj, "label"),
+                    CoreJson.getString(obj, "type")
+            );
         }
         return "";
     }

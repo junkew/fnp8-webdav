@@ -44,6 +44,7 @@ import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.observability.GatewayMetrics;
 import nl.ecm.gateway.protocol.http.HttpStreamUtil;
+import nl.ecm.gateway.protocol.http.VertxJsonBridge;
 import nl.ecm.gateway.protocol.odata.GraphDriveItemMapper;
 import nl.ecm.gateway.protocol.odata.ODataQueryOptions;
 import nl.ecm.gateway.protocol.wopi.WopiIdentityResolver;
@@ -167,7 +168,7 @@ public class RestContentApiHandler {
         String type = ctx.request().getParam("type");
         int limit = parseIntParam(ctx, "limit", 50, 1, 200);
         SearchResult result = searchService.search(principal, basePath, q, type, limit);
-        RestApiRouterRegistrar.sendJson(ctx, 200, result.toJson());
+        RestApiRouterRegistrar.sendJson(ctx, 200, VertxJsonBridge.toVertx(result.toJson()));
     }
 
     public void getNode(RoutingContext ctx, GatewayPrincipal principal) {
@@ -185,7 +186,7 @@ public class RestContentApiHandler {
 
     public void fileNetCbrStatus(RoutingContext ctx, GatewayPrincipal principal) {
         rbacAdminApi.requireCentralAdmin(principal, "Alleen centrale ECM-beheerders mogen de FileNet CBR-status opvragen.");
-        JsonObject status = fileNetCbrSetup.inspectStatus(principal);
+        JsonObject status = VertxJsonBridge.toVertx(fileNetCbrSetup.inspectStatus(principal));
         RestApiRouterRegistrar.sendJson(ctx, 200, status);
     }
 
@@ -231,7 +232,7 @@ public class RestContentApiHandler {
                 body.getBoolean("enableFolderClass", false),
                 body.getBoolean("submitInitialIndexJob", true)
         );
-        JsonObject res = fileNetCbrSetup.configureOpenSearchCbr(principal, req);
+        JsonObject res = VertxJsonBridge.toVertx(fileNetCbrSetup.configureOpenSearchCbr(principal, req));
         RestApiRouterRegistrar.sendJson(ctx, 200, res);
     }
 
@@ -500,8 +501,8 @@ public class RestContentApiHandler {
                 auditTicket.isBlank() ? reason : auditTicket,
                 "Gateway-beleid bijgewerkt (allowFiles=" + allowFiles + ", allowSubfolders=" + allowSubfolders
                         + ", blockDownload=" + blockDownload + ", maxFileSizeMb=" + maxFileSizeMb + ")",
-                beforeJson,
-                afterJson
+                VertxJsonBridge.toJackson(beforeJson),
+                VertxJsonBridge.toJackson(afterJson)
         ));
 
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
@@ -600,7 +601,7 @@ public class RestContentApiHandler {
                 .put("lastModifiedAt", node.lastModifiedAt().toString())
                 .put("etag", node.etag())
                 .put("customProperties", props)
-                .put("effectivePermissions", perms.toJson());
+                .put("effectivePermissions", VertxJsonBridge.toVertx(perms.toJson()));
         if (node instanceof DavDocument doc) {
             obj.put("contentType", doc.contentType())
                     .put("contentLength", doc.contentLength())

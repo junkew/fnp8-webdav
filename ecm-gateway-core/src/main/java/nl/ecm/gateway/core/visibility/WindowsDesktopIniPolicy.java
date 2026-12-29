@@ -12,7 +12,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
-import jakarta.enterprise.context.ApplicationScoped;
 import nl.ecm.gateway.core.convention.BuiltInFolderNamingConventionRule;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
@@ -30,7 +29,6 @@ import nl.ecm.gateway.core.port.NodeWritePolicy;
  * Windows folder icons and Dutch {@code InfoTip} hover tooltips per folder type — with zero
  * software installed on client PCs.
  */
-@ApplicationScoped
 public class WindowsDesktopIniPolicy implements NodeWritePolicy {
 
     public static final String DESKTOP_INI_NAME = "desktop.ini";

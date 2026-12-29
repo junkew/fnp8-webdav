@@ -3,21 +3,20 @@ package nl.ecm.gateway.backend.filenet;
 import java.util.Iterator;
 import java.util.Map;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.filenet.api.collection.AccessPermissionList;
 import com.filenet.api.constants.AccessRight;
 import com.filenet.api.core.Document;
 import com.filenet.api.core.Folder;
 import com.filenet.api.core.IndependentObject;
 import com.filenet.api.security.AccessPermission;
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.DavPropertyName;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.json.CoreJson;
 import nl.ecm.gateway.core.port.DocumentMetadataValidator;
 
 /**
@@ -28,17 +27,21 @@ import nl.ecm.gateway.core.port.DocumentMetadataValidator;
  * installation and returns full document/folder metadata, custom properties, ACL entries
  * ({@code get_Permissions()}), and effective user access rights ({@code getAccessAllowed()}).
  */
-@ApplicationScoped
 public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
 
-    @Inject
-    FNClient fnClient;
+    private final FNClient fnClient;
+    private final FileNetDavRepository fileNetRepo;
+    private final FileNetNodeMapper mapper;
 
-    @Inject
-    FileNetDavRepository fileNetRepo;
-
-    @Inject
-    FileNetNodeMapper mapper;
+    public FileNetCpeMetadataValidator(
+            FNClient fnClient,
+            FileNetDavRepository fileNetRepo,
+            FileNetNodeMapper mapper
+    ) {
+        this.fnClient = fnClient;
+        this.fileNetRepo = fileNetRepo;
+        this.mapper = mapper;
+    }
 
     @Override
     public String backendName() {
@@ -46,9 +49,9 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
     }
 
     @Override
-    public JsonObject validateDocument(GatewayPrincipal principal, DavPath path) {
+    public ObjectNode validateDocument(GatewayPrincipal principal, DavPath path) {
         String objectStore = fnClient.environmentConfig().objectStoreName();
-        JsonObject result = new JsonObject()
+        ObjectNode result = CoreJson.objectNode()
                 .put("backend", backendName())
                 .put("source", "CPE-CE-API")
                 .put("objectStore", objectStore)
@@ -72,10 +75,10 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
                             .put("creator", doc.get_Creator())
                             .put("lastModifier", doc.get_LastModifier())
                             .put("dateCreated", mapped.createdAt().toString())
-                            .put("dateLastModified", mapped.lastModifiedAt().toString())
-                            .put("effectiveAccess", buildEffectiveAccess(doc.getAccessAllowed()))
-                            .put("permissions", buildPermissionsArray(doc.get_Permissions()))
-                            .put("customProperties", toJsonProps(mapped.customProperties()));
+                            .put("dateLastModified", mapped.lastModifiedAt().toString());
+                    result.set("effectiveAccess", buildEffectiveAccess(doc.getAccessAllowed()));
+                    result.set("permissions", buildPermissionsArray(doc.get_Permissions()));
+                    result.set("customProperties", toJsonProps(mapped.customProperties()));
                 } else if (obj instanceof Folder folder) {
                     DavCollection mapped = mapper.toCollection(path, folder);
                     result.put("objectType", "Folder")
@@ -85,10 +88,10 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
                             .put("creator", folder.get_Creator())
                             .put("lastModifier", folder.get_LastModifier())
                             .put("dateCreated", mapped.createdAt().toString())
-                            .put("dateLastModified", mapped.lastModifiedAt().toString())
-                            .put("effectiveAccess", buildEffectiveAccess(folder.getAccessAllowed()))
-                            .put("permissions", buildPermissionsArray(folder.get_Permissions()))
-                            .put("customProperties", toJsonProps(mapped.customProperties()));
+                            .put("dateLastModified", mapped.lastModifiedAt().toString());
+                    result.set("effectiveAccess", buildEffectiveAccess(folder.getAccessAllowed()));
+                    result.set("permissions", buildPermissionsArray(folder.get_Permissions()));
+                    result.set("customProperties", toJsonProps(mapped.customProperties()));
                 }
                 return result;
             });
@@ -98,9 +101,9 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
         }
     }
 
-    private static JsonObject buildEffectiveAccess(Integer maskObj) {
+    private static ObjectNode buildEffectiveAccess(Integer maskObj) {
         int mask = maskObj == null ? 0 : maskObj;
-        return new JsonObject()
+        return CoreJson.objectNode()
                 .put("rawMask", mask)
                 .put("canRead", (mask & AccessRight.READ_AS_INT) != 0)
                 .put("canViewContent", (mask & AccessRight.VIEW_CONTENT_AS_INT) != 0)
@@ -114,8 +117,8 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
                 .put("canWriteAcl", (mask & AccessRight.WRITE_ACL_AS_INT) != 0);
     }
 
-    private static JsonArray buildPermissionsArray(AccessPermissionList list) {
-        JsonArray arr = new JsonArray();
+    private static ArrayNode buildPermissionsArray(AccessPermissionList list) {
+        ArrayNode arr = CoreJson.arrayNode();
         if (list == null) {
             return arr;
         }
@@ -123,7 +126,7 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
         while (it.hasNext()) {
             Object item = it.next();
             if (item instanceof AccessPermission perm) {
-                arr.add(new JsonObject()
+                arr.add(CoreJson.objectNode()
                         .put("granteeName", perm.get_GranteeName())
                         .put("granteeType", String.valueOf(perm.get_GranteeType()))
                         .put("accessType", String.valueOf(perm.get_AccessType()))
@@ -135,8 +138,8 @@ public class FileNetCpeMetadataValidator implements DocumentMetadataValidator {
         return arr;
     }
 
-    private static JsonObject toJsonProps(Map<DavPropertyName, String> props) {
-        JsonObject obj = new JsonObject();
+    private static ObjectNode toJsonProps(Map<DavPropertyName, String> props) {
+        ObjectNode obj = CoreJson.objectNode();
         if (props != null) {
             for (Map.Entry<DavPropertyName, String> e : props.entrySet()) {
                 obj.put(e.getKey().localName(), e.getValue());

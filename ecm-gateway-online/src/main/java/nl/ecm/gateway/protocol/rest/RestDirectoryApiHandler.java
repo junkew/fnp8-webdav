@@ -26,6 +26,7 @@ import nl.ecm.gateway.core.rbac.RoleDefinition;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
+import nl.ecm.gateway.protocol.http.VertxJsonBridge;
 
 /**
  * Focused REST/JSON v1 handler for unified AD/ISVD Group &amp; User Directory lookups.
@@ -97,7 +98,8 @@ public class RestDirectoryApiHandler {
         String directoryRealm = null;
         if (nativePort.isPresent()) {
             int fetchLimit = query.isEmpty() ? Math.min(Math.max(limit + offset, 200), 500) : Math.min(Math.max(limit, 50), 200);
-            List<JsonObject> liveGroups = nativePort.get().searchDirectoryGroups(principal, query, fetchLimit);
+            List<JsonObject> liveGroups = nativePort.get().searchDirectoryGroups(principal, query, fetchLimit)
+                    .stream().map(VertxJsonBridge::toVertx).toList();
             if (!liveGroups.isEmpty()) {
                 directoryQueried = true;
             }
@@ -335,7 +337,8 @@ public class RestDirectoryApiHandler {
 
         if (nativePort.isPresent()) {
             int fetchLimit = query.isEmpty() ? Math.min(limit, 50) : Math.min(Math.max(limit, 25), 200);
-            List<JsonObject> liveUsers = nativePort.get().searchDirectoryUsers(principal, query, fetchLimit);
+            List<JsonObject> liveUsers = nativePort.get().searchDirectoryUsers(principal, query, fetchLimit)
+                    .stream().map(VertxJsonBridge::toVertx).toList();
             if (!liveUsers.isEmpty()) {
                 directoryQueried = true;
             }

@@ -6,7 +6,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-import jakarta.enterprise.context.ApplicationScoped;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.DavPropertyName;
@@ -19,7 +18,6 @@ import nl.ecm.gateway.core.port.MetadataEnricher;
  * {@code KlantNummer}, {@code Afdeling}, {@code DossierId}, or any {@code urn:ecm:meta} property)
  * from ancestor folders onto newly created documents and subfolders.
  */
-@ApplicationScoped
 public class ParentFolderMetadataEnricher implements MetadataEnricher {
 
     public static final String META_NAMESPACE = "urn:ecm:meta";

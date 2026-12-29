@@ -8,7 +8,6 @@ import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import jakarta.enterprise.context.ApplicationScoped;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.DavPropertyName;
 import nl.ecm.gateway.core.domain.FolderWritePolicy;
@@ -26,7 +25,6 @@ import nl.ecm.gateway.core.port.NamingConventionRule;
  *   <li>{@code @zaak=<nummer> [naam]} — tags folder with {@code ZaakNummer=<nummer>} inherited by child documents.</li>
  * </ul>
  */
-@ApplicationScoped
 public class BuiltInFolderNamingConventionRule implements NamingConventionRule {
 
     public static final String FILENET_NS = "urn:filenet:p8:props";

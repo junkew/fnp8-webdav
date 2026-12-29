@@ -3,7 +3,8 @@ package nl.ecm.gateway.core.state;
 import java.time.Instant;
 import java.util.UUID;
 
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Immutable compliance audit log entry capturing before/after FileNet CPE ACL or Gateway policy
@@ -19,8 +20,8 @@ public record AclAuditEntry(
         String scopeId,
         String reason,
         String summary,
-        JsonObject beforeState,
-        JsonObject afterState
+        ObjectNode beforeState,
+        ObjectNode afterState
 ) {
 
     public AclAuditEntry {
@@ -33,12 +34,12 @@ public record AclAuditEntry(
         scopeId = scopeId == null ? "" : scopeId.trim();
         reason = reason == null ? "" : reason.trim();
         summary = summary == null ? "" : summary.trim();
-        beforeState = beforeState == null ? new JsonObject() : beforeState.copy();
-        afterState = afterState == null ? new JsonObject() : afterState.copy();
+        beforeState = CoreJson.copy(beforeState);
+        afterState = CoreJson.copy(afterState);
     }
 
-    public JsonObject toJson() {
-        return new JsonObject()
+    public ObjectNode toJson() {
+        ObjectNode obj = CoreJson.objectNode()
                 .put("auditId", auditId)
                 .put("timestamp", timestamp.toString())
                 .put("actor", actor)
@@ -47,14 +48,15 @@ public record AclAuditEntry(
                 .put("path", path)
                 .put("scopeId", scopeId)
                 .put("reason", reason)
-                .put("summary", summary)
-                .put("beforeState", beforeState)
-                .put("afterState", afterState);
+                .put("summary", summary);
+        obj.set("beforeState", beforeState);
+        obj.set("afterState", afterState);
+        return obj;
     }
 
-    public static AclAuditEntry fromJson(JsonObject json) {
+    public static AclAuditEntry fromJson(ObjectNode json) {
         Instant ts = Instant.now();
-        String rawTs = json.getString("timestamp");
+        String rawTs = CoreJson.getString(json, "timestamp");
         if (rawTs != null && !rawTs.isBlank()) {
             try {
                 ts = Instant.parse(rawTs);
@@ -62,17 +64,17 @@ public record AclAuditEntry(
             }
         }
         return new AclAuditEntry(
-                json.getString("auditId", ""),
+                CoreJson.getString(json, "auditId", ""),
                 ts,
-                json.getString("actor", "unknown"),
-                json.getString("authMode", ""),
-                json.getString("action", "UNKNOWN"),
-                json.getString("path", "/"),
-                json.getString("scopeId", ""),
-                json.getString("reason", ""),
-                json.getString("summary", ""),
-                json.getJsonObject("beforeState", new JsonObject()),
-                json.getJsonObject("afterState", new JsonObject())
+                CoreJson.getString(json, "actor", "unknown"),
+                CoreJson.getString(json, "authMode", ""),
+                CoreJson.getString(json, "action", "UNKNOWN"),
+                CoreJson.getString(json, "path", "/"),
+                CoreJson.getString(json, "scopeId", ""),
+                CoreJson.getString(json, "reason", ""),
+                CoreJson.getString(json, "summary", ""),
+                CoreJson.getObjectOrEmpty(json, "beforeState"),
+                CoreJson.getObjectOrEmpty(json, "afterState")
         );
     }
 }

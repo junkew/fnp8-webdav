@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.filenet.api.collection.AccessPermissionList;
 import com.filenet.api.collection.GroupSet;
 import com.filenet.api.collection.IndependentObjectSet;
@@ -35,12 +37,9 @@ import com.filenet.api.security.AccessPermission;
 import com.filenet.api.security.Group;
 import com.filenet.api.security.Realm;
 import com.filenet.api.security.User;
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.json.CoreJson;
 import nl.ecm.gateway.core.port.NativeAclSyncPort;
 import nl.ecm.gateway.core.rbac.AclAssignment;
 import nl.ecm.gateway.core.rbac.EcmCapability;
@@ -55,16 +54,17 @@ import org.slf4j.LoggerFactory;
  * into native {@link AccessPermission} entries (ALLOW/DENY, {@code AccessRight} bitmask, and
  * {@code InheritableDepth}) via {@code Jace.jar}.
  */
-@ApplicationScoped
 public class FileNetAclAdapter implements NativeAclSyncPort {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileNetAclAdapter.class);
 
-    @Inject
-    FNClient fnClient;
+    private final FNClient fnClient;
+    private final FileNetDavRepository fileNetRepo;
 
-    @Inject
-    FileNetDavRepository fileNetRepo;
+    public FileNetAclAdapter(FNClient fnClient, FileNetDavRepository fileNetRepo) {
+        this.fnClient = fnClient;
+        this.fileNetRepo = fileNetRepo;
+    }
 
     @Override
     public String backendName() {
@@ -72,7 +72,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
     }
 
     @Override
-    public JsonObject inspectNativeAcl(GatewayPrincipal principal, DavPath path) {
+    public ObjectNode inspectNativeAcl(GatewayPrincipal principal, DavPath path) {
         return fnClient.execute(principal, os -> {
             IndependentObject obj = fileNetRepo.resolveFolderOrDocumentOrThrow(os, path);
             return buildInspectionPayload(obj, path.value());
@@ -81,7 +81,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
 
     @Override
     @SuppressWarnings("unchecked")
-    public JsonObject saveDirectNativeAcl(
+    public ObjectNode saveDirectNativeAcl(
             GatewayPrincipal principal,
             DavPath path,
             boolean inheritParentPermissions,
@@ -143,7 +143,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 doc.save(RefreshMode.REFRESH);
             }
 
-            JsonObject inspection = buildInspectionPayload(obj, path.value());
+            ObjectNode inspection = buildInspectionPayload(obj, path.value());
             fnClient.invalidatePath(path, fnClient.toFileNetPath(path));
             inspection.put("ok", true)
                     .put("savedAllowEntries", savedAllow)
@@ -153,7 +153,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
     }
 
     @Override
-    public JsonObject linkDocumentsToSecurityFolder(
+    public ObjectNode linkDocumentsToSecurityFolder(
             GatewayPrincipal principal,
             DavPath folderPath,
             boolean recursive,
@@ -210,8 +210,8 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             int needsLinking = 0;
             int linkedNow = 0;
             int errorCount = 0;
-            JsonArray samples = new JsonArray();
-            JsonArray errors = new JsonArray();
+            ArrayNode samples = CoreJson.arrayNode();
+            ArrayNode errors = CoreJson.arrayNode();
             final int batchChunkSize = 50;
             List<Document> pendingBatchDocs = new ArrayList<>(batchChunkSize);
             PropertyFilter folderLinkPf = FNClient.folderContaineeLinkFilter();
@@ -242,7 +242,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                         String title = safeNonBlank(rcr.get_ContainmentName(),
                                 safeNonBlank(hydrated.get_Name(), String.valueOf(hydrated.get_Id())));
                         if (samples.size() < 25) {
-                            samples.add(new JsonObject()
+                            samples.add(CoreJson.objectNode()
                                     .put("folderPath", currentPath)
                                     .put("documentName", title)
                                     .put("previousSecurityFolder",
@@ -273,7 +273,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 pendingBatchDocs.clear();
             }
 
-            return new JsonObject()
+            ObjectNode out = CoreJson.objectNode()
                     .put("ok", true)
                     .put("backend", backendName())
                     .put("path", folderPath.value())
@@ -285,14 +285,15 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                     .put("alreadyLinked", alreadyLinked)
                     .put("needsLinking", needsLinking)
                     .put("linkedNow", linkedNow)
-                    .put("errorCount", errorCount)
-                    .put("samples", samples)
-                    .put("errors", errors);
+                    .put("errorCount", errorCount);
+            out.set("samples", samples);
+            out.set("errors", errors);
+            return out;
         });
     }
 
     @Override
-    public JsonObject scanSubtreeNativeAcls(GatewayPrincipal principal, DavPath rootPath, int maxFolders) {
+    public ObjectNode scanSubtreeNativeAcls(GatewayPrincipal principal, DavPath rootPath, int maxFolders) {
         int cap = Math.max(1, Math.min(maxFolders <= 0 ? 500 : maxFolders, 2000));
         return fnClient.execute(principal, os -> {
             PropertyFilter pf = new PropertyFilter();
@@ -340,7 +341,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 }
             }
 
-            JsonArray foldersArr = new JsonArray();
+            ArrayNode foldersArr = CoreJson.arrayNode();
             Map<String, Set<String>> groupFolders = new LinkedHashMap<>();
             int customAclFolders = 0;
             int brokenInheritanceFolders = 0;
@@ -349,15 +350,15 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 String folderPath = entry.getKey();
                 Folder f = entry.getValue();
                 boolean inherit = !Boolean.FALSE.equals(f.get_InheritParentPermissions());
-                JsonArray perms = serializePermissions(f.get_Permissions(), true);
+                ArrayNode perms = serializePermissions(f.get_Permissions(), true);
                 int directCount = 0;
                 int inheritedCount = 0;
                 Set<String> directGrantees = new LinkedHashSet<>();
 
                 for (int i = 0; i < perms.size(); i++) {
-                    JsonObject p = perms.getJsonObject(i);
-                    String cat = p.getString("sourceCategory", "DIRECT");
-                    String g = p.getString("granteeName", "");
+                    ObjectNode p = CoreJson.getObjectAt(perms, i);
+                    String cat = CoreJson.getString(p, "sourceCategory", "DIRECT");
+                    String g = CoreJson.getString(p, "granteeName", "");
                     if ("DIRECT".equals(cat)) {
                         directCount++;
                         if (!g.isBlank()) {
@@ -377,39 +378,41 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                     brokenInheritanceFolders++;
                 }
 
-                foldersArr.add(new JsonObject()
+                ObjectNode folderObj = CoreJson.objectNode()
                         .put("path", folderPath)
                         .put("inheritParentPermissions", inherit)
                         .put("directCount", directCount)
                         .put("inheritedCount", inheritedCount)
                         .put("hasCustomAcl", hasCustom)
-                        .put("directGrantees", new JsonArray(List.copyOf(directGrantees)))
                         .put("owner", safeNonBlank(f.get_Owner(), ""))
-                        .put("creator", safeNonBlank(f.get_Creator(), ""))
-                        .put("permissions", perms));
+                        .put("creator", safeNonBlank(f.get_Creator(), ""));
+                folderObj.set("directGrantees", CoreJson.stringArray(directGrantees));
+                folderObj.set("permissions", perms);
+                foldersArr.add(folderObj);
             }
 
-            JsonObject groupUsage = new JsonObject();
+            ObjectNode groupUsage = CoreJson.objectNode();
             for (Map.Entry<String, Set<String>> ge : groupFolders.entrySet()) {
-                groupUsage.put(ge.getKey(), new JsonArray(List.copyOf(ge.getValue())));
+                groupUsage.set(ge.getKey(), CoreJson.stringArray(ge.getValue()));
             }
 
-            return new JsonObject()
+            ObjectNode out = CoreJson.objectNode()
                     .put("ok", true)
                     .put("backend", backendName())
                     .put("rootPath", rootPath.value())
                     .put("scannedFolderCount", foldersArr.size())
                     .put("customAclFolderCount", customAclFolders)
                     .put("brokenInheritanceCount", brokenInheritanceFolders)
-                    .put("truncated", truncated)
-                    .put("folders", foldersArr)
-                    .put("groupUsage", groupUsage);
+                    .put("truncated", truncated);
+            out.set("folders", foldersArr);
+            out.set("groupUsage", groupUsage);
+            return out;
         });
     }
 
     @Override
     @SuppressWarnings("unchecked")
-    public JsonObject syncToNativeAcl(
+    public ObjectNode syncToNativeAcl(
             GatewayPrincipal principal,
             DavPath path,
             NodeAcl nodeAcl,
@@ -504,7 +507,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             }
             fnClient.invalidatePath(path, fnClient.toFileNetPath(path));
 
-            return new JsonObject()
+            return CoreJson.objectNode()
                     .put("ok", true)
                     .put("backend", backendName())
                     .put("path", path.value())
@@ -514,7 +517,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
     }
 
     @Override
-    public List<JsonObject> searchDirectoryGroups(GatewayPrincipal principal, String query, int limit) {
+    public List<ObjectNode> searchDirectoryGroups(GatewayPrincipal principal, String query, int limit) {
         int maxResults = Math.max(1, Math.min(limit, 200));
         String pattern = query == null ? "" : query.trim();
         try {
@@ -537,7 +540,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                         maxResults,
                         null
                 );
-                List<JsonObject> out = new ArrayList<>();
+                List<ObjectNode> out = new ArrayList<>();
                 if (groupSet != null) {
                     Iterator<?> it = groupSet.iterator();
                     while (it.hasNext() && out.size() < maxResults) {
@@ -547,7 +550,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                             String displayName = safeNonBlank(g.get_DisplayName(), shortName);
                             String dn = g.get_DistinguishedName();
                             String name = g.get_Name();
-                            out.add(new JsonObject()
+                            out.add(CoreJson.objectNode()
                                     .put("shortName", shortName)
                                     .put("displayName", displayName)
                                     .put("distinguishedName", dn)
@@ -566,7 +569,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
     }
 
     @Override
-    public List<JsonObject> searchDirectoryUsers(GatewayPrincipal principal, String query, int limit) {
+    public List<ObjectNode> searchDirectoryUsers(GatewayPrincipal principal, String query, int limit) {
         int maxResults = Math.max(1, Math.min(limit, 200));
         String pattern = query == null ? "" : query.trim();
         try {
@@ -589,7 +592,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                         maxResults,
                         null
                 );
-                List<JsonObject> out = new ArrayList<>();
+                List<ObjectNode> out = new ArrayList<>();
                 if (userSet != null) {
                     Iterator<?> it = userSet.iterator();
                     while (it.hasNext() && out.size() < maxResults) {
@@ -600,7 +603,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                             String dn = u.get_DistinguishedName();
                             String email = u.get_Email();
                             String name = u.get_Name();
-                            out.add(new JsonObject()
+                            out.add(CoreJson.objectNode()
                                     .put("shortName", shortName)
                                     .put("displayName", displayName)
                                     .put("distinguishedName", dn)
@@ -684,7 +687,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
         }
     }
 
-    private JsonObject buildInspectionPayload(IndependentObject obj, String path) {
+    private ObjectNode buildInspectionPayload(IndependentObject obj, String path) {
         boolean isFolder = obj instanceof Folder;
         AccessPermissionList perms = extractPermissions(obj);
         boolean inheritParent = true;
@@ -708,14 +711,14 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             } catch (Exception ignored) {
             }
         }
-        JsonObject out = new JsonObject()
+        ObjectNode out = CoreJson.objectNode()
                 .put("backend", backendName())
                 .put("path", path)
                 .put("objectType", isFolder ? "Folder" : "Document")
                 .put("inheritParentPermissions", inheritParent)
                 .put("owner", owner)
-                .put("creator", creator)
-                .put("permissions", serializePermissions(perms, isFolder));
+                .put("creator", creator);
+        out.set("permissions", serializePermissions(perms, isFolder));
         if (securityFolderPath != null) {
             out.put("securityFolderPath", securityFolderPath);
         }
@@ -726,7 +729,7 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
             com.filenet.api.core.ObjectStore os,
             List<Document> docs,
             String contextPath,
-            JsonArray errors
+            ArrayNode errors
     ) {
         try {
             UpdatingBatch batch = fnClient.createUpdatingBatch(os, RefreshMode.NO_REFRESH);
@@ -774,8 +777,8 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
         return null;
     }
 
-    private static JsonArray serializePermissions(AccessPermissionList list, boolean isFolder) {
-        JsonArray arr = new JsonArray();
+    private static ArrayNode serializePermissions(AccessPermissionList list, boolean isFolder) {
+        ArrayNode arr = CoreJson.arrayNode();
         if (list == null) {
             return arr;
         }
@@ -786,17 +789,18 @@ public class FileNetAclAdapter implements NativeAclSyncPort {
                 int rawMask = perm.get_AccessMask() != null ? perm.get_AccessMask() : 0;
                 int depth = perm.get_InheritableDepth() != null ? perm.get_InheritableDepth() : 0;
                 String rawSource = String.valueOf(perm.get_PermissionSource());
-                arr.add(new JsonObject()
+                ObjectNode permObj = CoreJson.objectNode()
                         .put("granteeName", perm.get_GranteeName())
                         .put("granteeType", String.valueOf(perm.get_GranteeType()))
                         .put("accessType", String.valueOf(perm.get_AccessType()))
                         .put("accessMask", rawMask)
-                        .put("decodedMask", FileNetAccessMaskDecoder.decode(rawMask, isFolder))
                         .put("permissionSource", rawSource)
                         .put("sourceCategory", FileNetAccessMaskDecoder.normalizeSourceCategory(rawSource))
                         .put("sourceLabel", FileNetAccessMaskDecoder.describeSource(rawSource))
                         .put("inheritableDepth", depth)
-                        .put("depthLabel", FileNetAccessMaskDecoder.describeDepth(depth)));
+                        .put("depthLabel", FileNetAccessMaskDecoder.describeDepth(depth));
+                permObj.set("decodedMask", FileNetAccessMaskDecoder.decode(rawMask, isFolder));
+                arr.add(permObj);
             }
         }
         return arr;

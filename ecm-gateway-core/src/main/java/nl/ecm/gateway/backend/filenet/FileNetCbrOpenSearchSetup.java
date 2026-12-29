@@ -6,6 +6,8 @@ import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.List;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.filenet.api.admin.ClassDefinition;
 import com.filenet.api.admin.CmElasticSearchCluster;
 import com.filenet.api.admin.CmElasticSearchIndex;
@@ -34,13 +36,10 @@ import com.filenet.api.property.PropertyFilter;
 import com.filenet.api.query.SearchSQL;
 import com.filenet.api.query.SearchScope;
 import com.filenet.api.sweep.CmQueueSweep;
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.config.RuntimeMode;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.core.json.CoreJson;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,16 +53,17 @@ import org.slf4j.LoggerFactory;
  *   <li>Class &amp; String Property {@code IsCBREnabled=true} ({@code Document}, optional {@code Folder}) + initial {@link IndexJob}</li>
  * </ol>
  */
-@ApplicationScoped
 public class FileNetCbrOpenSearchSetup {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileNetCbrOpenSearchSetup.class);
 
-    @Inject
-    FNClient fnClient;
+    private final FNClient fnClient;
+    private final GatewayConfig config;
 
-    @Inject
-    GatewayConfig config;
+    public FileNetCbrOpenSearchSetup(FNClient fnClient, GatewayConfig config) {
+        this.fnClient = fnClient;
+        this.config = config;
+    }
 
     public record CbrSetupRequest(
             String clusterDisplayName,
@@ -83,7 +83,7 @@ public class FileNetCbrOpenSearchSetup {
     ) {
     }
 
-    public JsonObject inspectStatus(GatewayPrincipal principal) {
+    public ObjectNode inspectStatus(GatewayPrincipal principal) {
         return fnClient.execute(principal, os -> {
             Domain domain = Factory.Domain.fetchInstance(os.getConnection(), null, null);
             domain.refresh(new String[]{"ElasticSearchClusters"});
@@ -91,7 +91,7 @@ public class FileNetCbrOpenSearchSetup {
                     "IndexAreas", "QueueSweeps", "TextSearchEnabled", "ElasticSearchAnalyzers", "DisplayName"
             });
 
-            JsonArray clusters = new JsonArray();
+            ArrayNode clusters = CoreJson.arrayNode();
             CmElasticSearchClusterSet clusterSet = domain.get_ElasticSearchClusters();
             if (clusterSet != null) {
                 Iterator<?> it = clusterSet.iterator();
@@ -102,29 +102,30 @@ public class FileNetCbrOpenSearchSetup {
                                 "IsSSLEnabled", "ValidateServerCertificate", "ValidateCertificateHost",
                                 "SupportedAnalyzers"
                         });
-                        JsonArray nodes = new JsonArray();
+                        ArrayNode nodes = CoreJson.arrayNode();
                         StringList nodeNames = c.get_ClusterNodeNames();
                         if (nodeNames != null) {
                             for (Object n : nodeNames) {
                                 nodes.add(String.valueOf(n));
                             }
                         }
-                        JsonArray supported = new JsonArray();
+                        ArrayNode supported = CoreJson.arrayNode();
                         StringList supportedList = c.get_SupportedAnalyzers();
                         if (supportedList != null) {
                             for (Object sa : supportedList) {
                                 supported.add(String.valueOf(sa));
                             }
                         }
-                        clusters.add(new JsonObject()
+                        ObjectNode clusterNode = CoreJson.objectNode()
                                 .put("id", c.get_Id() == null ? "" : c.get_Id().toString())
                                 .put("displayName", c.get_DisplayName())
-                                .put("clusterNodes", nodes)
                                 .put("principal", c.get_ElasticSearchPrincipal())
                                 .put("sslEnabled", Boolean.TRUE.equals(c.get_IsSSLEnabled()))
                                 .put("validateServerCertificate", Boolean.TRUE.equals(c.get_ValidateServerCertificate()))
-                                .put("validateCertificateHost", Boolean.TRUE.equals(c.get_ValidateCertificateHost()))
-                                .put("supportedAnalyzers", supported));
+                                .put("validateCertificateHost", Boolean.TRUE.equals(c.get_ValidateCertificateHost()));
+                        clusterNode.set("clusterNodes", nodes);
+                        clusterNode.set("supportedAnalyzers", supported);
+                        clusters.add(clusterNode);
                     }
                 }
             }
@@ -138,43 +139,45 @@ public class FileNetCbrOpenSearchSetup {
                     "IndexName IndexedObjectCount IndexSizeKbytes IndexingStatus ResourceStatus UpdateFailureDescription",
                     null));
 
-            JsonArray indexAreas = new JsonArray();
+            ArrayNode indexAreas = CoreJson.arrayNode();
             IndexAreaSet areaSet = os.get_IndexAreas();
             if (areaSet != null) {
                 Iterator<?> it = areaSet.iterator();
                 while (it.hasNext()) {
                     if (it.next() instanceof CmElasticSearchIndexArea ia) {
                         ia.refresh(iaFilter);
-                        JsonArray indexes = new JsonArray();
+                        ArrayNode indexes = CoreJson.arrayNode();
                         CmElasticSearchIndexList idxList = ia.get_ElasticSearchIndexes();
                         if (idxList != null) {
                             for (Object obj : idxList) {
                                 if (obj instanceof CmElasticSearchIndex idx) {
                                     Properties p = idx.getProperties();
-                                    indexes.add(new JsonObject()
+                                    ObjectNode idxObj = CoreJson.objectNode()
                                             .put("indexName", safeString(p, "IndexName"))
-                                            .put("objectCount", safeProp(p, "IndexedObjectCount"))
-                                            .put("sizeKbytes", safeProp(p, "IndexSizeKbytes"))
                                             .put("indexingStatus", safeString(p, "IndexingStatus"))
                                             .put("resourceStatus", safeString(p, "ResourceStatus"))
-                                            .put("updateFailureDescription", safeString(p, "UpdateFailureDescription")));
+                                            .put("updateFailureDescription", safeString(p, "UpdateFailureDescription"));
+                                    putProp(idxObj, "objectCount", safeProp(p, "IndexedObjectCount"));
+                                    putProp(idxObj, "sizeKbytes", safeProp(p, "IndexSizeKbytes"));
+                                    indexes.add(idxObj);
                                 }
                             }
                         }
                         Properties iaProps = ia.getProperties();
-                        indexAreas.add(new JsonObject()
+                        ObjectNode iaObj = CoreJson.objectNode()
                                 .put("id", ia.get_Id() == null ? "" : ia.get_Id().toString())
                                 .put("displayName", safeString(iaProps, "DisplayName"))
-                                .put("resourceStatus", safeString(iaProps, "ResourceStatus"))
-                                .put("shards", safeProp(iaProps, "IndexShards"))
-                                .put("replicas", safeProp(iaProps, "IndexReplicas"))
-                                .put("maximumResultsWindow", safeProp(iaProps, "MaximumResultsWindow"))
-                                .put("indexes", indexes));
+                                .put("resourceStatus", safeString(iaProps, "ResourceStatus"));
+                        putProp(iaObj, "shards", safeProp(iaProps, "IndexShards"));
+                        putProp(iaObj, "replicas", safeProp(iaProps, "IndexReplicas"));
+                        putProp(iaObj, "maximumResultsWindow", safeProp(iaProps, "MaximumResultsWindow"));
+                        iaObj.set("indexes", indexes);
+                        indexAreas.add(iaObj);
                     }
                 }
             }
 
-            JsonArray queueSweeps = new JsonArray();
+            ArrayNode queueSweeps = CoreJson.arrayNode();
             try {
                 CmQueueSweepSet sweeps = os.get_QueueSweeps();
                 if (sweeps != null) {
@@ -187,22 +190,23 @@ public class FileNetCbrOpenSearchSetup {
                                     "MaxSweepWorkers", "SweepBatchSize"
                             });
                             Properties sp = sw.getProperties();
-                            queueSweeps.add(new JsonObject()
-                                    .put("displayName", safeString(sp, "DisplayName"))
-                                    .put("isEnabled", safeProp(sp, "IsEnabled"))
-                                    .put("examinedObjectCount", safeProp(sp, "ExaminedObjectCount"))
-                                    .put("processedObjectCount", safeProp(sp, "ProcessedObjectCount"))
-                                    .put("failedObjectCount", safeProp(sp, "FailedObjectCount"))
-                                    .put("maxSweepWorkers", safeProp(sp, "MaxSweepWorkers"))
-                                    .put("sweepBatchSize", safeProp(sp, "SweepBatchSize")));
+                            ObjectNode swObj = CoreJson.objectNode()
+                                    .put("displayName", safeString(sp, "DisplayName"));
+                            putProp(swObj, "isEnabled", safeProp(sp, "IsEnabled"));
+                            putProp(swObj, "examinedObjectCount", safeProp(sp, "ExaminedObjectCount"));
+                            putProp(swObj, "processedObjectCount", safeProp(sp, "ProcessedObjectCount"));
+                            putProp(swObj, "failedObjectCount", safeProp(sp, "FailedObjectCount"));
+                            putProp(swObj, "maxSweepWorkers", safeProp(sp, "MaxSweepWorkers"));
+                            putProp(swObj, "sweepBatchSize", safeProp(sp, "SweepBatchSize"));
+                            queueSweeps.add(swObj);
                         }
                     }
                 }
             } catch (Exception e) {
-                queueSweeps.add(new JsonObject().put("error", e.getMessage()));
+                queueSweeps.add(CoreJson.objectNode().put("error", e.getMessage()));
             }
 
-            JsonArray indexJobs = new JsonArray();
+            ArrayNode indexJobs = CoreJson.arrayNode();
             try {
                 SearchScope scope = new SearchScope(os);
                 SearchSQL sql = new SearchSQL(
@@ -215,23 +219,24 @@ public class FileNetCbrOpenSearchSetup {
                     while (jit.hasNext()) {
                         if (jit.next() instanceof IndexJob job) {
                             Properties jp = job.getProperties();
-                            indexJobs.add(new JsonObject()
+                            ObjectNode jobObj = CoreJson.objectNode()
                                     .put("id", safeString(jp, "Id"))
                                     .put("dateCreated", safeString(jp, "DateCreated"))
                                     .put("descriptiveText", safeString(jp, "DescriptiveText"))
                                     .put("jobStatus", safeString(jp, "JobStatus"))
-                                    .put("submittedCount", safeProp(jp, "SubmittedCount"))
                                     .put("timeLastProcessed", safeString(jp, "TimeLastProcessed"))
                                     .put("timeAllSubmitted", safeString(jp, "TimeAllSubmitted"))
-                                    .put("lastFailureReason", safeString(jp, "LastFailureReason")));
+                                    .put("lastFailureReason", safeString(jp, "LastFailureReason"));
+                            putProp(jobObj, "submittedCount", safeProp(jp, "SubmittedCount"));
+                            indexJobs.add(jobObj);
                         }
                     }
                 }
             } catch (Exception e) {
-                indexJobs.add(new JsonObject().put("error", e.getMessage()));
+                indexJobs.add(CoreJson.objectNode().put("error", e.getMessage()));
             }
 
-            JsonArray analyzers = new JsonArray();
+            ArrayNode analyzers = CoreJson.arrayNode();
             StringList aList = os.get_ElasticSearchAnalyzers();
             if (aList != null) {
                 for (Object a : aList) {
@@ -242,22 +247,23 @@ public class FileNetCbrOpenSearchSetup {
             ClassDefinition docClass = Factory.ClassDefinition.fetchInstance(os, "Document", null);
             ClassDefinition folderClass = Factory.ClassDefinition.fetchInstance(os, "Folder", null);
 
-            return new JsonObject()
+            ObjectNode status = CoreJson.objectNode()
                     .put("objectStore", os.get_DisplayName())
                     .put("textSearchEnabled", Boolean.TRUE.equals(os.get_TextSearchEnabled()))
-                    .put("analyzers", analyzers)
                     .put("documentClassCbrEnabled", Boolean.TRUE.equals(docClass.get_IsCBREnabled()))
                     .put("folderClassCbrEnabled", Boolean.TRUE.equals(folderClass.get_IsCBREnabled()))
-                    .put("gatewayCbrSearchEnabled", config != null && config.filenet().cbrEnabled())
-                    .put("clusters", clusters)
-                    .put("indexAreas", indexAreas)
-                    .put("queueSweeps", queueSweeps)
-                    .put("indexJobs", indexJobs);
+                    .put("gatewayCbrSearchEnabled", config != null && config.filenet().cbrEnabled());
+            status.set("analyzers", analyzers);
+            status.set("clusters", clusters);
+            status.set("indexAreas", indexAreas);
+            status.set("queueSweeps", queueSweeps);
+            status.set("indexJobs", indexJobs);
+            return status;
         });
     }
 
     @SuppressWarnings("unchecked")
-    public JsonObject configureOpenSearchCbr(GatewayPrincipal principal, CbrSetupRequest req) {
+    public ObjectNode configureOpenSearchCbr(GatewayPrincipal principal, CbrSetupRequest req) {
         fnClient.requireWritable();
         String tier = fnClient.environmentConfig().tier();
         boolean isProd = RuntimeMode.current().isProduction()
@@ -278,7 +284,7 @@ public class FileNetCbrOpenSearchSetup {
         return fnClient.execute(principal, os -> {
             Domain domain = Factory.Domain.fetchInstance(os.getConnection(), null, null);
             domain.refresh(new String[]{"ElasticSearchClusters", "DefaultSite", "Sites"});
-            JsonArray actions = new JsonArray();
+            ArrayNode actions = CoreJson.arrayNode();
 
             Site site = domain.get_DefaultSite();
             if (site == null && domain.get_Sites() != null) {
@@ -410,15 +416,16 @@ public class FileNetCbrOpenSearchSetup {
                 actions.add("Submitted IndexJob for Document (incl. subclasses): " + indexJobId);
             }
 
-            LOG.info("Configured FileNet P8 native OpenSearch CBR on {}: {}", os.get_DisplayName(), actions.encode());
-            return new JsonObject()
+            LOG.info("Configured FileNet P8 native OpenSearch CBR on {}: {}", os.get_DisplayName(), CoreJson.encode(actions));
+            ObjectNode out = CoreJson.objectNode()
                     .put("ok", true)
-                    .put("actions", actions)
                     .put("indexJobId", indexJobId);
+            out.set("actions", actions);
+            return out;
         });
     }
 
-    private static void enableClassCbr(ObjectStore os, String className, List<String> stringProps, JsonArray actions) {
+    private static void enableClassCbr(ObjectStore os, String className, List<String> stringProps, ArrayNode actions) {
         ClassDefinition classDef = Factory.ClassDefinition.fetchInstance(os, className, null);
         boolean dirty = false;
         if (!Boolean.TRUE.equals(classDef.get_IsCBREnabled())) {
@@ -445,6 +452,24 @@ public class FileNetCbrOpenSearchSetup {
             actions.add("Enabled CBR on class '" + className + "' (and properties " + stringProps + ")");
         } else {
             actions.add("CBR already enabled on class '" + className + "'");
+        }
+    }
+
+    private static void putProp(ObjectNode target, String key, Object val) {
+        if (val == null) {
+            target.putNull(key);
+        } else if (val instanceof Boolean b) {
+            target.put(key, b);
+        } else if (val instanceof Integer i) {
+            target.put(key, i);
+        } else if (val instanceof Long l) {
+            target.put(key, l);
+        } else if (val instanceof Double d) {
+            target.put(key, d);
+        } else if (val instanceof Number n) {
+            target.put(key, n.doubleValue());
+        } else {
+            target.put(key, String.valueOf(val));
         }
     }
 

@@ -2,7 +2,7 @@ package nl.ecm.gateway.core.port;
 
 import java.util.List;
 
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.rbac.NodeAcl;
@@ -32,9 +32,9 @@ public interface NativeAclSyncPort {
 
     String backendName();
 
-    JsonObject inspectNativeAcl(GatewayPrincipal principal, DavPath path);
+    ObjectNode inspectNativeAcl(GatewayPrincipal principal, DavPath path);
 
-    JsonObject syncToNativeAcl(
+    ObjectNode syncToNativeAcl(
             GatewayPrincipal principal,
             DavPath path,
             NodeAcl nodeAcl,
@@ -45,7 +45,7 @@ public interface NativeAclSyncPort {
      * Directly updates native direct permissions and {@code InheritParentPermissions} on a folder
      * or document in the underlying ECM (source-of-truth editing).
      */
-    default JsonObject saveDirectNativeAcl(
+    default ObjectNode saveDirectNativeAcl(
             GatewayPrincipal principal,
             DavPath path,
             boolean inheritParentPermissions,
@@ -58,7 +58,7 @@ public interface NativeAclSyncPort {
      * Links existing documents in a folder (or subtree) to their parent folder's {@code SecurityFolder}
      * so they dynamically inherit folder ACL changes. Supports {@code dryRun=true} preview.
      */
-    default JsonObject linkDocumentsToSecurityFolder(
+    default ObjectNode linkDocumentsToSecurityFolder(
             GatewayPrincipal principal,
             DavPath folderPath,
             boolean recursive,
@@ -71,7 +71,7 @@ public interface NativeAclSyncPort {
      * Explicit on-demand subtree ACL scan (e.g. FileNet {@code INSUBFOLDER} query) returning
      * per-folder custom-ACL flags and live permissions without background crawling.
      */
-    default JsonObject scanSubtreeNativeAcls(
+    default ObjectNode scanSubtreeNativeAcls(
             GatewayPrincipal principal,
             DavPath rootPath,
             int maxFolders
@@ -83,7 +83,7 @@ public interface NativeAclSyncPort {
      * Optional live directory group search via the underlying ECM's configured LDAP/ISVD realm
      * (e.g. FileNet P8 {@code EntireNetwork.get_MyRealm().findGroups(...)}).
      */
-    default List<JsonObject> searchDirectoryGroups(GatewayPrincipal principal, String query, int limit) {
+    default List<ObjectNode> searchDirectoryGroups(GatewayPrincipal principal, String query, int limit) {
         return List.of();
     }
 
@@ -91,7 +91,7 @@ public interface NativeAclSyncPort {
      * Optional live directory user search via the underlying ECM's configured LDAP/ISVD realm
      * (e.g. FileNet P8 {@code EntireNetwork.get_MyRealm().findUsers(...)}).
      */
-    default List<JsonObject> searchDirectoryUsers(GatewayPrincipal principal, String query, int limit) {
+    default List<ObjectNode> searchDirectoryUsers(GatewayPrincipal principal, String query, int limit) {
         return List.of();
     }
 

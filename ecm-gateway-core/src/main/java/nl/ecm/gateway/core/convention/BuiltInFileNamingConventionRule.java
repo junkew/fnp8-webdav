@@ -7,7 +7,6 @@ import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import jakarta.enterprise.context.ApplicationScoped;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.DavPropertyName;
 import nl.ecm.gateway.core.port.NamingConventionRule;
@@ -26,7 +25,6 @@ import nl.ecm.gateway.core.port.NamingConventionRule;
  *   <li>{@code @zaak=<nr> <bestand>} — strips prefix and sets {@code ZaakNummer=<nr>}.</li>
  * </ul>
  */
-@ApplicationScoped
 public class BuiltInFileNamingConventionRule implements NamingConventionRule {
 
     public static final String FILENET_NS = "urn:filenet:p8:props";

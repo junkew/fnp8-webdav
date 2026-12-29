@@ -9,7 +9,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
-import jakarta.enterprise.context.ApplicationScoped;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
 import nl.ecm.gateway.core.domain.DavDocument;
@@ -25,7 +24,6 @@ import nl.ecm.gateway.core.port.NodeWritePolicy;
  * prefixes ({@code @structuur}, {@code @pdf}, {@code @office}, {@code @archief}, {@code @zaak=...}),
  * inherited metadata behavior, and the SharePoint Online / OneDrive drag-and-drop tip.
  */
-@ApplicationScoped
 public class RootSmartFolderGuidePolicy implements NodeWritePolicy {
 
     public static final String ROOT_GUIDE_NAME = "_LEESMIJ_SLIMME_MAPPEN.txt";

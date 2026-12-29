@@ -8,10 +8,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,13 +17,11 @@ import org.slf4j.LoggerFactory;
  * wait-queue fast-fail gate (preventing unbounded virtual-thread pileup under sustained bursts),
  * and graceful shutdown draining.
  */
-@ApplicationScoped
 public class VirtualThreadExecutor {
 
     private static final Logger LOG = LoggerFactory.getLogger(VirtualThreadExecutor.class);
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
 
     private final ExecutorService executor = Executors.newThreadPerTaskExecutor(
             Thread.ofVirtual().name("ecm-vt-", 0).factory()
@@ -42,7 +36,15 @@ public class VirtualThreadExecutor {
     private volatile long acquireTimeoutMs = 5000L;
     private volatile int shutdownDrainSeconds = 15;
 
-    @PostConstruct
+    public VirtualThreadExecutor() {
+        this(null);
+    }
+
+    public VirtualThreadExecutor(GatewayConfig config) {
+        this.config = config;
+        init();
+    }
+
     void init() {
         int max = (config != null && config.concurrency() != null)
                 ? config.concurrency().maxConcurrentBackendCalls()
@@ -144,8 +146,7 @@ public class VirtualThreadExecutor {
         return sem != null && sem.availablePermits() == 0;
     }
 
-    @PreDestroy
-    void shutdown() {
+    public void shutdown() {
         executor.shutdown();
         try {
             if (!executor.awaitTermination(shutdownDrainSeconds, TimeUnit.SECONDS)) {

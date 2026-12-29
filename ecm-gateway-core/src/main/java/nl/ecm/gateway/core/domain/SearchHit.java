@@ -3,7 +3,8 @@ package nl.ecm.gateway.core.domain;
 import java.time.Instant;
 import java.util.Map;
 
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Single hit returned by the server-side ECM Search engine ({@code GET /api/v1/search}).
@@ -22,12 +23,12 @@ public record SearchHit(
         Map<String, String> customProperties
 ) {
 
-    public JsonObject toJson() {
-        JsonObject props = new JsonObject();
+    public ObjectNode toJson() {
+        ObjectNode props = CoreJson.objectNode();
         if (customProperties != null) {
             customProperties.forEach(props::put);
         }
-        return new JsonObject()
+        ObjectNode obj = CoreJson.objectNode()
                 .put("id", id)
                 .put("path", path)
                 .put("parentPath", parentPath)
@@ -37,7 +38,8 @@ public record SearchHit(
                 .put("contentLength", contentLength)
                 .put("versionLabel", versionLabel == null ? "" : versionLabel)
                 .put("lastModifiedAt", lastModifiedAt == null ? "" : lastModifiedAt.toString())
-                .put("matchedIn", matchedIn)
-                .put("customProperties", props);
+                .put("matchedIn", matchedIn);
+        obj.set("customProperties", props);
+        return obj;
     }
 }

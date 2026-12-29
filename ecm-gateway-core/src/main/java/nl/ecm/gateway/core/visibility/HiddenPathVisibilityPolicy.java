@@ -3,8 +3,6 @@ package nl.ecm.gateway.core.visibility;
 import java.util.List;
 import java.util.Locale;
 
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
@@ -15,11 +13,13 @@ import nl.ecm.gateway.core.port.NodeVisibilityPolicy;
  * and their descendants from regular users (case-insensitively) while allowing callers with
  * {@code gateway.visibility.bypass-roles} to access them.
  */
-@ApplicationScoped
 public class HiddenPathVisibilityPolicy implements NodeVisibilityPolicy {
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
+
+    public HiddenPathVisibilityPolicy(GatewayConfig config) {
+        this.config = config;
+    }
 
     @Override
     public boolean isPathVisible(GatewayPrincipal principal, DavPath path) {

@@ -1,6 +1,6 @@
 package nl.ecm.gateway.core.port;
 
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
 
@@ -16,5 +16,5 @@ public interface DocumentMetadataValidator {
      */
     String backendName();
 
-    JsonObject validateDocument(GatewayPrincipal principal, DavPath documentPath);
+    ObjectNode validateDocument(GatewayPrincipal principal, DavPath documentPath);
 }

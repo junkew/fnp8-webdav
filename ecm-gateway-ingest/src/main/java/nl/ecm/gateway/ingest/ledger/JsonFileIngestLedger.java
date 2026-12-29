@@ -14,7 +14,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import nl.ecm.gateway.core.json.CoreJson;
 import nl.ecm.gateway.ingest.domain.IngestLedgerEntry;
 import nl.ecm.gateway.ingest.domain.IngestStatus;
 import nl.ecm.gateway.ingest.port.IngestLedger;
@@ -58,7 +59,7 @@ public class JsonFileIngestLedger implements IngestLedger {
 
     @Override
     public void record(IngestLedgerEntry entry) {
-        JsonObject obj = new JsonObject()
+        ObjectNode obj = CoreJson.objectNode()
                 .put("sourceRelativePath", entry.sourceRelativePath())
                 .put("targetDavPath", entry.targetDavPath())
                 .put("sourceId", entry.sourceId())
@@ -76,7 +77,7 @@ public class JsonFileIngestLedger implements IngestLedger {
             }
             Files.writeString(
                     ledgerFile,
-                    obj.encode() + "\n",
+                    CoreJson.encode(obj) + "\n",
                     StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE,
                     StandardOpenOption.APPEND
@@ -112,22 +113,22 @@ public class JsonFileIngestLedger implements IngestLedger {
                     continue;
                 }
                 try {
-                    JsonObject obj = new JsonObject(trimmed);
-                    String relPath = obj.getString("sourceRelativePath");
-                    String statusRaw = obj.getString("status");
-                    String updatedRaw = obj.getString("updatedAt");
+                    ObjectNode obj = CoreJson.parseObject(trimmed);
+                    String relPath = CoreJson.getString(obj, "sourceRelativePath");
+                    String statusRaw = CoreJson.getString(obj, "status");
+                    String updatedRaw = CoreJson.getString(obj, "updatedAt");
                     if (relPath == null || statusRaw == null || updatedRaw == null) {
                         throw new IllegalArgumentException("Missing required ledger fields");
                     }
                     IngestLedgerEntry entry = new IngestLedgerEntry(
                             relPath,
-                            obj.getString("targetDavPath", ""),
-                            obj.getString("sourceId", ""),
-                            obj.getString("sha256", ""),
-                            obj.getLong("byteSize", 0L),
+                            CoreJson.getString(obj, "targetDavPath", ""),
+                            CoreJson.getString(obj, "sourceId", ""),
+                            CoreJson.getString(obj, "sha256", ""),
+                            CoreJson.getLong(obj, "byteSize", 0L),
                             IngestStatus.valueOf(statusRaw),
-                            obj.getString("ecmObjectId", ""),
-                            obj.getString("errorReason", ""),
+                            CoreJson.getString(obj, "ecmObjectId", ""),
+                            CoreJson.getString(obj, "errorReason", ""),
                             Instant.parse(updatedRaw)
                     );
                     latestBySourcePath.put(entry.sourceRelativePath(), entry);

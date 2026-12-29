@@ -17,7 +17,6 @@ import com.filenet.api.core.Folder;
 import com.filenet.api.core.ObjectStore;
 import com.filenet.api.property.Properties;
 import com.filenet.api.property.Property;
-import jakarta.enterprise.context.ApplicationScoped;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavPath;
@@ -27,7 +26,6 @@ import nl.ecm.gateway.core.domain.DavPropertyName;
  * Pure mapper translating FileNet P8 CE API {@link Folder} and {@link Document} objects into
  * backend-agnostic gateway domain nodes, ETags, content transfers, and scalar properties.
  */
-@ApplicationScoped
 public class FileNetNodeMapper {
 
     public static final String FILENET_NAMESPACE = "urn:filenet:p8:props";

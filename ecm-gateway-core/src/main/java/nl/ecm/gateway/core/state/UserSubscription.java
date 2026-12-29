@@ -1,12 +1,14 @@
 package nl.ecm.gateway.core.state;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Per-user notification subscription on an ECM folder or document stored in the App State Store.
@@ -35,33 +37,32 @@ public record UserSubscription(
         createdAt = createdAt == null ? Instant.now() : createdAt;
     }
 
-    public JsonObject toJson() {
-        JsonArray arr = new JsonArray();
-        eventTypes.forEach(arr::add);
-        return new JsonObject()
+    public ObjectNode toJson() {
+        ObjectNode obj = CoreJson.objectNode()
                 .put("userId", userId)
                 .put("nodeId", nodeId)
                 .put("nodePath", nodePath)
-                .put("eventTypes", arr)
                 .put("createdAt", createdAt.toString());
+        obj.set("eventTypes", CoreJson.stringArray(eventTypes));
+        return obj;
     }
 
-    public static UserSubscription fromJson(JsonObject json) {
-        List<String> events = new java.util.ArrayList<>();
-        JsonArray arr = json.getJsonArray("eventTypes");
+    public static UserSubscription fromJson(ObjectNode json) {
+        List<String> events = new ArrayList<>();
+        ArrayNode arr = CoreJson.getArray(json, "eventTypes");
         if (arr != null) {
             for (int i = 0; i < arr.size(); i++) {
-                String e = arr.getString(i);
+                String e = CoreJson.getStringAt(arr, i);
                 if (e != null && !e.isBlank()) {
                     events.add(e.trim().toUpperCase(Locale.ROOT));
                 }
             }
         }
-        String ts = json.getString("createdAt");
+        String ts = CoreJson.getString(json, "createdAt");
         return new UserSubscription(
-                json.getString("userId"),
-                json.getString("nodeId"),
-                json.getString("nodePath"),
+                CoreJson.getString(json, "userId"),
+                CoreJson.getString(json, "nodeId"),
+                CoreJson.getString(json, "nodePath"),
                 events,
                 (ts == null || ts.isBlank()) ? Instant.now() : Instant.parse(ts.trim())
         );

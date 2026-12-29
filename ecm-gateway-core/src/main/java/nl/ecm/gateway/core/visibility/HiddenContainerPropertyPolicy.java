@@ -2,8 +2,6 @@ package nl.ecm.gateway.core.visibility;
 
 import java.util.Map;
 
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavNode;
 import nl.ecm.gateway.core.domain.DavPropertyName;
@@ -15,11 +13,13 @@ import nl.ecm.gateway.core.port.NodeVisibilityPolicy;
  * {@code IsHiddenContainer=true} on {@code /CodeModules}), unless the caller holds one of
  * {@code gateway.visibility.bypass-roles}.
  */
-@ApplicationScoped
 public class HiddenContainerPropertyPolicy implements NodeVisibilityPolicy {
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
+
+    public HiddenContainerPropertyPolicy(GatewayConfig config) {
+        this.config = config;
+    }
 
     @Override
     public boolean isNodeVisible(GatewayPrincipal principal, DavNode node) {

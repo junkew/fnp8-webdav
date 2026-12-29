@@ -6,9 +6,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.filenet.api.constants.AccessRight;
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Human-readable decoder for IBM FileNet P8 5.7 {@link AccessRight} bitmasks, standard FileNet
@@ -44,8 +45,8 @@ public final class FileNetAccessMaskDecoder {
             return String.format("0x%08X", bit);
         }
 
-        public JsonObject toJson() {
-            return new JsonObject()
+        public ObjectNode toJson() {
+            return CoreJson.objectNode()
                     .put("bit", bit)
                     .put("hex", hex())
                     .put("code", code)
@@ -97,7 +98,7 @@ public final class FileNetAccessMaskDecoder {
     private FileNetAccessMaskDecoder() {
     }
 
-    public static JsonObject decode(int rawMask, boolean forFolder) {
+    public static ObjectNode decode(int rawMask, boolean forFolder) {
         List<BitDef> granted = new ArrayList<>();
         List<BitDef> missingKey = new ArrayList<>();
 
@@ -111,24 +112,25 @@ public final class FileNetAccessMaskDecoder {
         }
 
         LevelMatch level = matchStandardLevel(rawMask, forFolder, granted.size());
-        JsonObject bars = computeSummaryBars(rawMask, forFolder);
+        ObjectNode bars = computeSummaryBars(rawMask, forFolder);
 
-        JsonArray grantedArr = new JsonArray();
+        ArrayNode grantedArr = CoreJson.arrayNode();
         granted.forEach(b -> grantedArr.add(b.toJson()));
-        JsonArray missingArr = new JsonArray();
+        ArrayNode missingArr = CoreJson.arrayNode();
         missingKey.forEach(b -> missingArr.add(b.toJson()));
 
-        return new JsonObject()
+        ObjectNode out = CoreJson.objectNode()
                 .put("rawMask", rawMask)
                 .put("hex", String.format("0x%05X", rawMask))
                 .put("hexFull", String.format("0x%08X", rawMask))
                 .put("forFolder", forFolder)
                 .put("matchedLevelLabel", level.label())
                 .put("matchedLevelCode", level.code())
-                .put("grantedCount", granted.size())
-                .put("summaryBars", bars)
-                .put("grantedRights", grantedArr)
-                .put("missingKeyRights", missingArr);
+                .put("grantedCount", granted.size());
+        out.set("summaryBars", bars);
+        out.set("grantedRights", grantedArr);
+        out.set("missingKeyRights", missingArr);
+        return out;
     }
 
     public static String describeDepth(int depth) {
@@ -248,7 +250,7 @@ public final class FileNetAccessMaskDecoder {
         return new LevelMatch("CUSTOM", "Maatwerk (" + grantedCount + " rechten)");
     }
 
-    private static JsonObject computeSummaryBars(int mask, boolean forFolder) {
+    private static ObjectNode computeSummaryBars(int mask, boolean forFolder) {
         String view = hasAny(mask, AccessRight.READ_AS_INT) ? "full" : "none";
         String content = hasAny(mask, AccessRight.VIEW_CONTENT_AS_INT)
                 ? "full"
@@ -273,7 +275,7 @@ public final class FileNetAccessMaskDecoder {
                 | AccessRight.WRITE_OWNER_AS_INT | AccessRight.MODIFY_RETENTION_AS_INT;
         String admin = hasAll(mask, adminFull) ? "full" : (hasAny(mask, adminAny) ? "partial" : "none");
 
-        return new JsonObject()
+        return CoreJson.objectNode()
                 .put("view", view)
                 .put("content", content)
                 .put("edit", edit)
@@ -293,8 +295,8 @@ public final class FileNetAccessMaskDecoder {
      * Returns all known FileNet P8 {@link AccessRight} bit definitions for interactive bitmask
      * editors in the Admin Portal.
      */
-    public static JsonArray allBitsJson() {
-        JsonArray arr = new JsonArray();
+    public static ArrayNode allBitsJson() {
+        ArrayNode arr = CoreJson.arrayNode();
         for (BitDef def : ALL_BITS) {
             arr.add(def.toJson()
                     .put("appliesToFolder", def.appliesToFolder())
@@ -327,7 +329,7 @@ public final class FileNetAccessMaskDecoder {
      * templates). Checks combined folder+document mask (when {@code depth != 0}), folder-only mask,
      * and document-only mask.
      */
-    public static JsonObject matchRolePreset(int rawMask, boolean forFolder, int depth, List<RoleDefinition> roleCatalog) {
+    public static ObjectNode matchRolePreset(int rawMask, boolean forFolder, int depth, List<RoleDefinition> roleCatalog) {
         if (rawMask == 0 || roleCatalog == null || roleCatalog.isEmpty()) {
             return null;
         }
@@ -339,7 +341,7 @@ public final class FileNetAccessMaskDecoder {
                     || (forFolder && rawMask == folderMask && folderMask != 0)
                     || (!forFolder && rawMask == docMask && docMask != 0)
                     || (rawMask == combinedMask && combinedMask != 0)) {
-                return new JsonObject()
+                return CoreJson.objectNode()
                         .put("roleId", role.roleId())
                         .put("label", role.label())
                         .put("color", role.color())
@@ -354,8 +356,8 @@ public final class FileNetAccessMaskDecoder {
      * array following exact CPE precedence rules: union of matching {@code ALLOW} masks minus union
      * of matching {@code DENY} masks ({@code DENY} always wins).
      */
-    public static JsonObject evaluateEffectiveMask(
-            JsonArray permissions,
+    public static ObjectNode evaluateEffectiveMask(
+            ArrayNode permissions,
             boolean forFolder,
             String userId,
             Set<String> userGroups,
@@ -377,49 +379,55 @@ public final class FileNetAccessMaskDecoder {
 
         int allowMask = 0;
         int denyMask = 0;
-        JsonArray contributions = new JsonArray();
+        ArrayNode contributions = CoreJson.arrayNode();
 
         if (permissions != null) {
             for (int i = 0; i < permissions.size(); i++) {
-                JsonObject perm = permissions.getJsonObject(i);
+                ObjectNode perm = CoreJson.getObjectAt(permissions, i);
                 if (perm == null) {
                     continue;
                 }
-                String grantee = perm.getString("granteeName", "");
+                String grantee = CoreJson.getString(perm, "granteeName", "");
                 String matchedReason = matchGranteeReason(grantee, normUser, normGroups, isOwnerOrCreator);
                 if (matchedReason == null) {
                     continue;
                 }
-                int mask = perm.getInteger("accessMask", 0);
-                String accessType = perm.getString("accessType", "ALLOW");
+                int mask = CoreJson.getInt(perm, "accessMask", 0);
+                String accessType = CoreJson.getString(perm, "accessType", "ALLOW");
                 boolean isDeny = accessType.toUpperCase(Locale.ROOT).contains("DENY");
                 if (isDeny) {
                     denyMask |= mask;
                 } else {
                     allowMask |= mask;
                 }
-                contributions.add(new JsonObject()
+                ObjectNode contrib = CoreJson.objectNode()
                         .put("granteeName", grantee)
                         .put("accessType", isDeny ? "DENY" : "ALLOW")
                         .put("accessMask", mask)
-                        .put("decodedMask", decode(mask, forFolder))
-                        .put("sourceCategory", perm.getString("sourceCategory", "DIRECT"))
-                        .put("sourceLabel", perm.getString("sourceLabel", ""))
-                        .put("inheritableDepth", perm.getInteger("inheritableDepth", 0))
-                        .put("depthLabel", perm.getString("depthLabel", ""))
-                        .put("matchedBecause", matchedReason));
+                        .put("sourceCategory", CoreJson.getString(perm, "sourceCategory", "DIRECT"))
+                        .put("sourceLabel", CoreJson.getString(perm, "sourceLabel", ""))
+                        .put("inheritableDepth", CoreJson.getInt(perm, "inheritableDepth", 0))
+                        .put("depthLabel", CoreJson.getString(perm, "depthLabel", ""))
+                        .put("matchedBecause", matchedReason);
+                contrib.set("decodedMask", decode(mask, forFolder));
+                contributions.add(contrib);
             }
         }
 
         int effectiveMask = allowMask & ~denyMask;
-        return new JsonObject()
+        ObjectNode out = CoreJson.objectNode()
                 .put("allowMask", allowMask)
                 .put("denyMask", denyMask)
                 .put("effectiveMask", effectiveMask)
-                .put("decodedEffectiveMask", decode(effectiveMask, forFolder))
-                .put("decodedDenyMask", denyMask != 0 ? decode(denyMask, forFolder) : null)
-                .put("hasWriteAcl", (effectiveMask & AccessRight.WRITE_ACL_AS_INT) == AccessRight.WRITE_ACL_AS_INT)
-                .put("contributions", contributions);
+                .put("hasWriteAcl", (effectiveMask & AccessRight.WRITE_ACL_AS_INT) == AccessRight.WRITE_ACL_AS_INT);
+        out.set("decodedEffectiveMask", decode(effectiveMask, forFolder));
+        if (denyMask != 0) {
+            out.set("decodedDenyMask", decode(denyMask, forFolder));
+        } else {
+            out.putNull("decodedDenyMask");
+        }
+        out.set("contributions", contributions);
+        return out;
     }
 
     private static String matchGranteeReason(

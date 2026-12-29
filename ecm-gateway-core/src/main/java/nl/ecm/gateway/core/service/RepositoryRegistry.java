@@ -8,10 +8,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
-import jakarta.annotation.PostConstruct;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.enterprise.inject.Instance;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.convention.ShortLivedPathAliasCache;
 import nl.ecm.gateway.core.port.DavRepository;
@@ -35,37 +31,13 @@ import org.slf4j.LoggerFactory;
  * convention / metadata enricher requires only adding a new {@code @ApplicationScoped} bean —
  * zero changes to core, WebDAV, or WOPI.
  */
-@ApplicationScoped
 public class RepositoryRegistry {
 
     private static final Logger LOG = LoggerFactory.getLogger(RepositoryRegistry.class);
 
-    @Inject
-    GatewayConfig config;
-
-    @Inject
-    Instance<DavRepository> discoveredRepositories;
-
-    @Inject
-    Instance<NodeVisibilityPolicy> discoveredVisibilityPolicies;
-
-    @Inject
-    Instance<NodeWritePolicy> discoveredWritePolicies;
-
-    @Inject
-    Instance<NamingConventionRule> discoveredNamingRules;
-
-    @Inject
-    Instance<MetadataEnricher> discoveredMetadataEnrichers;
-
-    @Inject
-    Instance<DocumentMetadataValidator> discoveredMetadataValidators;
-
-    @Inject
-    ShortLivedPathAliasCache aliasCache;
-
-    @Inject
-    AppStateStoreRegistry stateStoreRegistry;
+    private final GatewayConfig config;
+    private final ShortLivedPathAliasCache aliasCache;
+    private final AppStateStoreRegistry stateStoreRegistry;
 
     private final Map<String, DavRepository> byNameOrAlias = new LinkedHashMap<>();
     private final List<NodeVisibilityPolicy> visibilityPolicies = new ArrayList<>();
@@ -76,28 +48,44 @@ public class RepositoryRegistry {
     private final ConcurrentHashMap<String, FilteringDavRepository.CachedFolder> sharedFolderCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, StagedTempFile> sharedMemoryTempStaging = new ConcurrentHashMap<>();
 
-    @PostConstruct
-    void init() {
-        for (DavRepository repo : discoveredRepositories) {
-            byNameOrAlias.put(repo.backendName().toLowerCase(Locale.ROOT), repo);
-            for (String alias : repo.aliases()) {
-                byNameOrAlias.put(alias.toLowerCase(Locale.ROOT), repo);
+    public RepositoryRegistry(
+            GatewayConfig config,
+            List<DavRepository> discoveredRepositories,
+            List<NodeVisibilityPolicy> discoveredVisibilityPolicies,
+            List<NodeWritePolicy> discoveredWritePolicies,
+            List<NamingConventionRule> discoveredNamingRules,
+            List<MetadataEnricher> discoveredMetadataEnrichers,
+            List<DocumentMetadataValidator> discoveredMetadataValidators,
+            ShortLivedPathAliasCache aliasCache,
+            AppStateStoreRegistry stateStoreRegistry
+    ) {
+        this.config = config;
+        this.aliasCache = aliasCache;
+        this.stateStoreRegistry = stateStoreRegistry;
+        if (discoveredRepositories != null) {
+            for (DavRepository repo : discoveredRepositories) {
+                byNameOrAlias.put(repo.backendName().toLowerCase(Locale.ROOT), repo);
+                for (String alias : repo.aliases()) {
+                    byNameOrAlias.put(alias.toLowerCase(Locale.ROOT), repo);
+                }
             }
         }
-        for (NodeVisibilityPolicy policy : discoveredVisibilityPolicies) {
-            visibilityPolicies.add(policy);
+        if (discoveredVisibilityPolicies != null) {
+            visibilityPolicies.addAll(discoveredVisibilityPolicies);
         }
-        for (NodeWritePolicy policy : discoveredWritePolicies) {
-            writePolicies.add(policy);
+        if (discoveredWritePolicies != null) {
+            writePolicies.addAll(discoveredWritePolicies);
         }
-        for (NamingConventionRule rule : discoveredNamingRules) {
-            namingRules.add(rule);
+        if (discoveredNamingRules != null) {
+            namingRules.addAll(discoveredNamingRules);
         }
-        for (MetadataEnricher enricher : discoveredMetadataEnrichers) {
-            metadataEnrichers.add(enricher);
+        if (discoveredMetadataEnrichers != null) {
+            metadataEnrichers.addAll(discoveredMetadataEnrichers);
         }
-        for (DocumentMetadataValidator validator : discoveredMetadataValidators) {
-            validatorsByBackend.put(validator.backendName().toLowerCase(Locale.ROOT), validator);
+        if (discoveredMetadataValidators != null) {
+            for (DocumentMetadataValidator validator : discoveredMetadataValidators) {
+                validatorsByBackend.put(validator.backendName().toLowerCase(Locale.ROOT), validator);
+            }
         }
         LOG.info("RepositoryRegistry discovered backends={}, visibilityPolicies={}, writePolicies={}, namingRules={}, metadataEnrichers={}, metadataValidators={}",
                 byNameOrAlias.keySet(), visibilityPolicies.size(), writePolicies.size(),

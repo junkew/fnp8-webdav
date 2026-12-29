@@ -21,11 +21,11 @@ import java.util.UUID;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.config.GatewayConfig;
+import nl.ecm.gateway.core.json.CoreJson;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
 import nl.ecm.gateway.core.domain.DavDocument;
@@ -51,18 +51,24 @@ import nl.ecm.gateway.core.visibility.WindowsDesktopIniPolicy;
  * so developers can test WebDAV, Collabora WOPI, versioning, and visibility policies 100% locally without
  * IBM FileNet or OpenText.
  */
-@ApplicationScoped
 public class LocalFileSystemDavRepository implements DavRepository, DavVersionRepository {
 
     private static final String META_DIR = ".ecm-meta";
     private static final String FOLDER_POLICY_FILE = ".ecm-folder.json";
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
 
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     private volatile Path rootDirOverride;
     private volatile VersioningPolicy versioningPolicyOverride;
+
+    public LocalFileSystemDavRepository() {
+        this(null);
+    }
+
+    public LocalFileSystemDavRepository(GatewayConfig config) {
+        this.config = config;
+    }
 
     public void setRootDirOverride(Path rootDir) {
         this.rootDirOverride = rootDir;
@@ -699,7 +705,7 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
         Path mf = metaFile(path);
         if (Files.isRegularFile(mf)) {
             try {
-                return NodeMeta.fromJson(new JsonObject(Files.readString(mf, StandardCharsets.UTF_8)));
+                return NodeMeta.fromJson(CoreJson.parseObject(Files.readString(mf, StandardCharsets.UTF_8)));
             } catch (Exception ignore) {
             }
         }
@@ -715,7 +721,7 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
     private void saveMeta(DavPath path, NodeMeta meta) {
         try {
             Path mf = metaFile(path);
-            writeStringAtomically(mf, meta.toJson().encodePrettily());
+            writeStringAtomically(mf, CoreJson.encodePrettily(meta.toJson()));
         } catch (IOException e) {
             throw DavException.internalError("Failed persisting sandbox metadata for " + path, e);
         }
@@ -733,35 +739,35 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
             return;
         }
         try {
-            JsonObject obj = new JsonObject(Files.readString(policyFile, StandardCharsets.UTF_8));
-            if (obj.containsKey("allowFiles")) {
-                props.put(FolderWritePolicy.PROP_ALLOW_FILES, String.valueOf(obj.getBoolean("allowFiles", true)));
-            } else if (obj.containsKey("allowDocuments")) {
-                props.put(FolderWritePolicy.PROP_ALLOW_FILES, String.valueOf(obj.getBoolean("allowDocuments", true)));
+            ObjectNode obj = CoreJson.parseObject(Files.readString(policyFile, StandardCharsets.UTF_8));
+            if (obj.has("allowFiles")) {
+                props.put(FolderWritePolicy.PROP_ALLOW_FILES, String.valueOf(CoreJson.getBoolean(obj, "allowFiles", true)));
+            } else if (obj.has("allowDocuments")) {
+                props.put(FolderWritePolicy.PROP_ALLOW_FILES, String.valueOf(CoreJson.getBoolean(obj, "allowDocuments", true)));
             }
-            if (obj.containsKey("allowSubfolders")) {
-                props.put(FolderWritePolicy.PROP_ALLOW_SUBFOLDERS, String.valueOf(obj.getBoolean("allowSubfolders", true)));
+            if (obj.has("allowSubfolders")) {
+                props.put(FolderWritePolicy.PROP_ALLOW_SUBFOLDERS, String.valueOf(CoreJson.getBoolean(obj, "allowSubfolders", true)));
             }
-            if (obj.containsKey("allowedExtensions")) {
-                Object rawExt = obj.getValue("allowedExtensions");
-                if (rawExt instanceof JsonArray arr) {
+            if (obj.has("allowedExtensions")) {
+                JsonNode rawExt = obj.get("allowedExtensions");
+                if (rawExt instanceof ArrayNode arr) {
                     List<String> list = new ArrayList<>();
                     for (int i = 0; i < arr.size(); i++) {
-                        String val = arr.getString(i);
+                        String val = CoreJson.getStringAt(arr, i);
                         if (val != null && !val.isBlank()) {
                             list.add(val.trim());
                         }
                     }
                     props.put(FolderWritePolicy.PROP_ALLOWED_EXTENSIONS, String.join(",", list));
-                } else if (rawExt != null) {
-                    props.put(FolderWritePolicy.PROP_ALLOWED_EXTENSIONS, String.valueOf(rawExt));
+                } else if (rawExt != null && !rawExt.isNull()) {
+                    props.put(FolderWritePolicy.PROP_ALLOWED_EXTENSIONS, rawExt.asText());
                 }
             }
-            if (obj.containsKey("reason")) {
-                props.put(FolderWritePolicy.PROP_REASON, obj.getString("reason", ""));
+            if (obj.has("reason")) {
+                props.put(FolderWritePolicy.PROP_REASON, CoreJson.getString(obj, "reason", ""));
             }
-            if (obj.containsKey("iconResource")) {
-                props.put(WindowsDesktopIniPolicy.PROP_ICON_RESOURCE, obj.getString("iconResource", ""));
+            if (obj.has("iconResource")) {
+                props.put(WindowsDesktopIniPolicy.PROP_ICON_RESOURCE, CoreJson.getString(obj, "iconResource", ""));
             }
         } catch (Exception ignore) {
         }
@@ -774,12 +780,12 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
                 Files.deleteIfExists(policyFile);
                 return;
             }
-            JsonObject obj = new JsonObject()
+            ObjectNode obj = CoreJson.objectNode()
                     .put("allowFiles", policy.allowFiles())
                     .put("allowSubfolders", policy.allowSubfolders())
-                    .put("allowedExtensions", new JsonArray(policy.allowedExtensions()))
                     .put("reason", policy.reason());
-            writeStringAtomically(policyFile, obj.encodePrettily());
+            obj.set("allowedExtensions", CoreJson.stringArray(policy.allowedExtensions()));
+            writeStringAtomically(policyFile, CoreJson.encodePrettily(obj));
         } catch (IOException e) {
             throw DavException.internalError("Failed saving " + FOLDER_POLICY_FILE + " for " + dirPath, e);
         }
@@ -933,17 +939,17 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
             ));
         }
 
-        JsonObject toJson() {
-            JsonArray propsArr = new JsonArray();
+        ObjectNode toJson() {
+            ArrayNode propsArr = CoreJson.arrayNode();
             for (Map.Entry<DavPropertyName, String> e : customProperties.entrySet()) {
-                propsArr.add(new JsonObject()
+                propsArr.add(CoreJson.objectNode()
                         .put("ns", e.getKey().namespaceUri())
                         .put("name", e.getKey().localName())
                         .put("val", e.getValue()));
             }
-            JsonArray verArr = new JsonArray();
+            ArrayNode verArr = CoreJson.arrayNode();
             for (DavVersion v : versions) {
-                verArr.add(new JsonObject()
+                verArr.add(CoreJson.objectNode()
                         .put("id", v.versionId())
                         .put("label", v.versionLabel())
                         .put("major", v.majorVersion())
@@ -953,46 +959,54 @@ public class LocalFileSystemDavRepository implements DavRepository, DavVersionRe
                         .put("size", v.contentLength())
                         .put("mime", v.contentType()));
             }
-            return new JsonObject()
+            ObjectNode obj = CoreJson.objectNode()
                     .put("id", id)
                     .put("contentType", contentType)
                     .put("majorVersion", majorVersion)
                     .put("minorVersion", minorVersion)
-                    .put("checkedOut", checkedOut)
-                    .put("customProperties", propsArr)
-                    .put("versions", verArr);
+                    .put("checkedOut", checkedOut);
+            obj.set("customProperties", propsArr);
+            obj.set("versions", verArr);
+            return obj;
         }
 
-        static NodeMeta fromJson(JsonObject obj) {
+        static NodeMeta fromJson(ObjectNode obj) {
             NodeMeta m = new NodeMeta();
-            m.id = obj.getString("id", "{" + UUID.randomUUID().toString().toUpperCase() + "}");
-            m.contentType = obj.getString("contentType", "application/octet-stream");
-            m.majorVersion = obj.getInteger("majorVersion", 1);
-            m.minorVersion = obj.getInteger("minorVersion", 0);
-            m.checkedOut = obj.getBoolean("checkedOut", false);
-            JsonArray props = obj.getJsonArray("customProperties");
+            m.id = CoreJson.getString(obj, "id", "{" + UUID.randomUUID().toString().toUpperCase() + "}");
+            m.contentType = CoreJson.getString(obj, "contentType", "application/octet-stream");
+            m.majorVersion = CoreJson.getInt(obj, "majorVersion", 1);
+            m.minorVersion = CoreJson.getInt(obj, "minorVersion", 0);
+            m.checkedOut = CoreJson.getBoolean(obj, "checkedOut", false);
+            ArrayNode props = CoreJson.getArray(obj, "customProperties");
             if (props != null) {
                 for (int i = 0; i < props.size(); i++) {
-                    JsonObject p = props.getJsonObject(i);
-                    m.customProperties.put(new DavPropertyName(p.getString("ns"), p.getString("name")), p.getString("val", ""));
+                    ObjectNode p = CoreJson.getObjectAt(props, i);
+                    if (p != null) {
+                        m.customProperties.put(
+                                new DavPropertyName(CoreJson.getString(p, "ns"), CoreJson.getString(p, "name")),
+                                CoreJson.getString(p, "val", "")
+                        );
+                    }
                 }
             }
-            JsonArray vers = obj.getJsonArray("versions");
+            ArrayNode vers = CoreJson.getArray(obj, "versions");
             if (vers != null) {
                 for (int i = 0; i < vers.size(); i++) {
-                    JsonObject v = vers.getJsonObject(i);
-                    m.versions.add(new DavVersion(
-                            v.getString("id"),
-                            v.getString("label"),
-                            v.getInteger("major", 1),
-                            v.getInteger("minor", 0),
-                            Instant.parse(v.getString("createdAt")),
-                            v.getString("creator", "filesystem"),
-                            v.getLong("size", 0L),
-                            v.getString("mime", "application/octet-stream"),
-                            false,
-                            false
-                    ));
+                    ObjectNode v = CoreJson.getObjectAt(vers, i);
+                    if (v != null) {
+                        m.versions.add(new DavVersion(
+                                CoreJson.getString(v, "id"),
+                                CoreJson.getString(v, "label"),
+                                CoreJson.getInt(v, "major", 1),
+                                CoreJson.getInt(v, "minor", 0),
+                                Instant.parse(CoreJson.getString(v, "createdAt")),
+                                CoreJson.getString(v, "creator", "filesystem"),
+                                CoreJson.getLong(v, "size", 0L),
+                                CoreJson.getString(v, "mime", "application/octet-stream"),
+                                false,
+                                false
+                        ));
+                    }
                 }
             }
             return m;

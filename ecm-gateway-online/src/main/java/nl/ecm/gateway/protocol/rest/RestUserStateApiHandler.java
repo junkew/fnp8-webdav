@@ -19,6 +19,7 @@ import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.core.state.UserFavorite;
 import nl.ecm.gateway.core.state.UserSubscription;
+import nl.ecm.gateway.protocol.http.VertxJsonBridge;
 
 /**
  * Focused REST/JSON v1 handler for per-user Favorites and Notification Subscriptions.
@@ -49,7 +50,7 @@ public class RestUserStateApiHandler {
             if (repo.find(principal, nodePath).isEmpty()) {
                 continue;
             }
-            items.add(fav.toJson());
+            items.add(VertxJsonBridge.toVertx(fav.toJson()));
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("userId", principal.userId())
@@ -77,7 +78,7 @@ public class RestUserStateApiHandler {
         UserFavorite saved = stateRegistry.active().saveFavorite(fav);
         RestApiRouterRegistrar.sendJson(ctx, 201, new JsonObject()
                 .put("ok", true)
-                .put("favorite", saved.toJson()));
+                .put("favorite", VertxJsonBridge.toVertx(saved.toJson())));
     }
 
     public void removeFavorite(RoutingContext ctx, GatewayPrincipal principal) {
@@ -95,7 +96,7 @@ public class RestUserStateApiHandler {
         AppStateStore state = stateRegistry.active();
         JsonArray items = new JsonArray();
         for (UserSubscription sub : state.listSubscriptions(principal.userId())) {
-            items.add(sub.toJson());
+            items.add(VertxJsonBridge.toVertx(sub.toJson()));
         }
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("userId", principal.userId())
@@ -123,7 +124,7 @@ public class RestUserStateApiHandler {
         UserSubscription saved = stateRegistry.active().saveSubscription(sub);
         RestApiRouterRegistrar.sendJson(ctx, 201, new JsonObject()
                 .put("ok", true)
-                .put("subscription", saved.toJson()));
+                .put("subscription", VertxJsonBridge.toVertx(saved.toJson())));
     }
 
     public void removeSubscription(RoutingContext ctx, GatewayPrincipal principal) {

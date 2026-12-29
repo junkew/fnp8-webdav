@@ -8,9 +8,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.enterprise.inject.Instance;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavNode;
@@ -31,22 +28,26 @@ import nl.ecm.gateway.core.rbac.EffectivePermissions;
  * in-process BFS scan over {@link FilteringDavRepository} respecting visibility policies, virtual
  * file suppression, and optional RBAC {@code NODE_VIEW_META} enforcement.
  */
-@ApplicationScoped
 public class GatewaySearchService {
 
     private static final int MAX_SCAN_NODES = 25_000;
 
-    @Inject
-    RepositoryRegistry repositoryRegistry;
+    private final RepositoryRegistry repositoryRegistry;
+    private final List<NodeSearchPort> nativeSearchPorts;
+    private final EffectivePermissionEvaluator permissionEvaluator;
+    private final GatewayConfig config;
 
-    @Inject
-    Instance<NodeSearchPort> nativeSearchPorts;
-
-    @Inject
-    EffectivePermissionEvaluator permissionEvaluator;
-
-    @Inject
-    GatewayConfig config;
+    public GatewaySearchService(
+            RepositoryRegistry repositoryRegistry,
+            List<NodeSearchPort> nativeSearchPorts,
+            EffectivePermissionEvaluator permissionEvaluator,
+            GatewayConfig config
+    ) {
+        this.repositoryRegistry = repositoryRegistry;
+        this.nativeSearchPorts = nativeSearchPorts == null ? List.of() : List.copyOf(nativeSearchPorts);
+        this.permissionEvaluator = permissionEvaluator;
+        this.config = config;
+    }
 
     public SearchResult search(
             GatewayPrincipal principal,

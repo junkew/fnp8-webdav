@@ -5,9 +5,10 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Computed effective permissions for a caller on a specific ECM path, including matched roles,
@@ -42,27 +43,26 @@ public record EffectivePermissions(
         return isFolder ? folderCapabilities.contains(capability) : documentCapabilities.contains(capability);
     }
 
-    public JsonObject toJson() {
-        JsonArray roles = new JsonArray();
-        matchedRoleIds.forEach(roles::add);
-        JsonArray fCaps = new JsonArray();
+    public ObjectNode toJson() {
+        ArrayNode roles = CoreJson.stringArray(matchedRoleIds);
+        ArrayNode fCaps = CoreJson.arrayNode();
         folderCapabilities.forEach(c -> fCaps.add(c.name()));
-        JsonArray dCaps = new JsonArray();
+        ArrayNode dCaps = CoreJson.arrayNode();
         documentCapabilities.forEach(c -> dCaps.add(c.name()));
-        JsonArray denied = new JsonArray();
+        ArrayNode denied = CoreJson.arrayNode();
         deniedCapabilities.forEach(c -> denied.add(c.name()));
-        JsonArray traceArr = new JsonArray();
-        trace.forEach(traceArr::add);
+        ArrayNode traceArr = CoreJson.stringArray(trace);
 
-        return new JsonObject()
+        ObjectNode obj = CoreJson.objectNode()
                 .put("path", path.value())
                 .put("userId", userId)
-                .put("aclConfiguredOnHierarchy", aclConfiguredOnHierarchy)
-                .put("matchedRoleIds", roles)
-                .put("folderCapabilities", fCaps)
-                .put("documentCapabilities", dCaps)
-                .put("deniedCapabilities", denied)
-                .put("trace", traceArr);
+                .put("aclConfiguredOnHierarchy", aclConfiguredOnHierarchy);
+        obj.set("matchedRoleIds", roles);
+        obj.set("folderCapabilities", fCaps);
+        obj.set("documentCapabilities", dCaps);
+        obj.set("deniedCapabilities", denied);
+        obj.set("trace", traceArr);
+        return obj;
     }
 
     private static Set<EcmCapability> copySet(Set<EcmCapability> src) {

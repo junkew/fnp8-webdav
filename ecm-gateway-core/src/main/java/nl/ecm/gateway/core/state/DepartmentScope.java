@@ -7,9 +7,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Delegated department/subtree administration scope stored in {@link AppStateStore}.
@@ -78,32 +79,29 @@ public record DepartmentScope(
         return false;
     }
 
-    public JsonObject toJson() {
-        JsonArray prefixes = new JsonArray();
-        groupPrefixes.forEach(prefixes::add);
-        JsonArray admins = new JsonArray();
-        delegatedAdminGroups.forEach(admins::add);
-        return new JsonObject()
+    public ObjectNode toJson() {
+        ObjectNode obj = CoreJson.objectNode()
                 .put("scopeId", scopeId)
                 .put("label", label)
                 .put("rootPath", rootPath)
-                .put("groupPrefixes", prefixes)
-                .put("delegatedAdminGroups", admins)
                 .put("description", description)
                 .put("groupsOnly", groupsOnly)
                 .put("updatedAt", updatedAt.toString());
+        obj.set("groupPrefixes", CoreJson.stringArray(groupPrefixes));
+        obj.set("delegatedAdminGroups", CoreJson.stringArray(delegatedAdminGroups));
+        return obj;
     }
 
-    public static DepartmentScope fromJson(JsonObject json) {
-        String id = json.getString("scopeId", "");
-        String label = json.getString("label", id);
-        String rootPath = json.getString("rootPath", "/");
-        List<String> prefixes = readStringList(json.getJsonArray("groupPrefixes"));
-        List<String> admins = readStringList(json.getJsonArray("delegatedAdminGroups"));
-        String desc = json.getString("description", "");
-        boolean groupsOnly = Boolean.TRUE.equals(json.getBoolean("groupsOnly", Boolean.FALSE));
+    public static DepartmentScope fromJson(ObjectNode json) {
+        String id = CoreJson.getString(json, "scopeId", "");
+        String label = CoreJson.getString(json, "label", id);
+        String rootPath = CoreJson.getString(json, "rootPath", "/");
+        List<String> prefixes = readStringList(CoreJson.getArray(json, "groupPrefixes"));
+        List<String> admins = readStringList(CoreJson.getArray(json, "delegatedAdminGroups"));
+        String desc = CoreJson.getString(json, "description", "");
+        boolean groupsOnly = CoreJson.getBoolean(json, "groupsOnly", false);
         Instant updated = Instant.now();
-        String rawTs = json.getString("updatedAt");
+        String rawTs = CoreJson.getString(json, "updatedAt");
         if (rawTs != null && !rawTs.isBlank()) {
             try {
                 updated = Instant.parse(rawTs);
@@ -135,11 +133,11 @@ public record DepartmentScope(
         return List.copyOf(dedup);
     }
 
-    private static List<String> readStringList(JsonArray arr) {
+    private static List<String> readStringList(ArrayNode arr) {
         List<String> list = new ArrayList<>();
         if (arr != null) {
             for (int i = 0; i < arr.size(); i++) {
-                String v = arr.getString(i);
+                String v = CoreJson.getStringAt(arr, i);
                 if (v != null && !v.isBlank()) {
                     list.add(v.trim());
                 }

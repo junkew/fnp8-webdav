@@ -9,17 +9,17 @@ import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import nl.ecm.gateway.core.domain.DavPath;
+import nl.ecm.gateway.core.json.CoreJson;
 import nl.ecm.gateway.core.rbac.DefaultRoleCatalog;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.rbac.RoleDefinition;
@@ -32,7 +32,6 @@ import nl.ecm.gateway.core.rbac.RoleDefinition;
  * indexed tables ({@code ecm_roles}, {@code ecm_node_acls}, {@code ecm_user_favorites},
  * {@code ecm_user_subscriptions}) when {@code gateway.state.postgres.auto-create-schema=true}.
  */
-@ApplicationScoped
 public class PostgresAppStateStore implements AppStateStore {
 
     public static final String DDL_SCHEMA = """
@@ -70,8 +69,11 @@ public class PostgresAppStateStore implements AppStateStore {
             CREATE INDEX IF NOT EXISTS idx_ecm_sub_user ON ecm_user_subscriptions (user_id);
             """;
 
-    @Inject
-    PostgresDataSourceProvider dataSourceProvider;
+    private final PostgresDataSourceProvider dataSourceProvider;
+
+    public PostgresAppStateStore(PostgresDataSourceProvider dataSourceProvider) {
+        this.dataSourceProvider = dataSourceProvider;
+    }
 
     public void setConnectionOverride(String jdbcUrl, String username, String password) {
         dataSourceProvider.setConnectionOverride(jdbcUrl, username, password);
@@ -96,7 +98,7 @@ public class PostgresAppStateStore implements AppStateStore {
                      "SELECT payload_json FROM ecm_roles ORDER BY sort_order ASC, role_id ASC");
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
-                result.add(RoleDefinition.fromJson(new JsonObject(rs.getString(1))));
+                result.add(RoleDefinition.fromJson(CoreJson.parseObject(rs.getString(1))));
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Failed listing roles from PostgreSQL", e);
@@ -125,7 +127,7 @@ public class PostgresAppStateStore implements AppStateStore {
                 try (PreparedStatement ps = conn.prepareStatement(sql)) {
                     for (RoleDefinition def : DefaultRoleCatalog.defaults()) {
                         ps.setString(1, def.roleId());
-                        ps.setString(2, def.toJson().encode());
+                        ps.setString(2, CoreJson.encode(def.toJson()));
                         ps.setInt(3, idx++);
                         ps.addBatch();
                     }
@@ -157,7 +159,7 @@ public class PostgresAppStateStore implements AppStateStore {
             ps.setString(1, roleId.trim());
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    return Optional.of(RoleDefinition.fromJson(new JsonObject(rs.getString(1))));
+                    return Optional.of(RoleDefinition.fromJson(CoreJson.parseObject(rs.getString(1))));
                 }
             }
         } catch (SQLException e) {
@@ -235,7 +237,7 @@ public class PostgresAppStateStore implements AppStateStore {
             ps.setString(1, path.value());
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    return Optional.of(NodeAcl.fromJson(new JsonObject(rs.getString(1))));
+                    return Optional.of(NodeAcl.fromJson(CoreJson.parseObject(rs.getString(1))));
                 }
             }
         } catch (SQLException e) {
@@ -267,7 +269,7 @@ public class PostgresAppStateStore implements AppStateStore {
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         DavPath p = DavPath.of(rs.getString(1));
-                        out.put(p, NodeAcl.fromJson(new JsonObject(rs.getString(2))));
+                        out.put(p, NodeAcl.fromJson(CoreJson.parseObject(rs.getString(2))));
                     }
                 }
             } finally {
@@ -287,7 +289,7 @@ public class PostgresAppStateStore implements AppStateStore {
              PreparedStatement ps = conn.prepareStatement("SELECT payload_json FROM ecm_node_acls ORDER BY node_path ASC");
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
-                result.add(NodeAcl.fromJson(new JsonObject(rs.getString(1))));
+                result.add(NodeAcl.fromJson(CoreJson.parseObject(rs.getString(1))));
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Failed listing node ACLs from PostgreSQL", e);
@@ -311,7 +313,7 @@ public class PostgresAppStateStore implements AppStateStore {
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, acl.path().value());
             ps.setBoolean(2, acl.inheritFromParent());
-            ps.setString(3, acl.toJson().encode());
+            ps.setString(3, CoreJson.encode(acl.toJson()));
             ps.setTimestamp(4, Timestamp.from(acl.updatedAt()));
             ps.setString(5, acl.updatedBy());
             ps.executeUpdate();
@@ -423,10 +425,10 @@ public class PostgresAppStateStore implements AppStateStore {
             ps.setString(1, userId.trim());
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    JsonArray arr = new JsonArray(rs.getString(4));
+                    ArrayNode arr = CoreJson.parseArray(rs.getString(4));
                     List<String> events = new ArrayList<>();
                     for (int i = 0; i < arr.size(); i++) {
-                        events.add(arr.getString(i));
+                        events.add(CoreJson.getStringAt(arr, i));
                     }
                     list.add(new UserSubscription(
                             rs.getString(1),
@@ -453,14 +455,13 @@ public class PostgresAppStateStore implements AppStateStore {
                 SET node_id = EXCLUDED.node_id,
                     event_types_json = EXCLUDED.event_types_json
                 """;
-        JsonArray arr = new JsonArray();
-        subscription.eventTypes().forEach(arr::add);
+        ArrayNode arr = CoreJson.stringArray(subscription.eventTypes());
         try (Connection conn = openConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, subscription.userId());
             ps.setString(2, subscription.nodePath());
             ps.setString(3, subscription.nodeId());
-            ps.setString(4, arr.encode());
+            ps.setString(4, CoreJson.encode(arr));
             ps.setTimestamp(5, Timestamp.from(subscription.createdAt()));
             ps.executeUpdate();
             return subscription;
@@ -497,10 +498,12 @@ public class PostgresAppStateStore implements AppStateStore {
             ps.setString(1, path.value());
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    JsonObject obj = new JsonObject(rs.getString(1));
+                    ObjectNode obj = CoreJson.parseObject(rs.getString(1));
                     Map<String, String> out = new LinkedHashMap<>();
-                    for (String k : obj.fieldNames()) {
-                        String v = obj.getString(k);
+                    Iterator<String> keys = obj.fieldNames();
+                    while (keys.hasNext()) {
+                        String k = keys.next();
+                        String v = CoreJson.getString(obj, k);
                         if (v != null) {
                             out.put(k, v);
                         }
@@ -537,10 +540,12 @@ public class PostgresAppStateStore implements AppStateStore {
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         DavPath p = DavPath.of(rs.getString(1));
-                        JsonObject obj = new JsonObject(rs.getString(2));
+                        ObjectNode obj = CoreJson.parseObject(rs.getString(2));
                         Map<String, String> props = new LinkedHashMap<>();
-                        for (String k : obj.fieldNames()) {
-                            String v = obj.getString(k);
+                        Iterator<String> keys = obj.fieldNames();
+                        while (keys.hasNext()) {
+                            String k = keys.next();
+                            String v = CoreJson.getString(obj, k);
                             if (v != null) {
                                 props.put(k, v);
                             }
@@ -620,7 +625,7 @@ public class PostgresAppStateStore implements AppStateStore {
             return;
         }
         ensureSchema();
-        JsonObject obj = new JsonObject();
+        ObjectNode obj = CoreJson.objectNode();
         properties.forEach(obj::put);
         String sql = """
                 INSERT INTO ecm_node_metadata (node_path, payload_json, updated_at)
@@ -632,7 +637,7 @@ public class PostgresAppStateStore implements AppStateStore {
         try (Connection conn = openConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, path.value());
-            ps.setString(2, obj.encode());
+            ps.setString(2, CoreJson.encode(obj));
             ps.setTimestamp(3, Timestamp.from(Instant.now()));
             ps.executeUpdate();
         } catch (SQLException e) {
@@ -666,7 +671,7 @@ public class PostgresAppStateStore implements AppStateStore {
                      "SELECT payload_json FROM ecm_department_scopes ORDER BY scope_id ASC");
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
-                result.add(DepartmentScope.fromJson(new JsonObject(rs.getString(1))));
+                result.add(DepartmentScope.fromJson(CoreJson.parseObject(rs.getString(1))));
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Failed listing department scopes from PostgreSQL", e);
@@ -689,7 +694,7 @@ public class PostgresAppStateStore implements AppStateStore {
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, scope.scopeId());
             ps.setString(2, scope.rootPath());
-            ps.setString(3, scope.toJson().encode());
+            ps.setString(3, CoreJson.encode(scope.toJson()));
             ps.setTimestamp(4, Timestamp.from(scope.updatedAt()));
             ps.executeUpdate();
             return scope;
@@ -733,7 +738,7 @@ public class PostgresAppStateStore implements AppStateStore {
             ps.setString(5, entry.path());
             ps.setString(6, entry.scopeId());
             ps.setString(7, entry.reason());
-            ps.setString(8, entry.toJson().encode());
+            ps.setString(8, CoreJson.encode(entry.toJson()));
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("Failed appending ACL audit entry to PostgreSQL", e);
@@ -773,7 +778,7 @@ public class PostgresAppStateStore implements AppStateStore {
             }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    result.add(AclAuditEntry.fromJson(new JsonObject(rs.getString(1))));
+                    result.add(AclAuditEntry.fromJson(CoreJson.parseObject(rs.getString(1))));
                 }
             }
         } catch (SQLException e) {
@@ -885,7 +890,7 @@ public class PostgresAppStateStore implements AppStateStore {
                 """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, role.roleId());
-            ps.setString(2, role.toJson().encode());
+            ps.setString(2, CoreJson.encode(role.toJson()));
             ps.setInt(3, sortOrder);
             ps.setTimestamp(4, Timestamp.from(Instant.now()));
             ps.executeUpdate();

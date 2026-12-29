@@ -3,11 +3,13 @@ package nl.ecm.gateway.core.rbac;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import nl.ecm.gateway.core.json.CoreJson;
 
 /**
  * Configurable business role profile mapping a stable {@code roleId} to mutable UI presentation
@@ -110,16 +112,15 @@ public record RoleDefinition(
         return mask;
     }
 
-    public JsonObject toJson() {
-        JsonObject capsObj = new JsonObject();
+    public ObjectNode toJson() {
+        ObjectNode capsObj = CoreJson.objectNode();
         for (Map.Entry<EcmCapability, CapabilityScope> e : capabilities.entrySet()) {
             capsObj.put(e.getKey().name(), e.getValue().name());
         }
-        JsonArray groupsArr = new JsonArray();
-        boundGroups.forEach(groupsArr::add);
+        ArrayNode groupsArr = CoreJson.stringArray(boundGroups);
         int folderMask = toFileNetAccessMask(true);
         int documentMask = toFileNetAccessMask(false);
-        return new JsonObject()
+        ObjectNode obj = CoreJson.objectNode()
                 .put("roleId", roleId)
                 .put("label", label)
                 .put("shortCode", shortCode)
@@ -127,25 +128,28 @@ public record RoleDefinition(
                 .put("color", color)
                 .put("description", description)
                 .put("platformRole", platformRole)
-                .put("boundGroups", groupsArr)
                 .put("contentDownloadRateLimitPerMin", contentDownloadRateLimitPerMin)
                 .put("hasFolderAccess", hasAnyFolderAccess())
                 .put("hasDocumentContentAccess", hasDocumentContentAccess())
                 .put("fileNetFolderMask", folderMask)
-                .put("fileNetDocumentMask", documentMask)
-                .put("decodedFolderMask", FileNetAccessMaskDecoder.decode(folderMask, true))
-                .put("decodedDocumentMask", FileNetAccessMaskDecoder.decode(documentMask, false))
-                .put("capabilities", capsObj);
+                .put("fileNetDocumentMask", documentMask);
+        obj.set("boundGroups", groupsArr);
+        obj.set("decodedFolderMask", FileNetAccessMaskDecoder.decode(folderMask, true));
+        obj.set("decodedDocumentMask", FileNetAccessMaskDecoder.decode(documentMask, false));
+        obj.set("capabilities", capsObj);
+        return obj;
     }
 
-    public static RoleDefinition fromJson(JsonObject json) {
+    public static RoleDefinition fromJson(ObjectNode json) {
         EnumMap<EcmCapability, CapabilityScope> caps = new EnumMap<>(EcmCapability.class);
-        JsonObject capsObj = json.getJsonObject("capabilities");
+        ObjectNode capsObj = CoreJson.getObject(json, "capabilities");
         if (capsObj != null) {
-            for (String key : capsObj.fieldNames()) {
+            Iterator<String> names = capsObj.fieldNames();
+            while (names.hasNext()) {
+                String key = names.next();
                 try {
                     EcmCapability cap = EcmCapability.parse(key);
-                    CapabilityScope scope = CapabilityScope.parse(capsObj.getString(key));
+                    CapabilityScope scope = CapabilityScope.parse(CoreJson.getString(capsObj, key));
                     if (scope != CapabilityScope.NONE) {
                         caps.put(cap, scope);
                     }
@@ -155,26 +159,24 @@ public record RoleDefinition(
             }
         }
         List<String> groups = new ArrayList<>();
-        JsonArray groupsArr = json.getJsonArray("boundGroups");
+        ArrayNode groupsArr = CoreJson.getArray(json, "boundGroups");
         if (groupsArr != null) {
             for (int i = 0; i < groupsArr.size(); i++) {
-                String g = groupsArr.getString(i);
+                String g = CoreJson.getStringAt(groupsArr, i);
                 if (g != null && !g.isBlank()) {
                     groups.add(g.trim());
                 }
             }
         }
-        int dlLimit = json.containsKey("contentDownloadRateLimitPerMin")
-                ? json.getInteger("contentDownloadRateLimitPerMin", -1)
-                : -1;
+        int dlLimit = CoreJson.getInt(json, "contentDownloadRateLimitPerMin", -1);
         return new RoleDefinition(
-                json.getString("roleId"),
-                json.getString("label"),
-                json.getString("shortCode"),
-                json.getString("symbol"),
-                json.getString("color"),
-                json.getString("description", ""),
-                Boolean.TRUE.equals(json.getBoolean("platformRole", false)),
+                CoreJson.getString(json, "roleId"),
+                CoreJson.getString(json, "label"),
+                CoreJson.getString(json, "shortCode"),
+                CoreJson.getString(json, "symbol"),
+                CoreJson.getString(json, "color"),
+                CoreJson.getString(json, "description", ""),
+                CoreJson.getBoolean(json, "platformRole", false),
                 caps,
                 groups,
                 dlLimit

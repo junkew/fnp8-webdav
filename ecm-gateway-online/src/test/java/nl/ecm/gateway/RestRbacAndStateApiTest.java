@@ -31,6 +31,7 @@ import nl.ecm.gateway.core.rbac.EffectivePermissions;
 import nl.ecm.gateway.core.rbac.NodeAcl;
 import nl.ecm.gateway.core.state.FileSystemAppStateStore;
 import nl.ecm.gateway.core.state.PostgresAppStateStore;
+import nl.ecm.gateway.protocol.http.VertxJsonBridge;
 import nl.ecm.gateway.security.ContentDownloadRateLimiter;
 import nl.ecm.gateway.security.RateLimitAndAbuseFilter;
 import nl.ecm.gateway.security.SecurityAlertEmitter;
@@ -495,15 +496,15 @@ class RestRbacAndStateApiTest {
         assertTrue(decodedDoc.getJsonArray("grantedRights").size() >= 8);
 
         // 3. Direct FileNetAccessMaskDecoder verification on official FileNet preset masks
-        JsonObject folderFull = nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.decode(
+        JsonObject folderFull = VertxJsonBridge.toVertx(nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.decode(
                 nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.FULL_CONTROL_FOLDER_MASK, true
-        );
+        ));
         assertEquals("FULL_CONTROL_FOLDER", folderFull.getString("matchedLevelCode"));
         assertEquals("full", folderFull.getJsonObject("summaryBars").getString("admin"));
 
-        JsonObject docReadOnly = nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.decode(
+        JsonObject docReadOnly = VertxJsonBridge.toVertx(nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.decode(
                 nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.VIEW_CONTENT_MASK, false
-        );
+        ));
         assertEquals("VIEW_CONTENT", docReadOnly.getString("matchedLevelCode"));
         assertEquals("none", docReadOnly.getJsonObject("summaryBars").getString("edit"));
         assertEquals("Alleen dit object (0)", nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.describeDepth(0));
@@ -581,9 +582,9 @@ class RestRbacAndStateApiTest {
                         .put("accessMask", com.filenet.api.constants.AccessRight.WRITE_ACL_AS_INT)
                         .put("sourceCategory", "DEFAULT")
                         .put("sourceLabel", "Standaard"));
-        JsonObject eval = nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.evaluateEffectiveMask(
-                livePerms, false, "jdoe", Set.of("AD_FIN_Editors", "AD_FIN_NoDelete"), "jdoe", "jdoe"
-        );
+        JsonObject eval = VertxJsonBridge.toVertx(nl.ecm.gateway.core.rbac.FileNetAccessMaskDecoder.evaluateEffectiveMask(
+                VertxJsonBridge.toJackson(livePerms), false, "jdoe", Set.of("AD_FIN_Editors", "AD_FIN_NoDelete"), "jdoe", "jdoe"
+        ));
         int effectiveMask = eval.getInteger("effectiveMask");
         // DENY WRITE beats ALLOW WRITE
         assertEquals(0, effectiveMask & com.filenet.api.constants.AccessRight.WRITE_AS_INT);

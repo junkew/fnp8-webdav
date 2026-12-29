@@ -15,8 +15,6 @@ import com.filenet.api.constants.VersionStatus;
 import com.filenet.api.core.Document;
 import com.filenet.api.core.ObjectStore;
 import com.filenet.api.core.VersionSeries;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.domain.DavDocument;
 import nl.ecm.gateway.core.domain.DavException;
 import nl.ecm.gateway.core.domain.DavPath;
@@ -26,11 +24,13 @@ import nl.ecm.gateway.core.domain.DavVersion;
  * Encapsulates FileNet P8 {@code VersionSeries} operations: checkout, in-place Reservation updates,
  * checkin (major/minor), uncheckout, minor-to-major {@code promoteVersion()}, and version-tree listing.
  */
-@ApplicationScoped
 public class FileNetVersionOperations {
 
-    @Inject
-    FileNetNodeMapper mapper;
+    private final FileNetNodeMapper mapper;
+
+    public FileNetVersionOperations(FileNetNodeMapper mapper) {
+        this.mapper = mapper;
+    }
 
     public DavDocument checkout(DavPath documentPath, Document doc) {
         if (!Boolean.TRUE.equals(doc.get_IsReserved())) {

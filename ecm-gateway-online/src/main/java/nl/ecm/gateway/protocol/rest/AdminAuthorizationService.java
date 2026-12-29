@@ -23,6 +23,7 @@ import nl.ecm.gateway.core.state.AclAuditEntry;
 import nl.ecm.gateway.core.state.AppStateStore;
 import nl.ecm.gateway.core.state.AppStateStoreRegistry;
 import nl.ecm.gateway.core.state.DepartmentScope;
+import nl.ecm.gateway.protocol.http.VertxJsonBridge;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -167,14 +168,14 @@ public class AdminAuthorizationService {
             return;
         }
         boolean isFolder = !"Document".equalsIgnoreCase(nativeAcl.getString("objectType", "Folder"));
-        JsonObject eval = FileNetAccessMaskDecoder.evaluateEffectiveMask(
-                nativeAcl.getJsonArray("permissions", new JsonArray()),
+        JsonObject eval = VertxJsonBridge.toVertx(FileNetAccessMaskDecoder.evaluateEffectiveMask(
+                VertxJsonBridge.toJackson(nativeAcl.getJsonArray("permissions", new JsonArray())),
                 isFolder,
                 principal.userId(),
                 adminCtx.effectiveGroups(),
                 nativeAcl.getString("owner", ""),
                 nativeAcl.getString("creator", "")
-        );
+        ));
         if (!Boolean.TRUE.equals(eval.getBoolean("hasWriteAcl", false))) {
             throw DavException.forbidden(
                     "Geen FileNet WRITE_ACL recht op '" + path.value()
@@ -212,8 +213,8 @@ public class AdminAuthorizationService {
                 scopeId,
                 reason,
                 summary,
-                beforeState,
-                afterState
+                VertxJsonBridge.toJackson(beforeState),
+                VertxJsonBridge.toJackson(afterState)
         );
         stateRegistry.active().appendAclAudit(entry);
         LOG.info("ACL_AUDIT action={} actor={} auth={} path={} scope={} reason={} summary={}",

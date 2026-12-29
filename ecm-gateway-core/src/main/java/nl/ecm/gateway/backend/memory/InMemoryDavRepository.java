@@ -15,9 +15,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
-import jakarta.annotation.PostConstruct;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.GatewayConfig;
 import nl.ecm.gateway.core.domain.DavCollection;
 import nl.ecm.gateway.core.domain.DavContentStream;
@@ -38,19 +35,21 @@ import nl.ecm.gateway.core.service.MimeTypeResolver;
  * Thread-safe in-memory {@link DavRepository} + {@link DavVersionRepository} for fast offline
  * protocol tests and local experimentation without an external ECM server.
  */
-@ApplicationScoped
 public class InMemoryDavRepository implements DavRepository, DavVersionRepository {
 
-    @Inject
-    GatewayConfig config;
+    private final GatewayConfig config;
 
     private final Map<DavPath, Entry> entries = new ConcurrentHashMap<>();
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     private volatile boolean readOnly;
     private volatile VersioningPolicy versioningPolicyOverride;
 
-    @PostConstruct
-    void init() {
+    public InMemoryDavRepository() {
+        this(null);
+    }
+
+    public InMemoryDavRepository(GatewayConfig config) {
+        this.config = config;
         reset();
     }
 
