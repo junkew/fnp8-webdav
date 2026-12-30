@@ -309,6 +309,18 @@ export interface DevPersona {
   groups: string[];
 }
 
+export interface WebDavTokenResponse {
+  ok: boolean;
+  userId: string;
+  token: string;
+  tokenType?: string;
+  expiresAt?: string;
+  bearerToken?: string;
+  webdavUrl?: string;
+  webdavUnc: string;
+  netUseCommand: string;
+}
+
 export interface GatewayInfo {
   service: string;
   apiVersion: string;

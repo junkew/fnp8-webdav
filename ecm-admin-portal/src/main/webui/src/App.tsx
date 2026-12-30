@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { AsyncDirectoryPicker } from './components/AsyncDirectoryPicker';
 import { AuditLogTab } from './components/AuditLogTab';
+import { DevHelpTab } from './components/DevHelpTab';
 import { FileNetMaskBadge } from './components/FileNetMaskBadge';
 import { FolderAclTab } from './components/FolderAclTab';
 import { GovernanceModal } from './components/GovernanceModal';
@@ -25,13 +26,16 @@ import type {
   SubtreeScanResponse,
   TreeNode,
   UserFavorite,
-  UserSubscription
+  UserSubscription,
+  WebDavTokenResponse
 } from './types';
 
-type ActiveTab = 'groups' | 'acl' | 'roles' | 'audit' | 'userstate';
+type ActiveTab = 'groups' | 'acl' | 'roles' | 'audit' | 'userstate' | 'devhelp';
 
 export function App() {
-  const [tab, setTab] = useState<ActiveTab>('acl');
+  const [tab, setTab] = useState<ActiveTab>(() =>
+    window.location.hash === '#dev-help' ? 'devhelp' : 'acl'
+  );
 
   const [info, setInfo] = useState<GatewayInfo | null>(null);
   const [adminContext, setAdminContext] = useState<AdminContext | null>(null);
@@ -78,13 +82,10 @@ export function App() {
   const [searchResult, setSearchResult] = useState<SearchResult | null>(null);
   const [searching, setSearching] = useState(false);
 
-  // Passwordless WebDAV OIDC token modal
-  const [webdavTokenInfo, setWebdavTokenInfo] = useState<{
-    userId: string;
-    token: string;
-    webdavUnc: string;
-    netUseCommand: string;
-  } | null>(null);
+  // Passwordless WebDAV Ghost/Phantom token state + modal
+  const [webdavTokenInfo, setWebdavTokenInfo] = useState<WebDavTokenResponse | null>(null);
+  const [webdavModalOpen, setWebdavModalOpen] = useState(false);
+  const [loadingWebdavToken, setLoadingWebdavToken] = useState(false);
 
   // Feedback
   const [error, setError] = useState<string | null>(null);
@@ -190,6 +191,47 @@ export function App() {
     api.setDevUser(devUser);
     refreshAll(selectedPath);
   }, [devUser]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash === '#dev-help') {
+        setTab('devhelp');
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  async function handleFetchWebDavToken(openModal = false) {
+    try {
+      setLoadingWebdavToken(true);
+      setError(null);
+      const res = await api.getWebDavToken();
+      setWebdavTokenInfo(res);
+      if (openModal) {
+        setWebdavModalOpen(true);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingWebdavToken(false);
+    }
+  }
+
+  async function handleRevokeWebDavTokens() {
+    try {
+      setLoadingWebdavToken(true);
+      setError(null);
+      const res = await api.revokeWebDavTokens();
+      setWebdavTokenInfo(null);
+      setWebdavModalOpen(false);
+      setNotice(`${res.revoked} WebDAV Ghost-token(s) ingetrokken voor ${res.userId}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingWebdavToken(false);
+    }
+  }
 
   function selectFolder(path: string) {
     if (hasUnsavedChanges && path !== selectedPath) {
@@ -431,17 +473,10 @@ export function App() {
                 <button
                   className="btn sm"
                   style={{ background: '#0284c7', color: '#fff', borderColor: '#0284c7' }}
-                  onClick={async () => {
-                    try {
-                      setError(null);
-                      const res = await api.getWebDavToken();
-                      setWebdavTokenInfo(res);
-                    } catch (e) {
-                      setError(e instanceof Error ? e.message : String(e));
-                    }
-                  }}
+                  onClick={() => handleFetchWebDavToken(true)}
+                  disabled={loadingWebdavToken}
                 >
-                  🔑 WebDAV-token
+                  👻 WebDAV Ghost-token
                 </button>
                 <a
                   href="/portal/oidc/logout"
@@ -525,6 +560,17 @@ export function App() {
             onClick={() => setTab('userstate')}
           >
             ⭐ Favorieten ({favorites.length}) &amp; Abonnementen ({subscriptions.length})
+          </button>
+          <button
+            className={`tab-btn ${tab === 'devhelp' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('devhelp');
+              if (window.location.hash !== '#dev-help') {
+                window.history.replaceState(null, '', '#dev-help');
+              }
+            }}
+          >
+            🛠️ Dev Hulp &amp; Cheatsheet
           </button>
         </div>
         <div className="inline-form">
@@ -775,46 +821,83 @@ export function App() {
         />
       )}
 
-      {/* WebDAV OIDC Token Modal */}
-      {webdavTokenInfo && (
-        <div className="modal-backdrop" onClick={() => setWebdavTokenInfo(null)}>
+      {/* TAB 6: Dev Help & Cheatsheet */}
+      {tab === 'devhelp' && (
+        <DevHelpTab
+          info={info}
+          tokenInfo={webdavTokenInfo}
+          loadingToken={loadingWebdavToken}
+          onFetchToken={() => handleFetchWebDavToken(false)}
+          onRevokeTokens={handleRevokeWebDavTokens}
+          onCopied={(msg) => setNotice(msg)}
+        />
+      )}
+
+      {/* WebDAV Ghost/Phantom Token Modal */}
+      {webdavModalOpen && webdavTokenInfo && (
+        <div className="modal-backdrop" onClick={() => setWebdavModalOpen(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <div className="card-header">
               <h2 className="card-title">
-                🔑 Persoonlijk WebDAV OIDC-token ({webdavTokenInfo.userId})
+                👻 Persoonlijk ECM Ghost-token ({webdavTokenInfo.userId})
               </h2>
-              <button className="btn sm" onClick={() => setWebdavTokenInfo(null)}>
+              <button className="btn sm" onClick={() => setWebdavModalOpen(false)}>
                 ✕
               </button>
             </div>
             <p className="muted">
-              Gebruik dit kortlevende Keycloak JWT in Windows Verkenner als wachtwoord voor{' '}
-              <code>{webdavTokenInfo.webdavUnc}</code>:
+              Dit korte <strong>{webdavTokenInfo.token.length}-tekens</strong> herroepbare WebDAV Ghost/Phantom-token
+              vervangt het lange Keycloak JWT in Windows Verkenner voor{' '}
+              <code>{webdavTokenInfo.webdavUnc}</code>
+              {webdavTokenInfo.expiresAt && (
+                <>
+                  {' '}· geldig tot <strong>{new Date(webdavTokenInfo.expiresAt).toLocaleString('nl-NL')}</strong>
+                </>
+              )}
+              .
             </p>
             <div className="group-card" style={{ marginBottom: 10 }}>
               <strong>1. Gebruikersnaam:</strong> <code>{webdavTokenInfo.userId}</code>
               <div style={{ marginTop: 8 }}>
-                <strong>2. Token (plak in wachtwoordveld):</strong>
-                <textarea
+                <strong>2. Ghost-token (`ecm_dav_...`, plak in wachtwoordveld):</strong>
+                <input
+                  type="text"
                   readOnly
                   value={webdavTokenInfo.token}
-                  rows={4}
-                  style={{ width: '100%', marginTop: 4, fontFamily: 'monospace', fontSize: 11 }}
+                  onFocus={(e) => e.currentTarget.select()}
+                  style={{ width: '100%', marginTop: 4, fontFamily: 'monospace', fontSize: 12 }}
                 />
-                <button
-                  className="btn primary sm"
-                  style={{ marginTop: 6 }}
-                  onClick={() => {
-                    navigator.clipboard?.writeText(webdavTokenInfo.token);
-                    setNotice('WebDAV OIDC-token gekopieerd naar klembord.');
-                  }}
-                >
-                  📋 Kopieer token
-                </button>
+                <div className="inline-form" style={{ marginTop: 8 }}>
+                  <button
+                    className="btn primary sm"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(webdavTokenInfo.token);
+                      setNotice('ECM Ghost-token (ecm_dav_...) gekopieerd naar klembord.');
+                    }}
+                  >
+                    📋 Kopieer Ghost-token
+                  </button>
+                  <button
+                    className="btn danger sm"
+                    onClick={handleRevokeWebDavTokens}
+                    disabled={loadingWebdavToken}
+                  >
+                    🗑️ Trek mijn tokens in
+                  </button>
+                  <button
+                    className="btn sm"
+                    onClick={() => {
+                      setWebdavModalOpen(false);
+                      setTab('devhelp');
+                    }}
+                  >
+                    🛠️ Open Dev Hulp &amp; Cheatsheet
+                  </button>
+                </div>
               </div>
             </div>
             <div className="group-card">
-              <strong>Of koppel veilig als Z:-schijf in PowerShell (vraagt interactief om token — komt niet in command-history):</strong>
+              <strong>Of koppel veilig als Z:-schijf in PowerShell (vraagt interactief om Ghost-token — komt niet in history):</strong>
               <textarea
                 readOnly
                 value={webdavTokenInfo.netUseCommand}

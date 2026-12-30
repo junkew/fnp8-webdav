@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ecm-gateway
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: ecm-gateway
+      app.kubernetes.io/managed-by: kustomize
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - pvc-uploads.yaml
+  - gateway-deployment.yaml
+  - portal-deployment.yaml

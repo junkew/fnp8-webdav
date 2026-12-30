@@ -1,0 +1,46 @@
+# Multi-pod OpenShift HA production overlay (2+ replicas, topology spread, RWX PVC)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecm-gateway-online
+spec:
+  replicas: 2
+  template:
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: ecm-gateway-online
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecm-admin-portal
+spec:
+  replicas: 2
+  template:
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: ecm-admin-portal
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: ecm-gateway-online
+spec:
+  host: ecm-gateway.apps.openshift.example.internal
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: ecm-admin-portal
+spec:
+  host: ecm-portal.apps.openshift.example.internal

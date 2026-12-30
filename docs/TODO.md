@@ -53,8 +53,8 @@ Overzicht van toekomstige uitbreidingen en onderzoekspunten naast de huidige wer
 
 - [ ] **Grafana / Loki Alert Rules activeren**
   - De LogQL-queries uit `SECURITY.md` opnemen als geprovisionde Grafana Alert Rules met notificatiekanaal (Teams / e-mail / SIEM) voor `HIGH`/`CRITICAL` `SECURITY_ALERT`s.
-- [ ] **OpenShift / MicroShift deployment manifests (Helm / Kustomize)**
-  - Productie-manifesten met TLS `Route`, `gateway.security.trust-forwarded-headers=true`, Kubernetes Secrets / Vault voor `WOPI_TOKEN_SECRET` en OIDC client secret, en geautomatiseerde `LaunchMode.NORMAL` posture-verificatie.
+- [x] **OpenShift / MicroShift deployment manifests (Kustomize)**
+  - Productie- en MicroShift-manifesten opgebouwd in `deploy/openshift/` (`base/`, `overlays/dev-microshift/`, `overlays/prod-openshift/`) met TLS `reencrypt` Routes (`600s` timeout), RWX/RWO upload-PVC, `inject-trusted-cabundle`, `serving-cert`, PDB's en NetworkPolicies (`oc kustomize` gevalideerd).
 
 ---
 
@@ -74,10 +74,10 @@ Overzicht van toekomstige uitbreidingen en onderzoekspunten naast de huidige wer
   - Geverifieerd in `SecurityHardeningTest` en `PortalHealthAndUiTest` (47/47 tests groen, inclusief echte `Content-Encoding: gzip` op raw Vert.x `Router` routes).
 - [ ] **Optioneel: Gedeelde cluster rate-limit counters (Redis / Infinispan)**
   - Huidige per-pod rate-limiter beschermt elke pod onafhankelijk; bij 4+ pods kan een gedeelde Redis-counter de globale limiet exact over alle pods heen optellen.
-- [x] **FileNet P8 (`Jace.jar`) -> OpenSearch Full-Text Indexer & `OpenSearchClient` (DLS/FLS)**
-  - `OpenSearchClient`, `DocumentTextExtractor` (UTF-8/XML/OOXML `.docx`/`.xlsx`/`.pptx`/PDF), `EcmOpenSearchIndexer` (incl. live FileNet `AccessPermission` -> `allowed_principals`/`allowed_groups` DLS), `POST /api/v1/search/reindex`, incrementele WebDAV/REST-indexering en `/q/health/ready` OpenSearch-probe gebouwd en geverifieerd (48/48 tests groen).
-- [ ] **Optioneel: FileNet ACCE Event Action / Subscription voor wijzigingen buiten de gateway**
-  - Registreert via `Jace.jar` een Event Action op `Document`/`Folder` (`CreationEvent`, `UpdateEvent`, `UpdateSecurityEvent`, `DeletionEvent`) zodat ook wijzigingen direct in ACCE/Navigator realtime naar OpenSearch pushen.
+- [x] **Native IBM FileNet P8 5.7 CBR (`FileNetCbrOpenSearchSetup` + CPE `CONTAINS`)**
+  - De gateway indexeert bewust géén content zelf in OpenSearch: alle CBR-indexering gebeurt rechtstreeks door IBM FileNet CPE naar `fncm_*` indices; de gateway biedt geautomatiseerde ACCE/CBR-setup via `Jace.jar` en native FileNet CBR-zoekondersteuning.
+- [x] **Revocable 51-char Phantom WebDAV Tokens (`ecm_dav_...`) & Chunked Uploads (`/dav/uploads`)**
+  - Oplossing voor Windows 11 Explorer wachtwoordlimiet (PostgreSQL `V9__webdav_tokens.sql` + Caffeine) en Nextcloud-stijl hervatbare chunked uploads tot 5 GB.
 
 ---
 

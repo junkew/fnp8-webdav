@@ -38,8 +38,12 @@ nb-configuration.xml
 
 # Local environment & overrides
 .env
+.env.local
 .env.opensearch
+ecm-gateway-online/.env
 /config/
+deploy/openshift/overlays/local/
+dist-images/
 
 # Plugin directory
 /.quarkus/cli/plugins/

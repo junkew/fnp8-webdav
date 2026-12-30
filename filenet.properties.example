@@ -1,5 +1,5 @@
 # Optional project-local copy of filenet.properties (ignored by git).
-# If omitted, fnp8-webdav automatically checks ~/eclipse-workspace/FNP8Util/filenet.properties.
+# Alternatively configure FN_CONFIG_FILE or FN_URI / FN_USER / FN_PASS environment variables.
 
 fn.env=T1
 fn.stanza=FileNetP8WSI

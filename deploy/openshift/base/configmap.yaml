@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ecm-gateway-config
+data:
+  QUARKUS_PROFILE: "prod"
+  QUARKUS_HTTP_INSECURE_REQUESTS: "disabled"
+  QUARKUS_HTTP_SSL_PORT: "8443"
+  QUARKUS_HTTP_SSL_CERTIFICATE_FILES: "/etc/ecm-gateway/tls/tls.crt"
+  QUARKUS_HTTP_SSL_CERTIFICATE_KEY_FILES: "/etc/ecm-gateway/tls/tls.key"
+  GATEWAY_BACKEND: "filenet"
+  GATEWAY_FILENET_ENV: "T1"
+  GATEWAY_FILENET_PROPAGATE_OIDC_TOKEN: "true"
+  FN_CONFIG_FILE: "/etc/ecm-gateway/filenet/filenet.properties"
+  GATEWAY_WEBDAV_AUTH_MODE: "oidc-token"
+  GATEWAY_WEBDAV_CHUNKED_UPLOADS_STAGING_DIR: "/var/lib/ecm-gateway/uploads"
+  GATEWAY_STATE_BACKEND: "postgresql"
+  GATEWAY_CLUSTER_LOCK_BACKEND: "postgresql"
+  GATEWAY_CLUSTER_SESSION_BACKEND: "postgresql"
+  GATEWAY_SECURITY_REQUIRE_HTTPS: "true"
+  GATEWAY_SECURITY_TRUST_FORWARDED_HEADERS: "true"
+  GATEWAY_CONCURRENCY_SHUTDOWN_DRAIN_SECONDS: "20"
+  WOPI_AUTH_MODE: "oidc"
+  WOPI_PROOF_KEY_REQUIRED: "true"
+  WOPI_OIDC_DISABLE_SSL_VERIFICATION: "false"
+  JAVA_OPTS_APPEND: "-Djava.io.tmpdir=/tmp -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:MaxRAMPercentage=75.0"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ecm-portal-config
+data:
+  QUARKUS_PROFILE: "prod"
+  QUARKUS_HTTP_INSECURE_REQUESTS: "disabled"
+  QUARKUS_HTTP_SSL_PORT: "8444"
+  QUARKUS_HTTP_SSL_CERTIFICATE_FILES: "/etc/ecm-portal/tls/tls.crt"
+  QUARKUS_HTTP_SSL_CERTIFICATE_KEY_FILES: "/etc/ecm-portal/tls/tls.key"
+  PORTAL_GATEWAY_URL: "https://ecm-gateway-online.ecm-gateway.svc:8443"
+  PORTAL_TRUST_STORE_FILE: "/etc/pki/ca-trust/source/anchors/service-ca.crt"
+---
+# OpenShift automatically injects cluster/enterprise CA certificates into this ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ecm-trusted-ca-bundle
+  labels:
+    config.openshift.io/inject-trusted-cabundle: "true"
+data: {}
+---
+# OpenShift automatically injects the service-serving CA bundle into this ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ecm-service-ca-bundle
+  annotations:
+    service.beta.openshift.io/inject-cabundle: "true"
+data: {}

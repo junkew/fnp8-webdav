@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1.7
+####
+# Multi-stage build for ecm-admin-portal (Node 22 Vite build -> Maven/JDK 21 -> UBI10 runtime).
+# Requires ZERO IBM FileNet JARs and is OpenShift restricted-v2 SCC compatible.
+#
+# Build from repository root:
+#   docker build -f ecm-admin-portal/src/main/docker/Dockerfile.multistage -t ecm-admin-portal:local .
+####
+FROM node:22.14-alpine AS webui
+
+WORKDIR /build/ecm-admin-portal/src/main/webui
+COPY ecm-admin-portal/src/main/webui/package.json ecm-admin-portal/src/main/webui/package-lock.json ./
+RUN npm ci
+COPY ecm-admin-portal/src/main/webui/ ./
+RUN npm run build
+
+FROM maven:3.9.9-eclipse-temurin-21 AS build
+
+WORKDIR /build
+COPY pom.xml checkstyle.xml ./
+COPY ecm-gateway-core/pom.xml ecm-gateway-core/pom.xml
+COPY ecm-gateway-online/pom.xml ecm-gateway-online/pom.xml
+COPY ecm-gateway-ingest/pom.xml ecm-gateway-ingest/pom.xml
+COPY ecm-admin-portal/pom.xml ecm-admin-portal/pom.xml
+COPY ecm-admin-portal/src ecm-admin-portal/src
+COPY --from=webui /build/ecm-admin-portal/src/main/resources/META-INF/resources /build/ecm-admin-portal/src/main/resources/META-INF/resources
+
+RUN --mount=type=cache,target=/root/.m2/repository \
+    mvn -B -pl ecm-admin-portal package -DskipTests
+
+FROM registry.access.redhat.com/ubi10/openjdk-21-runtime:1.24
+
+ENV LANGUAGE='en_US:en'
+
+COPY --from=build --chown=185:0 --chmod=g=u /build/ecm-admin-portal/target/quarkus-app/lib/ /deployments/lib/
+COPY --from=build --chown=185:0 --chmod=g=u /build/ecm-admin-portal/target/quarkus-app/*.jar /deployments/
+COPY --from=build --chown=185:0 --chmod=g=u /build/ecm-admin-portal/target/quarkus-app/app/ /deployments/app/
+COPY --from=build --chown=185:0 --chmod=g=u /build/ecm-admin-portal/target/quarkus-app/quarkus/ /deployments/quarkus/
+
+EXPOSE 8444
+USER 185
+
+ENV JAVA_OPTS_APPEND="-Dquarkus.http.host=0.0.0.0 -Djava.util.logging.manager=org.jboss.logmanager.LogManager -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:MaxRAMPercentage=75.0"
+ENV JAVA_APP_JAR="/deployments/quarkus-run.jar"
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+    CMD curl -kfsS https://127.0.0.1:8444/q/health/ready || exit 1
+
+ENTRYPOINT [ "/opt/jboss/container/java/run/run-java.sh" ]

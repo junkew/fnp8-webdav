@@ -1,7 +1,8 @@
 ﻿<#
 .SYNOPSIS
     Prepares TLS certificates (PKCS#8 PEM), Keycloak/MicroShift CA trust bundle, rendered OpenSearch
-    Security OIDC configs, and .env.opensearch for docker-compose.opensearch.yml.
+    Security OIDC configs, and updates the OpenSearch variables in root `.env` for
+    `docker compose --profile search up -d`.
 
 .EXAMPLE
     .\scripts\setup-opensearch.ps1 -ClientSecret "<keycloak-opensearch-client-secret>" -TrustInWindows
@@ -19,6 +20,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$rootEnvFile = Join-Path $repoRoot ".env"
+$legacyEnvFile = Join-Path $repoRoot ".env.opensearch"
 
 function Find-OpenSsl {
     $cmd = Get-Command openssl -ErrorAction SilentlyContinue
@@ -43,6 +46,29 @@ function Read-DotEnvValue([string]$filePath, [string]$key) {
     return ""
 }
 
+function Set-DotEnvKeys([string]$envFile, [System.Collections.Specialized.OrderedDictionary]$updates) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (Test-Path $envFile) {
+        foreach ($l in Get-Content $envFile) { $lines.Add($l) }
+    }
+    foreach ($k in $updates.Keys) {
+        $val = $updates[$k]
+        $pattern = "^\s*$([Regex]::Escape($k))\s*="
+        $updated = $false
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match $pattern) {
+                $lines[$i] = "$k=$val"
+                $updated = $true
+                break
+            }
+        }
+        if (-not $updated) {
+            $lines.Add("$k=$val")
+        }
+    }
+    [System.IO.File]::WriteAllLines($envFile, $lines, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function New-RandomStrongPassword([int]$length = 24) {
     $chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_"
     $bytes = New-Object byte[] $length
@@ -54,12 +80,15 @@ function New-RandomStrongPassword([int]$length = 24) {
 $openssl = Find-OpenSsl
 Write-Host "[1/5] Using OpenSSL: $openssl" -ForegroundColor Cyan
 
-# Auto-detect Keycloak issuer from local gitignored .env if not explicitly provided
+# Auto-detect Keycloak issuer from root .env (fallback to legacy module .env if present)
 if ([string]::IsNullOrWhiteSpace($KeycloakIssuer)) {
-    $KeycloakIssuer = Read-DotEnvValue (Join-Path $repoRoot "ecm-gateway-online\.env") "_DEV_WOPI_OIDC_ISSUER"
+    $KeycloakIssuer = Read-DotEnvValue $rootEnvFile "_DEV_WOPI_OIDC_ISSUER"
 }
 if ([string]::IsNullOrWhiteSpace($KeycloakIssuer)) {
-    $KeycloakIssuer = Read-DotEnvValue (Join-Path $repoRoot ".env") "WOPI_OIDC_ISSUER"
+    $KeycloakIssuer = Read-DotEnvValue $rootEnvFile "WOPI_OIDC_ISSUER"
+}
+if ([string]::IsNullOrWhiteSpace($KeycloakIssuer)) {
+    $KeycloakIssuer = Read-DotEnvValue (Join-Path $repoRoot "ecm-gateway-online\.env") "_DEV_WOPI_OIDC_ISSUER"
 }
 if ([string]::IsNullOrWhiteSpace($KeycloakIssuer)) {
     $KeycloakIssuer = Read-Host "Keycloak Realm Issuer URL (e.g. https://keycloak.example.internal/realms/master)"
@@ -71,8 +100,11 @@ $kcHost = $kcUri.Host
 $kcPort = if ($kcUri.Port -gt 0) { $kcUri.Port } else { 443 }
 
 if ([string]::IsNullOrWhiteSpace($ClientSecret)) {
-    $existingSecret = Read-DotEnvValue (Join-Path $repoRoot ".env.opensearch") "KEYCLOAK_OPENSEARCH_CLIENT_SECRET"
-    if (-not [string]::IsNullOrWhiteSpace($existingSecret) -and $existingSecret -ne "PENDING_KEYCLOAK_CLIENT_SECRET") {
+    $existingSecret = Read-DotEnvValue $rootEnvFile "KEYCLOAK_OPENSEARCH_CLIENT_SECRET"
+    if ([string]::IsNullOrWhiteSpace($existingSecret) -or $existingSecret -eq "replace-via-setup-opensearch") {
+        $existingSecret = Read-DotEnvValue $legacyEnvFile "KEYCLOAK_OPENSEARCH_CLIENT_SECRET"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($existingSecret) -and $existingSecret -ne "PENDING_KEYCLOAK_CLIENT_SECRET" -and $existingSecret -ne "replace-via-setup-opensearch") {
         $ClientSecret = $existingSecret
     } else {
         $sec = Read-Host "Keycloak client secret for '$ClientId'" -AsSecureString
@@ -81,12 +113,22 @@ if ([string]::IsNullOrWhiteSpace($ClientSecret)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($AdminPassword)) {
-    $existingAdminPw = Read-DotEnvValue (Join-Path $repoRoot ".env.opensearch") "OPENSEARCH_ADMIN_PASSWORD"
-    $AdminPassword = if (-not [string]::IsNullOrWhiteSpace($existingAdminPw)) { $existingAdminPw } else { New-RandomStrongPassword 20 }
+    $existingAdminPw = Read-DotEnvValue $rootEnvFile "OPENSEARCH_ADMIN_PASSWORD"
+    if ([string]::IsNullOrWhiteSpace($existingAdminPw) -or $existingAdminPw -eq "replace-via-setup-opensearch") {
+        $existingAdminPw = Read-DotEnvValue $legacyEnvFile "OPENSEARCH_ADMIN_PASSWORD"
+    }
+    $AdminPassword = if (-not [string]::IsNullOrWhiteSpace($existingAdminPw) -and $existingAdminPw -ne "replace-via-setup-opensearch") {
+        $existingAdminPw
+    } else {
+        New-RandomStrongPassword 20
+    }
 }
 
-$cookiePw = Read-DotEnvValue (Join-Path $repoRoot ".env.opensearch") "DASHBOARDS_COOKIE_PASSWORD"
-if ([string]::IsNullOrWhiteSpace($cookiePw)) {
+$cookiePw = Read-DotEnvValue $rootEnvFile "DASHBOARDS_COOKIE_PASSWORD"
+if ([string]::IsNullOrWhiteSpace($cookiePw) -or $cookiePw -eq "replace-via-setup-opensearch") {
+    $cookiePw = Read-DotEnvValue $legacyEnvFile "DASHBOARDS_COOKIE_PASSWORD"
+}
+if ([string]::IsNullOrWhiteSpace($cookiePw) -or $cookiePw -eq "replace-via-setup-opensearch") {
     $cookiePw = New-RandomStrongPassword 36
 }
 
@@ -100,7 +142,7 @@ try {
 }
 if ([string]::IsNullOrWhiteSpace($kcIp)) {
     $kcIp = "127.0.0.1"
-    Write-Warning "Falling back to KEYCLOAK_HOST_IP=127.0.0.1; update .env.opensearch if Keycloak runs on another IP."
+    Write-Warning "Falling back to KEYCLOAK_HOST_IP=127.0.0.1; update root .env if Keycloak runs on another IP."
 }
 Write-Host "    Keycloak host: $kcHost -> $kcIp (port $kcPort)"
 
@@ -177,18 +219,17 @@ $dashRendered = $dashRendered.Replace('${KEYCLOAK_CLIENT_SECRET}', $ClientSecret
 $dashRendered = $dashRendered.Replace('${DASHBOARDS_COOKIE_PASSWORD}', $cookiePw)
 [System.IO.File]::WriteAllText((Join-Path $CertsDir "opensearch_dashboards.yml"), $dashRendered, (New-Object System.Text.UTF8Encoding($false)))
 
-# Write gitignored .env.opensearch in repo root for docker compose
+# Update unified gitignored root .env for `docker compose --profile search up -d`
 $dockerCertsDir = $CertsDir.Replace('\', '/')
-$envContent = @"
-# Auto-generated by scripts/setup-opensearch.ps1 (gitignored — do NOT commit)
-OPENSEARCH_CERTS_DIR=$dockerCertsDir
-OPENSEARCH_ADMIN_PASSWORD=$AdminPassword
-DASHBOARDS_COOKIE_PASSWORD=$cookiePw
-KEYCLOAK_OPENSEARCH_CLIENT_SECRET=$ClientSecret
-KEYCLOAK_HOST=$kcHost
-KEYCLOAK_HOST_IP=$kcIp
-"@
-[System.IO.File]::WriteAllText((Join-Path $repoRoot ".env.opensearch"), $envContent, (New-Object System.Text.UTF8Encoding($false)))
+$envUpdates = [ordered]@{
+    "OPENSEARCH_CERTS_DIR"             = $dockerCertsDir
+    "OPENSEARCH_ADMIN_PASSWORD"        = $AdminPassword
+    "DASHBOARDS_COOKIE_PASSWORD"       = $cookiePw
+    "KEYCLOAK_OPENSEARCH_CLIENT_SECRET" = $ClientSecret
+    "KEYCLOAK_HOST"                    = $kcHost
+    "KEYCLOAK_HOST_IP"                 = $kcIp
+}
+Set-DotEnvKeys $rootEnvFile $envUpdates
 
 if ($TrustInWindows) {
     Write-Host "[5/5] Importing OpenSearch local Root CA into Windows CurrentUser\Root store..." -ForegroundColor Cyan
@@ -203,9 +244,10 @@ if ($TrustInWindows) {
 }
 
 Write-Host ""
-Write-Host "OpenSearch setup complete!" -ForegroundColor Green
+Write-Host "OpenSearch setup complete (saved in root .env)!" -ForegroundColor Green
 Write-Host "Next step:" -ForegroundColor Yellow
-Write-Host "  docker compose -f docker-compose.opensearch.yml --env-file .env.opensearch up -d"
+Write-Host "  docker compose --profile search up -d"
+Write-Host "  (or: .\scripts\dev.ps1 up -Profiles search)"
 Write-Host "Then open:" -ForegroundColor Yellow
 Write-Host "  https://localhost:5601  (OpenSearch Dashboards -> Keycloak SSO with IBM ISVD groups)"
-Write-Host "  https://localhost:9200  (OpenSearch REST API, admin password stored in .env.opensearch)"
+Write-Host "  https://localhost:9200  (OpenSearch REST API)"

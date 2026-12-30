@@ -1,3 +1,26 @@
+# ==============================================================================
+# ECM Gateway (`fnp8-webdav`) — Unified Modular Docker Compose Stack
+# ==============================================================================
+# Profiles:
+#   (default)  lgtm (Grafana/Loki :3000 + OTLP :4318) + collabora (CODE :9980)
+#   app        ecm-gateway-online (:8443) + ecm-admin-portal (:8444)
+#   search     opensearch (:9200) + opensearch-dashboards (:5601)
+#   quality    sonarqube (:9000)
+#   db         local postgres 16 (:5432) for multi-pod state/locks/tokens tests
+#
+# Examples:
+#   docker compose up -d                             # Lightweight dev infra
+#   docker compose --profile app up -d --build       # Full containerized app stack
+#   docker compose --profile search up -d            # Add OpenSearch + Dashboards
+#   docker compose --profile quality up -d           # Start SonarQube on demand
+#   .\scripts\dev.ps1 up -Mode docker                # Guided wrapper (recommended)
+# ==============================================================================
+
+name: fnp8-webdav
+
+include:
+  - path: deploy/compose/opensearch.yml
+
 services:
   lgtm:
     image: grafana/otel-lgtm:0.44.0
@@ -15,9 +38,136 @@ services:
     ports:
       - "127.0.0.1:9980:9980"   # Collabora Online (CODE) WOPI Client
     environment:
-      - aliasgroup1=https://host.docker.internal:8443,https://localhost:8443
+      - aliasgroup1=https://host.docker.internal:8443,https://localhost:8443,https://ecm-gateway-online:8443
       - extra_params=--o:ssl.enable=false --o:ssl.termination=false --o:ssl.verification=false --o:net.frame_ancestors=https://localhost:8443
       - dictionaries=nl_NL en_US
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+
+  postgres:
+    image: postgres:16.8-alpine
+    container_name: fnp8-webdav-postgres
+    profiles:
+      - db
+    environment:
+      - POSTGRES_DB=${ECM_DB_NAME:-ecmgateway}
+      - POSTGRES_USER=${ECM_DB_USER:-ecmgateway}
+      - POSTGRES_PASSWORD=${ECM_DB_PASSWORD:-ecm-dev-pg-changeit}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ECM_DB_USER:-ecmgateway} -d ${ECM_DB_NAME:-ecmgateway}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  sonarqube:
+    image: sonarqube:community
+    container_name: fnp8-webdav-sonarqube
+    profiles:
+      - quality
+    ports:
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - sonarqube-data:/opt/sonarqube/data
+      - sonarqube-extensions:/opt/sonarqube/extensions
+      - sonarqube-logs:/opt/sonarqube/logs
+    restart: unless-stopped
+
+  ecm-gateway-online:
+    image: ecm-gateway-online:local
+    container_name: fnp8-webdav-gateway
+    profiles:
+      - app
+    build:
+      context: .
+      dockerfile: ecm-gateway-online/src/main/docker/Dockerfile.multistage
+    depends_on:
+      - lgtm
+      - collabora
+    ports:
+      - "127.0.0.1:8443:8443"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "${KEYCLOAK_HOST:-keycloak.example.internal}:${KEYCLOAK_HOST_IP:-127.0.0.1}"
+      - "${FILENET_HOST:-fncm.example.internal}:${FILENET_HOST_IP:-127.0.0.1}"
+    environment:
+      QUARKUS_HTTP_INSECURE_REQUESTS: disabled
+      QUARKUS_HTTP_SSL_PORT: "8443"
+      QUARKUS_HTTP_SSL_CERTIFICATE_KEY_STORE_FILE: /etc/ecm-gateway/certs/ecm-gateway-dev.p12
+      QUARKUS_HTTP_SSL_CERTIFICATE_KEY_STORE_PASSWORD: ${ECM_TLS_KEYSTORE_PASSWORD:-ecm-dev-tls-changeit}
+      QUARKUS_HTTP_SSL_CERTIFICATE_KEY_STORE_FILE_TYPE: PKCS12
+      JAVA_OPTS_APPEND: "-Djavax.net.ssl.trustStore=/etc/ecm-gateway/certs/ecm-gateway-truststore.p12 -Djavax.net.ssl.trustStorePassword=${ECM_TLS_KEYSTORE_PASSWORD:-ecm-dev-tls-changeit} -Djavax.net.ssl.trustStoreType=PKCS12 -Dquarkus.http.host=0.0.0.0 -Djava.util.logging.manager=org.jboss.logmanager.LogManager -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:MaxRAMPercentage=75.0"
+      QUARKUS_OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      GATEWAY_BACKEND: ${_DEV_GATEWAY_BACKEND:-filesystem}
+      GATEWAY_FILENET_ENV: ${_DEV_GATEWAY_FILENET_ENV:-T1}
+      GATEWAY_FILENET_PROPAGATE_OIDC_TOKEN: ${_DEV_GATEWAY_FILENET_PROPAGATE_OIDC_TOKEN:-false}
+      FN_CONFIG_FILE: /etc/ecm-gateway/filenet.properties
+      GATEWAY_WEBDAV_AUTH_MODE: ${_DEV_GATEWAY_WEBDAV_AUTH_MODE:-oidc-token}
+      GATEWAY_STATE_BACKEND: ${_DEV_GATEWAY_STATE_BACKEND:-filesystem}
+      GATEWAY_STATE_FILESYSTEM_DIR: /var/lib/ecm-gateway/sandbox-state
+      GATEWAY_WEBDAV_CHUNKED_UPLOADS_STAGING_DIR: /var/lib/ecm-gateway/sandbox-state/uploads
+      GATEWAY_FILESYSTEM_ROOT_DIR: /var/lib/ecm-gateway/sandbox-data
+      GATEWAY_STATE_POSTGRES_JDBC_URL: jdbc:postgresql://postgres:5432/${ECM_DB_NAME:-ecmgateway}
+      GATEWAY_STATE_POSTGRES_USERNAME: ${ECM_DB_USER:-ecmgateway}
+      GATEWAY_STATE_POSTGRES_PASSWORD: ${ECM_DB_PASSWORD:-ecm-dev-pg-changeit}
+      GATEWAY_RBAC_ENFORCE: ${_DEV_GATEWAY_RBAC_ENFORCE:-false}
+      # Local Docker Compose dev mode allows filesystem state, hybrid auth, and local HTTP Collabora
+      GATEWAY_SECURITY_ALLOW_INSECURE_DEV_MODES: "true"
+      WOPI_COLLABORA_URL: http://localhost:9980
+      WOPI_COLLABORA_INTERNAL_URL: http://collabora:9980
+      WOPI_HOST_URL: https://ecm-gateway-online:8443
+      WOPI_DEFAULT_FOLDER: ${_DEV_WOPI_DEFAULT_FOLDER:-/}
+      WOPI_AUTH_MODE: ${_DEV_WOPI_AUTH_MODE:-hybrid}
+      WOPI_TOKEN_SECRET: ${WOPI_TOKEN_SECRET:-ecm-gateway-local-dev-token-secret-do-not-use-in-prod-32b}
+      WOPI_PROOF_KEY_REQUIRED: "false"
+      WOPI_OIDC_ISSUER: ${_DEV_WOPI_OIDC_ISSUER:-}
+      WOPI_OIDC_CLIENT_ID: ${_DEV_WOPI_OIDC_CLIENT_ID:-fnp8-gateway}
+      WOPI_OIDC_CLIENT_SECRET: ${_DEV_WOPI_OIDC_CLIENT_SECRET:-}
+      WOPI_OIDC_REDIRECT_URI: https://localhost:8443/wopi/oidc/callback
+      WOPI_OIDC_POST_LOGOUT_REDIRECT_URI: https://localhost:8444/
+      WOPI_OIDC_DISABLE_SSL_VERIFICATION: "false"
+    volumes:
+      - ${ECM_CERTS_DIR:?Run scripts/setup-dev-https.ps1 first}:/etc/ecm-gateway/certs:ro
+      - ./filenet.properties:/etc/ecm-gateway/filenet.properties:ro
+      - ./sandbox-data:/var/lib/ecm-gateway/sandbox-data
+      - ./sandbox-state:/var/lib/ecm-gateway/sandbox-state
+    restart: unless-stopped
+
+  ecm-admin-portal:
+    image: ecm-admin-portal:local
+    container_name: fnp8-webdav-portal
+    profiles:
+      - app
+    build:
+      context: .
+      dockerfile: ecm-admin-portal/src/main/docker/Dockerfile.multistage
+    depends_on:
+      ecm-gateway-online:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8444:8444"
+    environment:
+      QUARKUS_HTTP_INSECURE_REQUESTS: disabled
+      QUARKUS_HTTP_SSL_PORT: "8444"
+      QUARKUS_HTTP_SSL_CERTIFICATE_KEY_STORE_FILE: /etc/ecm-gateway/certs/ecm-gateway-dev.p12
+      QUARKUS_HTTP_SSL_CERTIFICATE_KEY_STORE_PASSWORD: ${ECM_TLS_KEYSTORE_PASSWORD:-ecm-dev-tls-changeit}
+      QUARKUS_HTTP_SSL_CERTIFICATE_KEY_STORE_FILE_TYPE: PKCS12
+      PORTAL_GATEWAY_URL: https://ecm-gateway-online:8443
+      PORTAL_GATEWAY_PUBLIC_URL: https://localhost:8443
+      PORTAL_TRUST_STORE_FILE: /etc/ecm-gateway/certs/ecm-gateway-truststore.p12
+      PORTAL_TRUST_STORE_PASSWORD: ${ECM_TLS_KEYSTORE_PASSWORD:-ecm-dev-tls-changeit}
+      QUARKUS_OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+    volumes:
+      - ${ECM_CERTS_DIR:?Run scripts/setup-dev-https.ps1 first}:/etc/ecm-gateway/certs:ro
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  sonarqube-data:
+  sonarqube-extensions:
+  sonarqube-logs:

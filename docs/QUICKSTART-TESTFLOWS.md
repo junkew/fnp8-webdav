@@ -6,32 +6,36 @@ Praktische opstart- en testgids voor ontwikkelaars, beheerders en nieuwe teamled
 
 ## 1. Eenmalige lokale voorbereiding
 
-### 1.1 IBM FileNet P8 5.7 JARs en lokale configuratie (alleen nodig voor FileNet-backend)
-Plaats jouw eigen `Jace.jar` en `p8cel10n.jar` in de lokale Maven-map (staat in `.gitignore`):
-```text
-local-repo/com/ibm/filenet/jace/5.7.0/jace-5.7.0.jar
-local-repo/com/ibm/filenet/p8cel10n/5.7.0/p8cel10n-5.7.0.jar
-```
-Kopieer `filenet.properties.example` naar `filenet.properties` en `.env.example` naar `.env` (plus optioneel `ecm-gateway-online/.env` voor Keycloak OIDC) en vul je eigen omgevingsgegevens in.
-
-### 1.2 Lokaal HTTPS dev-certificaat aanmaken en vertrouwen in Windows
-Zowel `ecm-gateway-online` (`:8443`) als `ecm-admin-portal` (`:8444`) draaien ook in `%dev` strikt over HTTPS (plain HTTP wordt geweigerd). Draai dit eenmalig (liefst in een Administrator PowerShell zodat ook de Windows `WebClient`-service het certificaat vertrouwt):
+### 1.1 Eenmalige installatie via de centrale Dev-CLI
+Gebruik de hulpscripts uit `scripts/` (zie ook [TEAM-WORKFLOW.md](TEAM-WORKFLOW.md)):
 ```powershell
-cd <pad-naar-fnp8-webdav>
-.\scripts\setup-dev-https.ps1 -TrustInWindows
+# 1. Alleen ontwikkelaars: plaats Jace.jar en p8cel10n.jar in local-repo/
+.\scripts\install-filenet-jars.ps1 -SourceDir "C:\pad\naar\CEClient\lib"
+
+# 2. Maak root .env, filenet.properties en lokale dev HTTPS-certificaten + truststore aan
+#    (draai bij voorkeur 1x in Administrator PowerShell voor Windows Explorer WebClient trust)
+.\scripts\dev.ps1 init
+
+# 3. Controleer je hele werkplek
+.\scripts\dev.ps1 doctor
 ```
 
-### 1.3 Optioneel: Grafana / Loki & Collabora Online starten
+### 1.2 Starten (Hybride of 100% Docker)
 ```powershell
-cd <pad-naar-fnp8-webdav>
-docker compose up -d
+# Standaard hybride dev-modus (Docker lgtm+collabora + host gateway :8443 & portal :8444)
+.\scripts\dev.ps1 up
+
+# Volledige Docker-modus (voor testers/demo — geen Java/Maven nodig)
+.\scripts\dev.ps1 up -Mode docker
+
+# Optionele extra Docker profiles (OpenSearch, SonarQube of lokale Postgres)
+.\scripts\dev.ps1 up -Profiles search,quality -NoLaunchApps
 ```
-- **Grafana / Loki logs:** `http://localhost:3000` (login `admin` / `admin` -> *Explore* -> *Loki* -> `{service_name="ecm-gateway"}`)
-- **Collabora Online (WOPI):** `http://localhost:9980`
+Open **`https://localhost:8444/#dev-help`** voor de interactieve **Dev Hulp & Cheatsheet** met alle URL's, 1-klik **51-tekens `ecm_dav_...` Ghost-token** en Windows WebDAV-reset commando's.
 
 ---
 
-## 2. Gateway & Admin Portal starten (2 PowerShell-vensters)
+## 2. Handmatig starten (2 PowerShell-vensters)
 
 > **Belangrijk in PowerShell:** zet **altijd dubbele aanhalingstekens** om `-D`-properties met een punt (`.`), anders splitst PowerShell ze verkeerd af.
 
@@ -80,6 +84,10 @@ In **Cyberduck** kies je protocol **`WebDAV (HTTPS)`**, Server **`localhost`**, 
 
 ### Bestaande Windows WebDAV-verbindingen echt schoon verbreken (zonder reboot)
 ```powershell
+# Snelste optie (1 commando voor net use + cmdkey + WebClient):
+.\scripts\dev.ps1 dav-reset
+
+# Of handmatig:
 # 1. Bekijk en verbreek alle gemapte en onzichtbare UNC-sessies (geen Admin nodig)
 net use
 net use * /delete /y

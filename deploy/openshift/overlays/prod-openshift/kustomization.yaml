@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - pdb.yaml
+
+configMapGenerator:
+  - name: ecm-portal-config
+    behavior: merge
+    literals:
+      - PORTAL_GATEWAY_PUBLIC_URL=https://ecm-gateway.apps.openshift.example.internal
+
+patches:
+  - path: patch-prod.yaml

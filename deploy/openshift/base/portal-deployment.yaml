@@ -1,0 +1,155 @@
+# ==============================================================================
+# ecm-admin-portal — Standalone React/Quarkus BFF Admin Portal Deployment,
+# Service, TLS reencrypt Route, PDB & NetworkPolicy (zero FileNet dependency).
+# ==============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecm-admin-portal
+  labels:
+    app.kubernetes.io/name: ecm-admin-portal
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ecm-admin-portal
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ecm-admin-portal
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ecm-admin-portal
+          image: registry.example.internal/ecm/ecm-admin-portal:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: https
+              containerPort: 8444
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          envFrom:
+            - configMapRef:
+                name: ecm-portal-config
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "768Mi"
+          startupProbe:
+            httpGet:
+              path: /q/health/started
+              port: https
+              scheme: HTTPS
+            failureThreshold: 24
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /q/health/ready
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /q/health/live
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp-spill
+              mountPath: /tmp
+            - name: tls-certs
+              mountPath: /etc/ecm-portal/tls
+              readOnly: true
+            - name: service-ca
+              mountPath: /etc/pki/ca-trust/source/anchors/service-ca.crt
+              subPath: service-ca.crt
+              readOnly: true
+      volumes:
+        - name: tmp-spill
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tls-certs
+          secret:
+            secretName: ecm-portal-serving-tls
+        - name: service-ca
+          configMap:
+            name: ecm-service-ca-bundle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ecm-admin-portal
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: ecm-portal-serving-tls
+spec:
+  selector:
+    app.kubernetes.io/name: ecm-admin-portal
+  ports:
+    - name: https
+      port: 8444
+      targetPort: https
+      protocol: TCP
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: ecm-admin-portal
+spec:
+  host: ecm-portal.apps.example.internal
+  to:
+    kind: Service
+    name: ecm-admin-portal
+  port:
+    targetPort: https
+  tls:
+    termination: reencrypt
+    insecureEdgeTerminationPolicy: Redirect
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ecm-admin-portal-netpol
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ecm-admin-portal
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              network.openshift.io/policy-group: ingress
+      ports:
+        - protocol: TCP
+          port: 8444

@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1.7
+####
+# Multi-stage build for ecm-gateway-online (Maven 3.9 + JDK 21 -> UBI10 OpenJDK 21 runtime).
+# Compatible with OpenShift restricted-v2 SCC (arbitrary UID in group 0).
+#
+# Prerequisites:
+#   Run .\scripts\install-filenet-jars.ps1 once so local-repo/ contains Jace.jar & p8cel10n.jar.
+#
+# Build from repository root:
+#   docker build -f ecm-gateway-online/src/main/docker/Dockerfile.multistage -t ecm-gateway-online:local .
+####
+FROM maven:3.9.9-eclipse-temurin-21 AS build
+
+WORKDIR /build
+
+# Copy reactor POMs, Checkstyle rules, and proprietary IBM FileNet local-repo first for layer caching
+COPY pom.xml checkstyle.xml ./
+COPY ecm-gateway-core/pom.xml ecm-gateway-core/pom.xml
+COPY ecm-gateway-online/pom.xml ecm-gateway-online/pom.xml
+COPY ecm-gateway-ingest/pom.xml ecm-gateway-ingest/pom.xml
+COPY ecm-admin-portal/pom.xml ecm-admin-portal/pom.xml
+COPY local-repo/ local-repo/
+
+# Copy sources for core and online modules
+COPY ecm-gateway-core/src ecm-gateway-core/src
+COPY ecm-gateway-online/src ecm-gateway-online/src
+
+RUN --mount=type=cache,target=/root/.m2/repository \
+    mvn -B -pl ecm-gateway-online -am package -DskipTests
+
+FROM registry.access.redhat.com/ubi10/openjdk-21-runtime:1.24
+
+ENV LANGUAGE='en_US:en'
+
+COPY --from=build --chown=185:0 --chmod=g=u /build/ecm-gateway-online/target/quarkus-app/lib/ /deployments/lib/
+COPY --from=build --chown=185:0 --chmod=g=u /build/ecm-gateway-online/target/quarkus-app/*.jar /deployments/
+COPY --from=build --chown=185:0 --chmod=g=u /build/ecm-gateway-online/target/quarkus-app/app/ /deployments/app/
+COPY --from=build --chown=185:0 --chmod=g=u /build/ecm-gateway-online/target/quarkus-app/quarkus/ /deployments/quarkus/
+
+EXPOSE 8443
+USER 185
+
+ENV JAVA_OPTS_APPEND="-Dquarkus.http.host=0.0.0.0 -Djava.util.logging.manager=org.jboss.logmanager.LogManager -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:MaxRAMPercentage=75.0"
+ENV JAVA_APP_JAR="/deployments/quarkus-run.jar"
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=5 \
+    CMD curl -kfsS https://127.0.0.1:8443/q/health/ready || exit 1
+
+ENTRYPOINT [ "/opt/jboss/container/java/run/run-java.sh" ]

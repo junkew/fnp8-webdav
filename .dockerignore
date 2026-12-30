@@ -1,5 +1,28 @@
-*
-!target/*-runner
-!target/*-runner.jar
-!target/lib/*
-!target/quarkus-app/*
+# Exclude VCS, IDE, local state, secrets, and build artifacts from Docker build context
+.git
+.gitignore
+.github
+.agents
+.settings
+.project
+.classpath
+.idea
+.vscode
+.certs
+docs
+deploy
+ide
+scripts
+dist-images
+sandbox-data
+sandbox-state
+*.md
+.env
+.env.*
+ecm-gateway-online/.env
+filenet.properties
+**/target/
+**/node_modules/
+**/dist/
+# Keep local-repo/ so multi-stage Docker build can resolve proprietary IBM FileNet JARs
+!local-repo/

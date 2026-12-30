@@ -1,0 +1,19 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ecm-gateway-online-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ecm-gateway-online
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ecm-admin-portal-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ecm-admin-portal

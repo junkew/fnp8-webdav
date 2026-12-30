@@ -22,7 +22,8 @@ import type {
   SubtreeScanResponse,
   TreeNode,
   UserFavorite,
-  UserSubscription
+  UserSubscription,
+  WebDavTokenResponse
 } from './types';
 
 class GatewayApiClient {
@@ -85,14 +86,12 @@ class GatewayApiClient {
     return this.request('/api/v1/admin/context');
   }
 
-  getWebDavToken(): Promise<{
-    ok: boolean;
-    userId: string;
-    token: string;
-    webdavUnc: string;
-    netUseCommand: string;
-  }> {
+  getWebDavToken(): Promise<WebDavTokenResponse> {
     return this.request('/api/v1/auth/webdav-token');
+  }
+
+  revokeWebDavTokens(): Promise<{ ok: boolean; userId: string; revoked: number }> {
+    return this.request('/api/v1/auth/webdav-token', { method: 'DELETE' });
   }
 
   getCapabilities(): Promise<{

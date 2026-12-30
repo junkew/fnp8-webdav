@@ -1,0 +1,61 @@
+# Single-node MicroShift overlay patches (1 replica, RWO PVC, lighter resource requests)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecm-gateway-online
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: ecm-gateway-online
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecm-admin-portal
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: ecm-admin-portal
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "192Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ecm-gateway-uploads
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: ecm-gateway-online
+spec:
+  host: ecm-gateway.apps.microshift.example.internal
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: ecm-admin-portal
+spec:
+  host: ecm-portal.apps.microshift.example.internal

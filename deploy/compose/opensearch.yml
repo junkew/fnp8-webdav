@@ -1,23 +1,27 @@
 # ==============================================================================
-# OpenSearch + OpenSearch Dashboards (HTTPS + Keycloak OIDC + IBM ISVD Groups)
-# ==============================================================================
-# 1. Run once:  .\scripts\setup-opensearch.ps1 -KeycloakIssuer "https://<keycloak>/realms/master" -ClientSecret "<secret>"
-# 2. Start:     docker compose -f docker-compose.opensearch.yml --env-file .env.opensearch up -d
-# 3. Open:      https://localhost:5601  (SSO via Keycloak + IBM ISVD groups)
-#               https://localhost:9200  (OpenSearch REST API)
+# OpenSearch + OpenSearch Dashboards (Profile: `search`)
+# Included automatically by root `docker-compose.yml` (Docker Compose `include:`).
+#
+# First-time setup:
+#   .\scripts\setup-opensearch.ps1 -TrustInWindows
+# Start:
+#   docker compose --profile search up -d
+#   (or: .\scripts\dev.ps1 up -Profiles search)
 # ==============================================================================
 
 services:
   opensearch:
     image: opensearchproject/opensearch:2.19.9
     container_name: ecm-opensearch
+    profiles:
+      - search
     environment:
       - cluster.name=ecm-opensearch-cluster
       - node.name=ecm-opensearch-node1
       - discovery.type=single-node
       - bootstrap.memory_lock=false
       - OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g
-      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD}
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD:?Run scripts/setup-opensearch.ps1 first}
       - DISABLE_INSTALL_DEMO_CONFIG=true
     ulimits:
       memlock:
@@ -31,15 +35,15 @@ services:
       - "127.0.0.1:9600:9600"
     volumes:
       - opensearch-data:/usr/share/opensearch/data
-      - ./deploy/opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro
-      - ${OPENSEARCH_CERTS_DIR}/node.pem:/usr/share/opensearch/config/node.pem:ro
+      - ../opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro
+      - ${OPENSEARCH_CERTS_DIR:?Run scripts/setup-opensearch.ps1 first}/node.pem:/usr/share/opensearch/config/node.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/node-key.pem:/usr/share/opensearch/config/node-key.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/root-ca.pem:/usr/share/opensearch/config/root-ca.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/trusted-cas.pem:/usr/share/opensearch/config/trusted-cas.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/admin.pem:/usr/share/opensearch/config/admin.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/admin-key.pem:/usr/share/opensearch/config/admin-key.pem:ro
     extra_hosts:
-      - "${KEYCLOAK_HOST}:${KEYCLOAK_HOST_IP}"
+      - "${KEYCLOAK_HOST:-keycloak.example.internal}:${KEYCLOAK_HOST_IP:-127.0.0.1}"
       - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "curl -sk --cert /usr/share/opensearch/config/admin.pem --key /usr/share/opensearch/config/admin-key.pem https://localhost:9200/_cluster/health | grep -qE 'green|yellow'"]
@@ -52,6 +56,8 @@ services:
   opensearch-security-init:
     image: opensearchproject/opensearch:2.19.9
     container_name: ecm-opensearch-security-init
+    profiles:
+      - search
     depends_on:
       opensearch:
         condition: service_healthy
@@ -63,8 +69,8 @@ services:
       - ${OPENSEARCH_CERTS_DIR}/admin-key.pem:/usr/share/opensearch/config/admin-key.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/root-ca.pem:/usr/share/opensearch/config/root-ca.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/security/config.yml:/tmp/sec/config.yml:ro
-      - ./deploy/opensearch/security/roles.yml:/tmp/sec/roles.yml:ro
-      - ./deploy/opensearch/security/roles_mapping.yml:/tmp/sec/roles_mapping.yml:ro
+      - ../opensearch/security/roles.yml:/tmp/sec/roles.yml:ro
+      - ../opensearch/security/roles_mapping.yml:/tmp/sec/roles_mapping.yml:ro
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
@@ -103,6 +109,8 @@ services:
   opensearch-dashboards:
     image: opensearchproject/opensearch-dashboards:2.19.9
     container_name: ecm-opensearch-dashboards
+    profiles:
+      - search
     depends_on:
       opensearch-security-init:
         condition: service_completed_successfully
@@ -117,9 +125,10 @@ services:
       - ${OPENSEARCH_CERTS_DIR}/root-ca.pem:/usr/share/opensearch-dashboards/config/root-ca.pem:ro
       - ${OPENSEARCH_CERTS_DIR}/trusted-cas.pem:/usr/share/opensearch-dashboards/config/trusted-cas.pem:ro
     extra_hosts:
-      - "${KEYCLOAK_HOST}:${KEYCLOAK_HOST_IP}"
+      - "${KEYCLOAK_HOST:-keycloak.example.internal}:${KEYCLOAK_HOST_IP:-127.0.0.1}"
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
 
 volumes:
   opensearch-data:
+    name: fnp8-webdav_opensearch-data
