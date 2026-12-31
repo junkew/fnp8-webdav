@@ -125,6 +125,10 @@ public record FileNetEnvironmentConfig(
         if (Files.isRegularFile(local)) {
             return local;
         }
+        Path parent = Path.of("..", "filenet.properties").toAbsolutePath().normalize();
+        if (Files.isRegularFile(parent)) {
+            return parent;
+        }
         return null;
     }
 

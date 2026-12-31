@@ -2,8 +2,11 @@ package nl.ecm.gateway.protocol.webdav;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import io.vertx.core.Context;
+import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
@@ -17,6 +20,7 @@ import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.core.service.RepositoryRegistry;
 import nl.ecm.gateway.core.service.VirtualThreadExecutor;
+import nl.ecm.gateway.core.upload.ChunkedUploadStore;
 import nl.ecm.gateway.observability.GatewayWireTapFilter;
 import nl.ecm.gateway.protocol.http.TempFileUploadStreamer;
 import nl.ecm.gateway.protocol.webdav.xml.DavErrorWriter;
@@ -116,20 +120,12 @@ public class WebDavRouterRegistrar {
         if (handler.streamsRequestBody()) {
             boolean staging = chunkedUploadHandler.isStagingPath(ctx.request().path());
             if (staging) {
-                uploadStreamer.streamToTempFile(
-                        ctx,
-                        "ecm-webdav-chunk-",
-                        chunkedUploadHandler.maxChunkBytes(),
-                        tempFile -> runOnVirtualThread(ctx, handler, null, tempFile),
-                        err -> sendError(ctx, err instanceof DavException de
-                                ? de
-                                : DavException.internalError("Failed streaming chunk upload body", err))
-                );
+                dispatchDirectChunkStaging(ctx, handler);
             } else {
                 uploadStreamer.streamToTempFile(
                         ctx,
                         "ecm-webdav-put-",
-                        tempFile -> runOnVirtualThread(ctx, handler, null, tempFile),
+                        tempFile -> runOnVirtualThread(ctx, handler, null, tempFile, null),
                         err -> sendError(ctx, err instanceof DavException de
                                 ? de
                                 : DavException.internalError("Failed streaming request body", err))
@@ -176,11 +172,100 @@ public class WebDavRouterRegistrar {
                 .resume();
     }
 
+    private void dispatchDirectChunkStaging(RoutingContext ctx, WebDavMethodHandler handler) {
+        Context reqContext = Vertx.currentContext();
+        if (!ctx.request().isEnded()) {
+            ctx.request().pause();
+        }
+        long declaredLength = parseDeclaredContentLength(ctx.request().getHeader("Content-Length"));
+        virtualThreads.execute(() -> {
+            Optional<ChunkedUploadStore.PreparedChunkPart> prepared;
+            try {
+                FilteringDavRepository repo = repositoryRegistry.active();
+                if (handler.isWriteOperation() && repo.isReadOnly()) {
+                    throw DavException.forbidden(
+                            "Write operation " + handler.method().name()
+                                    + " is blocked because backend '" + repo.backendName() + "' is read-only"
+                    );
+                }
+                DavPath path = DavPath.fromEncodedUriPath(ctx.request().path());
+                GatewayPrincipal principal = ctx.get(WebDavAuthFilter.CTX_PRINCIPAL);
+                prepared = chunkedUploadHandler.tryPrepareDirectChunkPart(path, principal, declaredLength);
+            } catch (DavException de) {
+                runOnContext(reqContext, ctx, () -> {
+                    emitSecurityAlertIfRelevant(ctx, de);
+                    sendError(ctx, de);
+                });
+                return;
+            } catch (Exception e) {
+                LOG.error("Failed preparing direct chunk staging for {}", ctx.request().uri(), e);
+                runOnContext(reqContext, ctx, () -> sendError(ctx,
+                        DavException.internalError("Failed preparing chunk upload", e)));
+                return;
+            }
+
+            runOnContext(reqContext, ctx, () -> {
+                if (prepared.isPresent()) {
+                    ChunkedUploadStore.PreparedChunkPart part = prepared.get();
+                    uploadStreamer.streamToPathWithSha256(
+                            ctx,
+                            part.partFile(),
+                            part.maxAllowedBytes(),
+                            streamed -> runOnVirtualThread(ctx, handler, null, null, streamed),
+                            err -> sendError(ctx, err instanceof DavException de
+                                    ? de
+                                    : DavException.internalError("Failed streaming chunk upload body", err))
+                    );
+                } else {
+                    uploadStreamer.streamToTempFile(
+                            ctx,
+                            "ecm-webdav-chunk-",
+                            chunkedUploadHandler.maxChunkBytes(),
+                            tempFile -> runOnVirtualThread(ctx, handler, null, tempFile, null),
+                            err -> sendError(ctx, err instanceof DavException de
+                                    ? de
+                                    : DavException.internalError("Failed streaming chunk upload body", err))
+                    );
+                }
+            });
+        }, () -> runOnContext(reqContext, ctx, () -> sendError(ctx,
+                new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly."))));
+    }
+
+    private static void runOnContext(Context reqContext, RoutingContext ctx, Runnable task) {
+        if (reqContext != null) {
+            reqContext.runOnContext(v -> task.run());
+        } else {
+            ctx.vertx().runOnContext(v -> task.run());
+        }
+    }
+
+    private static long parseDeclaredContentLength(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
+    }
+
     private void runOnVirtualThread(
             RoutingContext ctx,
             WebDavMethodHandler handler,
             Buffer bufferedBody,
             Path streamedBodyFile
+    ) {
+        runOnVirtualThread(ctx, handler, bufferedBody, streamedBodyFile, null);
+    }
+
+    private void runOnVirtualThread(
+            RoutingContext ctx,
+            WebDavMethodHandler handler,
+            Buffer bufferedBody,
+            Path streamedBodyFile,
+            TempFileUploadStreamer.StreamedFile directStagedChunk
     ) {
         virtualThreads.execute(() -> {
             try {
@@ -198,7 +283,8 @@ public class WebDavRouterRegistrar {
                 }
                 if (chunkedUploadHandler.isStagingPath(path)) {
                     DavContext davContext = new DavContext(
-                            ctx, path, principal, repo, config, wireTapFilter, bufferedBody, streamedBodyFile
+                            ctx, path, principal, repo, config, wireTapFilter,
+                            bufferedBody, streamedBodyFile, directStagedChunk
                     );
                     chunkedUploadHandler.handle(davContext);
                     return;
@@ -216,9 +302,15 @@ public class WebDavRouterRegistrar {
                 sendError(ctx, DavException.internalError("Internal gateway error", e));
             } finally {
                 TempFileUploadStreamer.deleteQuietly(streamedBodyFile);
+                if (directStagedChunk != null) {
+                    TempFileUploadStreamer.deleteQuietly(directStagedChunk.path());
+                }
             }
         }, () -> {
             TempFileUploadStreamer.deleteQuietly(streamedBodyFile);
+            if (directStagedChunk != null) {
+                TempFileUploadStreamer.deleteQuietly(directStagedChunk.path());
+            }
             sendError(ctx, new DavException(503, "Gateway busy: backend concurrency limit reached. Retry shortly."));
         });
     }

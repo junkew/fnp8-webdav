@@ -24,6 +24,21 @@ public final class ClientDetector {
         if (ua.contains("webdavfs") || ua.contains("darwin")) {
             return "macOS-Finder";
         }
+        if (ua.contains("davfs2")) {
+            return "Linux-davfs2";
+        }
+        if (ua.contains("gvfs")) {
+            return "Linux-GVFS";
+        }
+        if (ua.contains("kio") || ua.contains("dolphin")) {
+            return "Linux-KDE";
+        }
+        if (ua.contains("rclone")) {
+            return "rclone";
+        }
+        if (ua.contains("cadaver") || ua.contains("neon/")) {
+            return "Linux-cadaver";
+        }
         if (ua.contains("coolwsd") || ua.contains("collabora")) {
             return "WOPI-Collabora";
         }

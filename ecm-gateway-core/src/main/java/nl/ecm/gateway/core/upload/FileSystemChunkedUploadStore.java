@@ -217,6 +217,137 @@ public class FileSystemChunkedUploadStore implements ChunkedUploadStore {
     }
 
     @Override
+    public Optional<PreparedChunkPart> prepareDirectChunkPart(
+            String ownerUserId,
+            String transferId,
+            String chunkName,
+            long declaredContentLength
+    ) {
+        String normalizedOwner = requireOwner(ownerUserId);
+        String safeTransferId = validateTransferId(transferId);
+        String safeChunkName = validateChunkName(chunkName);
+
+        Path transferDir = resolveTransferDir(resolveUserDir(normalizedOwner), safeTransferId);
+        ChunkTransfer transfer = findTransfer(normalizedOwner, safeTransferId)
+                .orElseThrow(() -> DavException.notFound("Chunk upload transfer not found or expired: " + safeTransferId));
+
+        if (isActivelyAssembling(transferDir)) {
+            throw DavException.conflict("Transfer '" + safeTransferId + "' is currently being assembled");
+        }
+
+        Path chunksDir = transferDir.resolve(CHUNKS_DIR);
+        long existingOtherBytes = sumChunkBytesExcluding(chunksDir, safeChunkName);
+        long remainingByMaxTotal = Math.max(0L, maxTotalBytes - existingOtherBytes);
+        long effectiveMaxBytes = Math.min(maxChunkBytes, remainingByMaxTotal);
+        if (transfer.expectedTotalLength() >= 0L) {
+            long remainingByExpected = Math.max(0L, transfer.expectedTotalLength() - existingOtherBytes);
+            effectiveMaxBytes = Math.min(effectiveMaxBytes, remainingByExpected);
+        }
+
+        if (declaredContentLength >= 0L) {
+            if (declaredContentLength > maxChunkBytes) {
+                throw new DavException(413,
+                        "Chunk size (" + declaredContentLength + " bytes) exceeds maximum allowed chunk size ("
+                                + maxChunkBytes + " bytes)");
+            }
+            long projectedTotal = existingOtherBytes + declaredContentLength;
+            if (projectedTotal > maxTotalBytes) {
+                throw new DavException(413,
+                        "Total staged upload size (" + projectedTotal + " bytes) exceeds maximum allowed size ("
+                                + maxTotalBytes + " bytes)");
+            }
+            if (transfer.expectedTotalLength() >= 0L && projectedTotal > transfer.expectedTotalLength()) {
+                throw new DavException(413,
+                        "Total staged upload size (" + projectedTotal + " bytes) exceeds declared total length ("
+                                + transfer.expectedTotalLength() + " bytes)");
+            }
+        }
+
+        try {
+            Files.createDirectories(chunksDir);
+            Path partFile = chunksDir.resolve("." + safeChunkName + "." + UUID.randomUUID() + ".part").normalize();
+            if (!partFile.startsWith(chunksDir)) {
+                throw DavException.badRequest("Invalid upload chunk part path");
+            }
+            return Optional.of(new PreparedChunkPart(safeTransferId, safeChunkName, partFile, effectiveMaxBytes));
+        } catch (IOException e) {
+            throw DavException.internalError("Failed preparing direct chunk staging path", e);
+        }
+    }
+
+    @Override
+    public PutChunkResult commitDirectChunkPart(
+            String ownerUserId,
+            String transferId,
+            String chunkName,
+            Path stagedPartFile,
+            long sizeBytes,
+            String sha256Hex
+    ) {
+        String normalizedOwner = requireOwner(ownerUserId);
+        String safeTransferId = validateTransferId(transferId);
+        String safeChunkName = validateChunkName(chunkName);
+
+        Path transferDir = resolveTransferDir(resolveUserDir(normalizedOwner), safeTransferId);
+        ChunkTransfer transfer = findTransfer(normalizedOwner, safeTransferId)
+                .orElseThrow(() -> DavException.notFound("Chunk upload transfer not found or expired: " + safeTransferId));
+
+        if (isActivelyAssembling(transferDir)) {
+            deleteQuietly(stagedPartFile);
+            throw DavException.conflict("Transfer '" + safeTransferId + "' is currently being assembled");
+        }
+
+        Path chunksDir = transferDir.resolve(CHUNKS_DIR);
+        if (stagedPartFile == null || !stagedPartFile.toAbsolutePath().normalize().startsWith(chunksDir)) {
+            deleteQuietly(stagedPartFile);
+            throw DavException.badRequest("Invalid staged chunk part file");
+        }
+
+        Path targetChunk = resolveChunkFile(chunksDir, safeChunkName);
+        boolean existed = Files.isRegularFile(targetChunk);
+        long previousSize = existed ? safeFileSize(targetChunk) : 0L;
+        long actualSize = sizeBytes >= 0L ? sizeBytes : safeFileSize(stagedPartFile);
+
+        try {
+            if (actualSize > maxChunkBytes) {
+                throw new DavException(413,
+                        "Chunk size (" + actualSize + " bytes) exceeds maximum allowed chunk size ("
+                                + maxChunkBytes + " bytes)");
+            }
+            long existingOtherBytes = sumChunkBytesExcluding(chunksDir, safeChunkName);
+            long projectedTotal = existingOtherBytes + actualSize;
+            if (projectedTotal > maxTotalBytes) {
+                throw new DavException(413,
+                        "Total staged upload size (" + projectedTotal + " bytes) exceeds maximum allowed size ("
+                                + maxTotalBytes + " bytes)");
+            }
+            if (transfer.expectedTotalLength() >= 0L && projectedTotal > transfer.expectedTotalLength()) {
+                throw new DavException(413,
+                        "Total staged upload size (" + projectedTotal + " bytes) exceeds declared total length ("
+                                + transfer.expectedTotalLength() + " bytes)");
+            }
+
+            String hex = (sha256Hex != null && sha256Hex.length() == 64)
+                    ? sha256Hex.toLowerCase(Locale.ROOT)
+                    : hashFileSha256(stagedPartFile);
+            moveAtomically(stagedPartFile, targetChunk);
+            Instant now = Instant.now();
+            String etag = "\"sha256-" + hex.substring(0, 16) + "-" + actualSize + "\"";
+            refreshTransferTtlIfDue(transferDir, transfer, now);
+
+            LOG.debug("Direct-staged chunk '{}' ({}B, replaced={} prev={}B) for transfer '{}' user='{}'",
+                    safeChunkName, actualSize, existed, previousSize, safeTransferId, normalizedOwner);
+            return new PutChunkResult(new UploadedChunk(safeChunkName, actualSize, hex, etag, now), !existed);
+        } catch (DavException de) {
+            deleteQuietly(stagedPartFile);
+            throw de;
+        } catch (IOException e) {
+            deleteQuietly(stagedPartFile);
+            throw DavException.internalError("Failed committing direct-staged chunk '" + safeChunkName + "'", e);
+        }
+    }
+
+    @Override
     public PutChunkResult putChunk(
             String ownerUserId,
             String transferId,
@@ -294,25 +425,7 @@ public class FileSystemChunkedUploadStore implements ChunkedUploadStore {
 
             // Refresh sliding TTL at most once per minute to eliminate redundant disk writes and
             // avoid NTFS rename contention when clients upload multiple chunks in parallel.
-            if (transfer.lastModifiedAt() == null
-                    || transfer.lastModifiedAt().plus(META_REFRESH_MIN_INTERVAL).isBefore(now)) {
-                ChunkTransfer refreshed = new ChunkTransfer(
-                        transfer.transferId(),
-                        transfer.ownerUserId(),
-                        transfer.expectedTotalLength(),
-                        transfer.expectedChecksum(),
-                        transfer.contentType(),
-                        transfer.createdAt(),
-                        now,
-                        now.plus(transferTtl)
-                );
-                try {
-                    writeMetadata(transferDir, refreshed);
-                } catch (IOException refreshErr) {
-                    LOG.debug("Skipped concurrent sliding-TTL metadata refresh for '{}': {}",
-                            safeTransferId, refreshErr.getMessage());
-                }
-            }
+            refreshTransferTtlIfDue(transferDir, transfer, now);
 
             LOG.debug("Staged chunk '{}' ({}B, replaced={} prev={}B) for transfer '{}' user='{}'",
                     safeChunkName, copied, existed, previousSize, safeTransferId, normalizedOwner);
@@ -842,6 +955,45 @@ public class FileSystemChunkedUploadStore implements ChunkedUploadStore {
         } catch (AtomicMoveNotSupportedException e) {
             Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    private void refreshTransferTtlIfDue(Path transferDir, ChunkTransfer transfer, Instant now) {
+        if (transfer.lastModifiedAt() != null
+                && !transfer.lastModifiedAt().plus(META_REFRESH_MIN_INTERVAL).isBefore(now)) {
+            return;
+        }
+        ChunkTransfer refreshed = new ChunkTransfer(
+                transfer.transferId(),
+                transfer.ownerUserId(),
+                transfer.expectedTotalLength(),
+                transfer.expectedChecksum(),
+                transfer.contentType(),
+                transfer.createdAt(),
+                now,
+                now.plus(transferTtl)
+        );
+        try {
+            writeMetadata(transferDir, refreshed);
+        } catch (IOException refreshErr) {
+            LOG.debug("Skipped concurrent sliding-TTL metadata refresh for '{}': {}",
+                    transfer.transferId(), refreshErr.getMessage());
+        }
+    }
+
+    private static String hashFileSha256(Path file) throws IOException {
+        MessageDigest sha256 = newDigest("SHA-256");
+        if (file != null && Files.isRegularFile(file)) {
+            try (InputStream in = Files.newInputStream(file)) {
+                byte[] buf = new byte[STREAM_BUFFER_BYTES];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n > 0) {
+                        sha256.update(buf, 0, n);
+                    }
+                }
+            }
+        }
+        return HexFormat.of().formatHex(sha256.digest());
     }
 
     private static MessageDigest newDigest(String algorithm) {

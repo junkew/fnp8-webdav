@@ -19,6 +19,7 @@ import jakarta.inject.Inject;
 import nl.ecm.gateway.core.config.WopiConfig;
 import nl.ecm.gateway.core.domain.DavPath;
 import nl.ecm.gateway.core.domain.GatewayPrincipal;
+import nl.ecm.gateway.security.oidc.KeycloakOidcClient;
 import nl.ecm.gateway.security.oidc.OidcSessionStore;
 
 /**
@@ -26,8 +27,9 @@ import nl.ecm.gateway.security.oidc.OidcSessionStore;
  * to {@code (principal, fileId, canWrite, expiry, optional oidcSessionId)}.
  *
  * <p>When bound to an {@link OidcSessionStore} session ({@code sid} claim), verification
- * re-hydrates the user's live OIDC {@code bearerToken} for passwordless IBM FileNet P8
- * {@code OpenTokenCredentials} propagation AND immediately revokes the WOPI token upon logout.
+ * re-hydrates (and transparently refreshes via {@link KeycloakOidcClient}) the user's live OIDC
+ * {@code bearerToken} for passwordless IBM FileNet P8 {@code OpenTokenCredentials} propagation
+ * AND immediately revokes the WOPI token upon logout.
  */
 @ApplicationScoped
 public class WopiTokenService {
@@ -36,11 +38,21 @@ public class WopiTokenService {
 
     private final WopiConfig config;
     private final OidcSessionStore oidcSessionStore;
+    private final KeycloakOidcClient oidcClient;
+
+    public WopiTokenService(WopiConfig config, OidcSessionStore oidcSessionStore) {
+        this(config, oidcSessionStore, null);
+    }
 
     @Inject
-    public WopiTokenService(WopiConfig config, OidcSessionStore oidcSessionStore) {
+    public WopiTokenService(
+            WopiConfig config,
+            OidcSessionStore oidcSessionStore,
+            KeycloakOidcClient oidcClient
+    ) {
         this.config = config;
         this.oidcSessionStore = oidcSessionStore;
+        this.oidcClient = oidcClient;
     }
 
     public IssuedToken issue(GatewayPrincipal principal, boolean canWrite, DavPath documentPath) {
@@ -113,9 +125,11 @@ public class WopiTokenService {
 
             boolean canWrite = Boolean.TRUE.equals(obj.getBoolean("w", false));
             String sid = obj.getString("sid");
-            if (sid != null && !sid.isBlank() && oidcSessionStore != null) {
-                // Re-hydrate live OIDC session (revokes WOPI token immediately on logout + restores bearerToken for FileNet CPE!)
-                Optional<OidcSessionStore.OidcSession> activeSession = oidcSessionStore.find(sid);
+            if (sid != null && !sid.isBlank() && (oidcClient != null || oidcSessionStore != null)) {
+                // Re-hydrate live OIDC session (transparently refreshing short-lived access_token + revoking on logout)
+                Optional<OidcSessionStore.OidcSession> activeSession = oidcClient != null
+                        ? oidcClient.findSession(sid)
+                        : oidcSessionStore.find(sid);
                 if (activeSession.isEmpty()) {
                     return Optional.empty();
                 }

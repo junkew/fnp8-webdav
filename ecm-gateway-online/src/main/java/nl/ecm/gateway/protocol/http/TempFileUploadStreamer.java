@@ -3,6 +3,9 @@ package nl.ecm.gateway.protocol.http;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -26,8 +29,39 @@ public class TempFileUploadStreamer {
 
     private static final long MAX_UPLOAD_BYTES = 500L * 1024L * 1024L;
 
+    public record StreamedFile(Path path, long bytesWritten, String sha256Hex) {
+    }
+
     @Inject
     Vertx vertx;
+
+    public void streamToPathWithSha256(
+            RoutingContext ctx,
+            Path targetFile,
+            long maxUploadBytes,
+            Consumer<StreamedFile> onReady,
+            Consumer<Throwable> onError
+    ) {
+        long effectiveLimit = maxUploadBytes >= 0L ? maxUploadBytes : MAX_UPLOAD_BYTES;
+        if (!ctx.request().isEnded()) {
+            ctx.request().pause();
+        }
+        long declaredLength = parseContentLength(ctx.request().getHeader("Content-Length"));
+        if (declaredLength > effectiveLimit) {
+            onError.accept(new DavException(413, "Upload exceeds maximum size of " + effectiveLimit + " bytes"));
+            return;
+        }
+
+        String targetPathStr = targetFile.toAbsolutePath().normalize().toString();
+        OpenOptions opts = new OpenOptions().setWrite(true).setCreate(true).setTruncateExisting(true);
+        vertx.fileSystem().open(targetPathStr, opts)
+                .onSuccess(asyncFile -> pipeWithLimitAndDigest(ctx, targetFile, asyncFile, effectiveLimit, onReady, onError))
+                .onFailure(err -> {
+                    vertx.fileSystem().delete(targetPathStr);
+                    ctx.request().resume();
+                    onError.accept(err);
+                });
+    }
 
     public void streamToTempFile(
             RoutingContext ctx,
@@ -148,6 +182,96 @@ public class TempFileUploadStreamer {
                     }
                 })
                 .resume();
+    }
+
+    private void pipeWithLimitAndDigest(
+            RoutingContext ctx,
+            Path targetFile,
+            AsyncFile asyncFile,
+            long maxUploadBytes,
+            Consumer<StreamedFile> onReady,
+            Consumer<Throwable> onError
+    ) {
+        MessageDigest sha256 = newSha256();
+        if (ctx.request().isEnded()) {
+            asyncFile.close()
+                    .onSuccess(v -> onReady.accept(
+                            new StreamedFile(targetFile, 0L, HexFormat.of().formatHex(sha256.digest()))))
+                    .onFailure(err -> {
+                        vertx.fileSystem().delete(targetFile.toString());
+                        onError.accept(err);
+                    });
+            return;
+        }
+        AtomicLong totalBytes = new AtomicLong(0L);
+        AtomicBoolean finished = new AtomicBoolean(false);
+
+        asyncFile.setWriteQueueMaxSize(512 * 1024);
+        asyncFile.exceptionHandler(err -> {
+            if (finished.compareAndSet(false, true)) {
+                ctx.request().pause();
+                asyncFile.close().onComplete(v -> vertx.fileSystem().delete(targetFile.toString()));
+                onError.accept(err);
+            }
+        });
+        asyncFile.drainHandler(v -> {
+            if (!finished.get()) {
+                ctx.request().resume();
+            }
+        });
+
+        ctx.request()
+                .exceptionHandler(err -> {
+                    if (finished.compareAndSet(false, true)) {
+                        asyncFile.close().onComplete(v -> vertx.fileSystem().delete(targetFile.toString()));
+                        onError.accept(err);
+                    }
+                })
+                .handler(chunk -> {
+                    if (finished.get()) {
+                        return;
+                    }
+                    int len = chunk.length();
+                    if (totalBytes.addAndGet(len) > maxUploadBytes) {
+                        if (finished.compareAndSet(false, true)) {
+                            ctx.request().pause();
+                            asyncFile.close().onComplete(v -> vertx.fileSystem().delete(targetFile.toString()));
+                            onError.accept(new DavException(413, "Upload exceeds maximum size of " + maxUploadBytes + " bytes"));
+                        }
+                        return;
+                    }
+                    if (len > 0) {
+                        sha256.update(chunk.getBytes());
+                    }
+                    asyncFile.write(chunk);
+                    if (asyncFile.writeQueueFull()) {
+                        ctx.request().pause();
+                        if (!asyncFile.writeQueueFull() && !finished.get()) {
+                            ctx.request().resume();
+                        }
+                    }
+                })
+                .endHandler(v -> {
+                    if (finished.compareAndSet(false, true)) {
+                        String hex = HexFormat.of().formatHex(sha256.digest());
+                        long written = totalBytes.get();
+                        asyncFile.flush().compose(f -> asyncFile.close())
+                                .onSuccess(closed -> onReady.accept(new StreamedFile(targetFile, written, hex)))
+                                .onFailure(err -> {
+                                    vertx.fileSystem().delete(targetFile.toString());
+                                    onError.accept(err);
+                                });
+                    }
+                })
+                .resume();
+    }
+
+    private static MessageDigest newSha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     private static long parseContentLength(String raw) {

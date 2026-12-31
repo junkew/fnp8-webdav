@@ -69,6 +69,9 @@ public class WebDavTokenStore {
     public record IssuedWebDavToken(String rawToken, String userId, Instant expiresAt) {
     }
 
+    public record ResolvedWebDavToken(GatewayPrincipal principal, String sessionId) {
+    }
+
     private record StoredToken(
             String tokenHash,
             String sessionId,
@@ -141,6 +144,15 @@ public class WebDavTokenStore {
      * the username matches the token owner.
      */
     public Optional<GatewayPrincipal> resolve(String expectedUserId, String rawToken) {
+        return resolveWithSession(expectedUserId, rawToken).map(ResolvedWebDavToken::principal);
+    }
+
+    /**
+     * Resolves an opaque {@code ecm_dav_...} token back to its {@link GatewayPrincipal} and
+     * optional backing OIDC {@code sessionId} (allowing callers to re-hydrate silently refreshed
+     * OIDC access tokens for long-running WebDAV mounts).
+     */
+    public Optional<ResolvedWebDavToken> resolveWithSession(String expectedUserId, String rawToken) {
         if (!looksLikeWebDavToken(rawToken)) {
             return Optional.empty();
         }
@@ -162,7 +174,7 @@ public class WebDavTokenStore {
                     expectedUserId, record.principal().userId());
             return Optional.empty();
         }
-        return Optional.of(record.principal());
+        return Optional.of(new ResolvedWebDavToken(record.principal(), record.sessionId()));
     }
 
     public int revokeBySessionId(String sessionId) {

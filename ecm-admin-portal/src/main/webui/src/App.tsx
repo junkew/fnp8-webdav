@@ -113,32 +113,60 @@ export function App() {
   async function refreshAll(pathToLoad = selectedPath, rootForTree = subtreeRoot) {
     try {
       setError(null);
-      const [infoRes, adminCtxRes, capRes, rolesRes, treeRes, favRes, subRes, grpRes, scopesRes] =
-        await Promise.all([
-          api.getInfo(),
-          api.getAdminContext(),
-          api.getCapabilities(),
-          api.getRoles(),
-          api.getTree(rootForTree || '/', 2),
-          api.getFavorites(),
-          api.getSubscriptions(),
-          api.getDirectoryGroups({ rootPath: rootForTree || '/', limit: 50 }),
-          api.getScopes()
-        ]);
-      setInfo(infoRes);
-      setAdminContext(adminCtxRes);
-      setCapabilityGroups(capRes.groups);
-      setFileNetBits(capRes.fileNetBits || []);
-      setRoles(rolesRes.roles);
-      setTree(treeRes);
-      setFavorites(favRes.favorites);
-      setSubscriptions(subRes.subscriptions);
-      setDirectoryGroupsRes(grpRes);
-      setScopes(scopesRes.scopes);
-      if (!editingRole && rolesRes.roles.length > 0) {
-        setEditingRole(rolesRes.roles[0]);
+      const [
+        infoRes,
+        adminCtxRes,
+        capRes,
+        rolesRes,
+        treeRes,
+        favRes,
+        subRes,
+        grpRes,
+        scopesRes
+      ] = await Promise.allSettled([
+        api.getInfo(),
+        api.getAdminContext(),
+        api.getCapabilities(),
+        api.getRoles(),
+        api.getTree(rootForTree || '/', 2),
+        api.getFavorites(),
+        api.getSubscriptions(),
+        api.getDirectoryGroups({ rootPath: rootForTree || '/', limit: 50 }),
+        api.getScopes()
+      ]);
+
+      if (infoRes.status === 'fulfilled') {
+        setInfo(infoRes.value);
+      } else {
+        throw infoRes.reason;
       }
-      await loadAcl(pathToLoad);
+      if (adminCtxRes.status === 'fulfilled') setAdminContext(adminCtxRes.value);
+      if (capRes.status === 'fulfilled') {
+        setCapabilityGroups(capRes.value.groups);
+        setFileNetBits(capRes.value.fileNetBits || []);
+      }
+      if (rolesRes.status === 'fulfilled') {
+        setRoles(rolesRes.value.roles);
+        if (!editingRole && rolesRes.value.roles.length > 0) {
+          setEditingRole(rolesRes.value.roles[0]);
+        }
+      }
+      if (treeRes.status === 'fulfilled') setTree(treeRes.value);
+      if (favRes.status === 'fulfilled') setFavorites(favRes.value.favorites);
+      if (subRes.status === 'fulfilled') setSubscriptions(subRes.value.subscriptions);
+      if (grpRes.status === 'fulfilled') {
+        setDirectoryGroupsRes(grpRes.value);
+      } else {
+        setDirectoryGroupsRes(null);
+      }
+      if (scopesRes.status === 'fulfilled') {
+        setScopes(scopesRes.value.scopes);
+      } else {
+        setScopes([]);
+      }
+      if (adminCtxRes.status === 'fulfilled' && (adminCtxRes.value.isCentralAdmin || adminCtxRes.value.isDelegatedAdmin)) {
+        await loadAcl(pathToLoad);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }

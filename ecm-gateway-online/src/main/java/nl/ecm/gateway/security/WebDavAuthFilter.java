@@ -169,7 +169,7 @@ public class WebDavAuthFilter {
         Context reqContext = Vertx.currentContext();
         ctx.request().pause();
         virtualThreads.execute(() -> {
-            Optional<GatewayPrincipal> resolved = webDavTokenStore.resolve(expectedUserId, rawToken);
+            Optional<GatewayPrincipal> resolved = resolveOpaqueWebDavPrincipal(expectedUserId, rawToken);
             runOnRequestContext(reqContext, ctx, () -> {
                 if (resolved.isPresent()) {
                     attachAndContinue(ctx, resolved.get());
@@ -184,14 +184,43 @@ public class WebDavAuthFilter {
         }, () -> runOnRequestContext(reqContext, ctx, () -> sendBusy(ctx)));
     }
 
+    private Optional<GatewayPrincipal> resolveOpaqueWebDavPrincipal(String expectedUserId, String rawToken) {
+        Optional<WebDavTokenStore.ResolvedWebDavToken> resolved =
+                webDavTokenStore.resolveWithSession(expectedUserId, rawToken);
+        if (resolved.isEmpty()) {
+            return Optional.empty();
+        }
+        WebDavTokenStore.ResolvedWebDavToken token = resolved.get();
+        if (token.sessionId() != null && !token.sessionId().isBlank()) {
+            Optional<OidcSessionStore.OidcSession> liveSession = oidcClient.findSession(token.sessionId());
+            if (liveSession.isPresent()) {
+                return Optional.of(liveSession.get().principal());
+            }
+            // If FileNet OIDC token propagation is active, we require a live/refreshed OIDC access_token
+            if (config.filenet() != null && config.filenet().propagateOidcToken()
+                    && "filenet".equalsIgnoreCase(config.backend())) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(token.principal());
+    }
+
     private void sendOidcTokenChallenge(RoutingContext ctx, String body) {
         var resp = ctx.response().setStatusCode(401);
         String ua = ctx.request().getHeader("User-Agent");
-        boolean windowsMiniRedir = ua != null && ua.contains("Microsoft-WebDAV-MiniRedir");
-        if (windowsMiniRedir) {
-            // Windows WebClient (MRxDAV / net use) refuses to submit Basic credentials if a 401
-            // includes X-FORMS_BASED_AUTH_REQUIRED: t or advertises Bearer before Basic.
-            // Sending a clean Basic challenge makes Windows submit user:ecm_dav_... immediately.
+        String uaLower = ua == null ? "" : ua.toLowerCase(Locale.ROOT);
+        boolean basicFirstMountClient = uaLower.contains("microsoft-webdav-miniredir")
+                || uaLower.contains("davfs2")
+                || uaLower.contains("neon/")
+                || uaLower.contains("cadaver")
+                || uaLower.contains("gvfs/")
+                || uaLower.contains("kio")
+                || uaLower.contains("dolphin");
+        if (basicFirstMountClient) {
+            // Windows WebClient (MRxDAV / net use) and Linux libneon/gvfs/kio mount clients
+            // (davfs2, cadaver, GNOME Files, KDE Dolphin) fail or stall on 401 challenges that
+            // advertise Bearer before Basic. Sending a clean Basic challenge lets them submit
+            // user:ecm_dav_... immediately.
             resp.putHeader("WWW-Authenticate", "Basic realm=\"" + config.webdav().basicRealm() + "\"")
                     .putHeader("MS-Author-Via", "DAV");
         } else {

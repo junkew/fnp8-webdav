@@ -162,6 +162,32 @@ public class WebDavChunkedUploadHandler {
         return val.equals(prefix) || val.startsWith(prefix + "/");
     }
 
+    public java.util.Optional<ChunkedUploadStore.PreparedChunkPart> tryPrepareDirectChunkPart(
+            DavPath path,
+            GatewayPrincipal principal,
+            long declaredContentLength
+    ) {
+        if (!isStagingPath(path) || principal == null || principal.userId() == null || principal.userId().isBlank()) {
+            return java.util.Optional.empty();
+        }
+        ParsedStagingPath parsed;
+        try {
+            parsed = parsePath(path);
+        } catch (DavException ignored) {
+            return java.util.Optional.empty();
+        }
+        if (parsed.level() != Level.CHUNK) {
+            return java.util.Optional.empty();
+        }
+        assertOwnerMatches(parsed.userId(), principal);
+        return store.prepareDirectChunkPart(
+                principal.userId(),
+                parsed.transferId(),
+                parsed.chunkName(),
+                declaredContentLength
+        );
+    }
+
     public void handle(DavContext ctx) throws IOException {
         ParsedStagingPath parsed = parsePath(ctx.path());
         String method = ctx.method().toUpperCase(Locale.ROOT);
@@ -236,12 +262,21 @@ public class WebDavChunkedUploadHandler {
                     "PUT is only supported at " + normalizedStagingPrefix() + "/{user}/{transfer-id}/{chunk-name}");
         }
 
-        ChunkedUploadStore.PutChunkResult result = store.putChunk(
-                ctx.principal().userId(),
-                parsed.transferId(),
-                parsed.chunkName(),
-                ctx.streamedBodyFile().orElse(null)
-        );
+        ChunkedUploadStore.PutChunkResult result = ctx.directStagedChunk()
+                .map(direct -> store.commitDirectChunkPart(
+                        ctx.principal().userId(),
+                        parsed.transferId(),
+                        parsed.chunkName(),
+                        direct.path(),
+                        direct.bytesWritten(),
+                        direct.sha256Hex()
+                ))
+                .orElseGet(() -> store.putChunk(
+                        ctx.principal().userId(),
+                        parsed.transferId(),
+                        parsed.chunkName(),
+                        ctx.streamedBodyFile().orElse(null)
+                ));
         UploadedChunk chunk = result.chunk();
         var res = ctx.response()
                 .setStatusCode(result.created() ? 201 : 204)

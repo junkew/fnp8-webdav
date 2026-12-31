@@ -6,8 +6,12 @@ import nl.ecm.gateway.core.domain.GatewayPrincipal;
 import nl.ecm.gateway.core.port.NodeVisibilityPolicy;
 
 /**
- * Hides noisy OS metadata junk files ({@code .DS_Store}, {@code ._*}, {@code Thumbs.db}, {@code desktop.ini})
- * across all ECM backends and marks them as silent no-ops for {@code PUT}/{@code DELETE}.
+ * Hides noisy OS metadata junk files ({@code .DS_Store}, {@code ._*}, {@code Thumbs.db},
+ * {@code desktop.ini}, KDE {@code .directory}) across all ECM backends and marks them as silent
+ * no-ops for {@code PUT}/{@code DELETE}.
+ *
+ * <p>Intentionally does NOT absorb Linux atomic-save temp files such as GNOME
+ * {@code .goutputstream-*} so GTK/Nautilus save-then-{@code MOVE} workflows never lose data.
  */
 public class OsJunkVisibilityPolicy implements NodeVisibilityPolicy {
 
@@ -31,6 +35,7 @@ public class OsJunkVisibilityPolicy implements NodeVisibilityPolicy {
         return ".DS_Store".equals(name)
                 || name.startsWith("._")
                 || "Thumbs.db".equalsIgnoreCase(name)
-                || "desktop.ini".equalsIgnoreCase(name);
+                || "desktop.ini".equalsIgnoreCase(name)
+                || ".directory".equals(name);
     }
 }

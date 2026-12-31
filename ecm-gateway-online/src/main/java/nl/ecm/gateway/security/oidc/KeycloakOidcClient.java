@@ -18,6 +18,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.annotation.PreDestroy;
@@ -32,8 +34,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Keycloak / OpenID Connect Authorization Code Flow + PKCE (RFC 7636 S256) + {@code nonce} +
- * browser-state binding client delegating cryptographic JWT verification to {@link JwksJwtVerifier}
- * and session storage to {@link OidcSessionStore}.
+ * browser-state binding + silent {@code refresh_token} renewal client delegating cryptographic JWT
+ * verification to {@link JwksJwtVerifier} and session storage to {@link OidcSessionStore}.
  */
 @ApplicationScoped
 public class KeycloakOidcClient {
@@ -41,6 +43,9 @@ public class KeycloakOidcClient {
     public static final String SESSION_COOKIE = "FNP8_WOPI_SID";
     private static final Logger LOG = LoggerFactory.getLogger(KeycloakOidcClient.class);
     private static final Duration DISCOVERY_TTL = Duration.ofMinutes(10);
+    private static final Duration REFRESH_SKEW = Duration.ofSeconds(15);
+    private static final long DEFAULT_REFRESH_FALLBACK_TTL_SECONDS = 1800L;
+    private static final long DEFAULT_MAX_SESSION_TTL_SECONDS = 28_800L;
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     @Inject
@@ -57,15 +62,30 @@ public class KeycloakOidcClient {
 
     private final ReentrantLock clientLock = new ReentrantLock();
     private final ReentrantLock discoveryLock = new ReentrantLock();
+    private final Cache<String, ReentrantLock> refreshLocks = Caffeine.newBuilder()
+            .maximumSize(4096)
+            .expireAfterAccess(Duration.ofMinutes(15))
+            .build();
     private volatile HttpClient httpClient;
     private volatile OidcDiscovery cachedDiscovery;
     private volatile Instant discoveryFetchedAt = Instant.EPOCH;
+    private volatile String testIssuerOverride;
+    private volatile String testClientIdOverride;
+    private volatile OidcDiscovery testDiscoveryOverride;
+
+    public void setOidcTestOverrides(String issuer, String clientId, OidcDiscovery discovery) {
+        if (RuntimeMode.current().isProduction()) {
+            throw new IllegalStateException("Test OIDC overrides are forbidden in production");
+        }
+        this.testIssuerOverride = issuer;
+        this.testClientIdOverride = clientId;
+        this.testDiscoveryOverride = discovery;
+    }
 
     public boolean isConfigured() {
-        return config.oidcIssuer().isPresent()
-                && !config.oidcIssuer().get().isBlank()
-                && config.oidcClientId().isPresent()
-                && !config.oidcClientId().get().isBlank();
+        String issuer = effectiveIssuer();
+        String clientId = effectiveClientId();
+        return issuer != null && !issuer.isBlank() && clientId != null && !clientId.isBlank();
     }
 
     public String createLoginRedirectUrl() {
@@ -75,7 +95,7 @@ public class KeycloakOidcClient {
     public String createLoginRedirectUrl(String browserBindingToken) {
         RedirectUrlValidator.validateOidcRedirectConfigUri(config.oidcRedirectUri(), "wopi.oidc-redirect-uri");
         OidcDiscovery disc = fetchDiscovery();
-        String issuer = config.oidcIssuer().orElseThrow();
+        String issuer = requireIssuer();
         String authEndpoint = RedirectUrlValidator.requireTrustedExternalUrl(
                 disc.authorizationEndpoint(), issuer, "OIDC authorization_endpoint"
         );
@@ -87,7 +107,7 @@ public class KeycloakOidcClient {
                 : null;
         String state = sessionStore.createState(codeVerifier, nonce, bindingHash);
         return authEndpoint
-                + "?client_id=" + enc(config.oidcClientId().orElseThrow())
+                + "?client_id=" + enc(requireClientId())
                 + "&redirect_uri=" + enc(config.oidcRedirectUri())
                 + "&response_type=code"
                 + "&scope=" + enc("openid profile email")
@@ -120,7 +140,7 @@ public class KeycloakOidcClient {
         }
 
         OidcDiscovery disc = fetchDiscovery();
-        String issuer = config.oidcIssuer().orElseThrow();
+        String issuer = requireIssuer();
         String trustedTokenEndpoint = RedirectUrlValidator.requireTrustedExternalUrl(
                 disc.tokenEndpoint(), issuer, "OIDC token_endpoint"
         );
@@ -129,7 +149,7 @@ public class KeycloakOidcClient {
         form.append("grant_type=authorization_code");
         form.append("&code=").append(enc(code));
         form.append("&redirect_uri=").append(enc(config.oidcRedirectUri()));
-        form.append("&client_id=").append(enc(config.oidcClientId().orElseThrow()));
+        form.append("&client_id=").append(enc(requireClientId()));
         if (stateEntry.codeVerifier() != null && !stateEntry.codeVerifier().isBlank()) {
             form.append("&code_verifier=").append(enc(stateEntry.codeVerifier()));
         }
@@ -154,6 +174,7 @@ public class KeycloakOidcClient {
             JsonObject tokenJson = new JsonObject(res.body());
             String accessToken = tokenJson.getString("access_token");
             String idToken = tokenJson.getString("id_token");
+            String refreshToken = nonBlankOrNull(tokenJson.getString("refresh_token"));
             long expiresIn = tokenJson.getLong("expires_in", 3600L);
 
             JsonObject accessClaims = verifyJwt(accessToken)
@@ -174,17 +195,20 @@ public class KeycloakOidcClient {
 
             GatewayPrincipal principal = buildPrincipal(accessClaims, idClaims, accessToken);
             Instant now = Instant.now();
-            Instant fromExpiresIn = now.plusSeconds(Math.max(60L, expiresIn));
-            Long jwtExpSec = accessClaims.getLong("exp");
-            Instant fromJwtExp = (jwtExpSec != null && jwtExpSec > 0) ? Instant.ofEpochSecond(jwtExpSec) : fromExpiresIn;
-            Instant expiresAt = fromJwtExp.isBefore(fromExpiresIn) ? fromJwtExp : fromExpiresIn;
+            Instant accessTokenExpiresAt = computeAccessTokenExpiry(now, expiresIn, accessClaims);
+            Instant sessionExpiresAt = computeSessionExpiry(now, accessTokenExpiresAt, refreshToken, tokenJson);
 
             OidcSessionStore.OidcSession session = sessionStore.putSession(
-                    principal, accessToken, idToken, expiresAt, accessClaims
+                    principal, accessToken, idToken, refreshToken, accessTokenExpiresAt, sessionExpiresAt, accessClaims
             );
 
-            LOG.info("OIDC login succeeded: user={} roles={} groups={}",
-                    principal.userId(), principal.roles(), principal.groups());
+            LOG.info("OIDC login succeeded: user={} roles={} groups={} accessTtl={}s sessionTtl={}s refreshEnabled={}",
+                    principal.userId(),
+                    principal.roles(),
+                    principal.groups(),
+                    Math.max(0L, Duration.between(now, accessTokenExpiresAt).toSeconds()),
+                    Math.max(0L, Duration.between(now, sessionExpiresAt).toSeconds()),
+                    refreshToken != null);
             return session;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -196,12 +220,202 @@ public class KeycloakOidcClient {
         }
     }
 
+    /**
+     * Looks up an active OIDC browser session and transparently renews its short-lived
+     * {@code access_token} via {@code grant_type=refresh_token} (single-flight per session)
+     * before or immediately after the access token expires.
+     */
     public Optional<OidcSessionStore.OidcSession> findSession(String sessionId) {
-        return sessionStore.find(sessionId);
+        Optional<OidcSessionStore.OidcSession> found = sessionStore.find(sessionId);
+        if (found.isEmpty()) {
+            return Optional.empty();
+        }
+        OidcSessionStore.OidcSession session = found.get();
+        Instant now = Instant.now();
+        if (!session.isAccessTokenExpiringSoon(now, REFRESH_SKEW)) {
+            return found;
+        }
+        if (session.refreshToken() == null || session.refreshToken().isBlank() || !isConfigured()) {
+            if (session.accessTokenExpiresAt() != null && !session.accessTokenExpiresAt().isAfter(now)) {
+                sessionStore.remove(sessionId);
+                return Optional.empty();
+            }
+            return found;
+        }
+        return refreshSessionSingleFlight(sessionId);
+    }
+
+    private Optional<OidcSessionStore.OidcSession> refreshSessionSingleFlight(String sessionId) {
+        ReentrantLock lock = refreshLocks.get(sessionId, k -> new ReentrantLock());
+        lock.lock();
+        try {
+            // Re-read after acquiring lock (another thread or OpenShift pod may have already refreshed it)
+            Optional<OidcSessionStore.OidcSession> latestOpt = sessionStore.find(sessionId);
+            if (latestOpt.isEmpty()) {
+                return Optional.empty();
+            }
+            OidcSessionStore.OidcSession latest = latestOpt.get();
+            Instant now = Instant.now();
+            if (!latest.isAccessTokenExpiringSoon(now, REFRESH_SKEW)) {
+                return latestOpt;
+            }
+            if (latest.refreshToken() == null || latest.refreshToken().isBlank()) {
+                if (latest.accessTokenExpiresAt() != null && !latest.accessTokenExpiresAt().isAfter(now)) {
+                    sessionStore.remove(sessionId);
+                    return Optional.empty();
+                }
+                return latestOpt;
+            }
+            return performRefreshTokenExchange(latest);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private Optional<OidcSessionStore.OidcSession> performRefreshTokenExchange(OidcSessionStore.OidcSession session) {
+        try {
+            OidcDiscovery disc = fetchDiscovery();
+            String issuer = requireIssuer();
+            String trustedTokenEndpoint = RedirectUrlValidator.requireTrustedExternalUrl(
+                    disc.tokenEndpoint(), issuer, "OIDC token_endpoint"
+            );
+
+            StringBuilder form = new StringBuilder();
+            form.append("grant_type=refresh_token");
+            form.append("&refresh_token=").append(enc(session.refreshToken()));
+            form.append("&client_id=").append(enc(requireClientId()));
+            if (config.oidcClientSecret().isPresent() && !config.oidcClientSecret().get().isBlank()) {
+                form.append("&client_secret=").append(enc(config.oidcClientSecret().get()));
+            }
+
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(trustedTokenEndpoint))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .POST(HttpRequest.BodyPublishers.ofString(form.toString(), StandardCharsets.UTF_8))
+                    .build();
+
+            HttpResponse<String> res = httpClient().send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (res.statusCode() == 400 || res.statusCode() == 401) {
+                LOG.info("OIDC refresh_token rejected by IdP (HTTP {}) for user={}; terminating session",
+                        res.statusCode(), session.principal().userId());
+                sessionStore.remove(session.sessionId());
+                refreshLocks.invalidate(session.sessionId());
+                return Optional.empty();
+            }
+            if (res.statusCode() < 200 || res.statusCode() >= 300) {
+                LOG.warn("OIDC refresh_token exchange returned transient HTTP {} for user={}",
+                        res.statusCode(), session.principal().userId());
+                return fallbackIfAccessStillValid(session);
+            }
+
+            JsonObject tokenJson = new JsonObject(res.body());
+            String newAccessToken = nonBlankOrNull(tokenJson.getString("access_token"));
+            if (newAccessToken == null) {
+                LOG.warn("OIDC refresh response omitted access_token for user={}", session.principal().userId());
+                return fallbackIfAccessStillValid(session);
+            }
+            String newIdToken = nonBlankOrNull(tokenJson.getString("id_token"));
+            String effectiveIdToken = newIdToken != null ? newIdToken : session.idToken();
+            String rotatedRefreshToken = nonBlankOrNull(tokenJson.getString("refresh_token"));
+            String effectiveRefreshToken = rotatedRefreshToken != null ? rotatedRefreshToken : session.refreshToken();
+            long expiresIn = tokenJson.getLong("expires_in", 3600L);
+
+            Optional<JsonObject> verifiedAccess = verifyJwt(newAccessToken);
+            if (verifiedAccess.isEmpty()) {
+                LOG.warn("Refreshed OIDC access_token failed JWKS verification for user={}", session.principal().userId());
+                sessionStore.remove(session.sessionId());
+                refreshLocks.invalidate(session.sessionId());
+                return Optional.empty();
+            }
+            JsonObject idClaims = new JsonObject();
+            if (newIdToken != null) {
+                Optional<JsonObject> verifiedId = verifyJwt(newIdToken);
+                if (verifiedId.isEmpty()) {
+                    LOG.warn("Refreshed OIDC id_token failed JWKS verification for user={}", session.principal().userId());
+                    sessionStore.remove(session.sessionId());
+                    refreshLocks.invalidate(session.sessionId());
+                    return Optional.empty();
+                }
+                idClaims = verifiedId.get();
+            }
+
+            GatewayPrincipal refreshedPrincipal = buildPrincipal(verifiedAccess.get(), idClaims, newAccessToken);
+            Instant now = Instant.now();
+            Instant newAccessExp = computeAccessTokenExpiry(now, expiresIn, verifiedAccess.get());
+            Instant newSessionExp = computeSessionExpiry(now, newAccessExp, effectiveRefreshToken, tokenJson);
+
+            OidcSessionStore.OidcSession updated = sessionStore.updateSession(
+                    session.sessionId(),
+                    refreshedPrincipal,
+                    newAccessToken,
+                    effectiveIdToken,
+                    effectiveRefreshToken,
+                    newAccessExp,
+                    newSessionExp,
+                    verifiedAccess.get()
+            );
+            LOG.info("Silently refreshed OIDC access_token for user={} (accessTtl={}s, sessionTtl={}s, rotatedRefresh={})",
+                    refreshedPrincipal.userId(),
+                    Math.max(0L, Duration.between(now, newAccessExp).toSeconds()),
+                    Math.max(0L, Duration.between(now, newSessionExp).toSeconds()),
+                    rotatedRefreshToken != null);
+            return Optional.of(updated);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return fallbackIfAccessStillValid(session);
+        } catch (Exception e) {
+            LOG.warn("OIDC refresh_token exchange error for user={}: {}",
+                    session.principal().userId(), e.getMessage());
+            return fallbackIfAccessStillValid(session);
+        }
+    }
+
+    private Optional<OidcSessionStore.OidcSession> fallbackIfAccessStillValid(OidcSessionStore.OidcSession session) {
+        if (session.accessTokenExpiresAt() != null && session.accessTokenExpiresAt().isAfter(Instant.now())) {
+            return Optional.of(session);
+        }
+        return Optional.empty();
+    }
+
+    private Instant computeAccessTokenExpiry(Instant now, long expiresIn, JsonObject accessClaims) {
+        Instant fromExpiresIn = now.plusSeconds(Math.max(5L, expiresIn));
+        Long jwtExpSec = accessClaims.getLong("exp");
+        Instant fromJwtExp = (jwtExpSec != null && jwtExpSec > 0) ? Instant.ofEpochSecond(jwtExpSec) : fromExpiresIn;
+        return fromJwtExp.isBefore(fromExpiresIn) ? fromJwtExp : fromExpiresIn;
+    }
+
+    private Instant computeSessionExpiry(
+            Instant now,
+            Instant accessTokenExpiresAt,
+            String refreshToken,
+            JsonObject tokenJson
+    ) {
+        if (refreshToken == null || refreshToken.isBlank()) {
+            return accessTokenExpiresAt;
+        }
+        long maxSessionSec = (config != null && config.oidcSessionMaxTtlSeconds() > 0L)
+                ? config.oidcSessionMaxTtlSeconds()
+                : DEFAULT_MAX_SESSION_TTL_SECONDS;
+        Long refreshExpiresIn = tokenJson.getLong("refresh_expires_in");
+        long effectiveRefreshSec;
+        if (refreshExpiresIn == null) {
+            effectiveRefreshSec = Math.min(DEFAULT_REFRESH_FALLBACK_TTL_SECONDS, maxSessionSec);
+        } else if (refreshExpiresIn <= 0L) {
+            // Keycloak uses refresh_expires_in=0 for non-expiring offline refresh tokens
+            effectiveRefreshSec = maxSessionSec;
+        } else {
+            effectiveRefreshSec = Math.min(refreshExpiresIn, maxSessionSec);
+        }
+        Instant candidate = now.plusSeconds(Math.max(60L, effectiveRefreshSec));
+        return candidate.isBefore(accessTokenExpiresAt) ? accessTokenExpiresAt : candidate;
     }
 
     public String logout(String sessionId) {
         OidcSessionStore.OidcSession removed = sessionStore.remove(sessionId);
+        if (sessionId != null && !sessionId.isBlank()) {
+            refreshLocks.invalidate(sessionId);
+        }
         webDavTokenStore.revokeBySessionId(sessionId);
         String postLogout = RedirectUrlValidator.requireSafeRedirect(
                 config.oidcPostLogoutRedirectUri(),
@@ -216,12 +430,12 @@ public class KeycloakOidcClient {
             if (disc.endSessionEndpoint() != null && !disc.endSessionEndpoint().isBlank()) {
                 String safeEndSession = RedirectUrlValidator.requireTrustedExternalUrl(
                         disc.endSessionEndpoint(),
-                        config.oidcIssuer().orElse(""),
+                        requireIssuer(),
                         "OIDC end_session_endpoint"
                 );
                 StringBuilder url = new StringBuilder(safeEndSession);
                 url.append("?post_logout_redirect_uri=").append(enc(postLogout));
-                url.append("&client_id=").append(enc(config.oidcClientId().orElse("")));
+                url.append("&client_id=").append(enc(requireClientId()));
                 if (removed != null && removed.idToken() != null && !removed.idToken().isBlank()) {
                     url.append("&id_token_hint=").append(enc(removed.idToken()));
                 }
@@ -238,8 +452,8 @@ public class KeycloakOidcClient {
     }
 
     public Optional<JsonObject> verifyJwt(String jwt) {
-        String expectedIssuer = config.oidcIssuer().orElse(null);
-        String expectedAudience = config.oidcClientId().filter(s -> !s.isBlank()).orElse(null);
+        String expectedIssuer = effectiveIssuer();
+        String expectedAudience = effectiveClientId();
         return jwtVerifier.verify(
                 jwt,
                 expectedIssuer,
@@ -247,7 +461,7 @@ public class KeycloakOidcClient {
                 isConfigured() ? () -> {
                     OidcDiscovery disc = fetchDiscovery();
                     return RedirectUrlValidator.requireTrustedExternalUrl(
-                            disc.jwksUri(), config.oidcIssuer().orElse(""), "OIDC jwks_uri"
+                            disc.jwksUri(), requireIssuer(), "OIDC jwks_uri"
                     );
                 } : null,
                 httpClient()
@@ -315,6 +529,10 @@ public class KeycloakOidcClient {
     }
 
     private OidcDiscovery fetchDiscovery() {
+        OidcDiscovery testOverride = testDiscoveryOverride;
+        if (testOverride != null && !RuntimeMode.current().isProduction()) {
+            return testOverride;
+        }
         OidcDiscovery current = cachedDiscovery;
         if (current != null && Duration.between(discoveryFetchedAt, Instant.now()).compareTo(DISCOVERY_TTL) < 0) {
             return current;
@@ -324,9 +542,7 @@ public class KeycloakOidcClient {
             if (cachedDiscovery != null && Duration.between(discoveryFetchedAt, Instant.now()).compareTo(DISCOVERY_TTL) < 0) {
                 return cachedDiscovery;
             }
-            String issuer = stripTrailingSlash(config.oidcIssuer().orElseThrow(
-                    () -> new IllegalStateException("wopi.oidc-issuer is not configured")
-            ));
+            String issuer = stripTrailingSlash(requireIssuer());
             String url = issuer + "/.well-known/openid-configuration";
             try {
                 HttpRequest req = HttpRequest.newBuilder()
@@ -360,6 +576,36 @@ public class KeycloakOidcClient {
         }
     }
 
+    private String effectiveIssuer() {
+        if (testIssuerOverride != null && !RuntimeMode.current().isProduction()) {
+            return nonBlankOrNull(testIssuerOverride);
+        }
+        return config != null ? config.oidcIssuer().map(KeycloakOidcClient::nonBlankOrNull).orElse(null) : null;
+    }
+
+    private String effectiveClientId() {
+        if (testClientIdOverride != null && !RuntimeMode.current().isProduction()) {
+            return nonBlankOrNull(testClientIdOverride);
+        }
+        return config != null ? config.oidcClientId().map(KeycloakOidcClient::nonBlankOrNull).orElse(null) : null;
+    }
+
+    private String requireIssuer() {
+        String issuer = effectiveIssuer();
+        if (issuer == null) {
+            throw new IllegalStateException("wopi.oidc-issuer is not configured");
+        }
+        return issuer;
+    }
+
+    private String requireClientId() {
+        String clientId = effectiveClientId();
+        if (clientId == null) {
+            throw new IllegalStateException("wopi.oidc-client-id is not configured");
+        }
+        return clientId;
+    }
+
     private void extractRoles(JsonObject claims, Set<String> out) {
         if (claims == null) {
             return;
@@ -369,13 +615,18 @@ public class KeycloakOidcClient {
             addStrings(realmAccess.getJsonArray("roles"), out);
         }
         JsonObject resourceAccess = claims.getJsonObject("resource_access");
-        if (resourceAccess != null && config.oidcClientId().isPresent()) {
-            JsonObject clientAccess = resourceAccess.getJsonObject(config.oidcClientId().get());
+        String clientId = effectiveClientId();
+        if (resourceAccess != null && clientId != null) {
+            JsonObject clientAccess = resourceAccess.getJsonObject(clientId);
             if (clientAccess != null) {
                 addStrings(clientAccess.getJsonArray("roles"), out);
             }
         }
         addStrings(claims.getJsonArray("roles"), out);
+    }
+
+    private static String nonBlankOrNull(String value) {
+        return (value == null || value.isBlank()) ? null : value.trim();
     }
 
     public static String generateRandomToken(int numBytes) {

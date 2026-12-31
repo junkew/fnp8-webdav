@@ -21,3 +21,8 @@ oc apply -k deploy/openshift/overlays/prod-openshift --dry-run=client
 
 ## Eigen omgeving aanpassen (zonder gevoelige hostnames in Git)
 Maak een lokale, gitignored overlay aan in `deploy/openshift/overlays/local/` (staat al in `.gitignore`) die verwijst naar `../dev-microshift` of `../prod-openshift` en alleen jouw eigen image-registry en Route-hostnames overschrijft.
+
+## Observability / Loki Cardinality Guardrail
+- De gateway verstuurt OTLP-logs met rijke MDC-velden (`gateway_path`, `gateway_duration_ms`, `gateway_user`, `thread_name`).
+- In **Loki 3.x** worden deze automatisch als *Structured Metadata* opgeslagen (laag index-geheugen).
+- Als jouw OpenShift-platform nog een **Loki 2.x** of eigen OTel Collector-pipeline gebruikt, voorkom dan dat `gateway_path`, `gateway_duration_ms`, `thread_id` en `thread_name` als geïndexeerde stream-labels worden gepromoveerd.

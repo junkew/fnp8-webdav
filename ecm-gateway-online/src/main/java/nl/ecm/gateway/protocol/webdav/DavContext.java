@@ -27,6 +27,7 @@ import nl.ecm.gateway.core.port.DavRepository;
 import nl.ecm.gateway.core.port.DavVersionRepository;
 import nl.ecm.gateway.core.service.FilteringDavRepository;
 import nl.ecm.gateway.observability.GatewayWireTapFilter;
+import nl.ecm.gateway.protocol.http.TempFileUploadStreamer;
 
 /**
  * Per-request WebDAV execution context handed to {@link WebDavMethodHandler} implementations.
@@ -46,6 +47,7 @@ public final class DavContext {
     private final GatewayWireTapFilter wireTap;
     private final Buffer bufferedBody;
     private final Path streamedBodyFile;
+    private final TempFileUploadStreamer.StreamedFile directStagedChunk;
 
     public DavContext(
             RoutingContext routingContext,
@@ -57,6 +59,20 @@ public final class DavContext {
             Buffer bufferedBody,
             Path streamedBodyFile
     ) {
+        this(routingContext, path, principal, repository, config, wireTap, bufferedBody, streamedBodyFile, null);
+    }
+
+    public DavContext(
+            RoutingContext routingContext,
+            DavPath path,
+            GatewayPrincipal principal,
+            FilteringDavRepository repository,
+            GatewayConfig config,
+            GatewayWireTapFilter wireTap,
+            Buffer bufferedBody,
+            Path streamedBodyFile,
+            TempFileUploadStreamer.StreamedFile directStagedChunk
+    ) {
         this.routingContext = routingContext;
         this.path = path;
         this.principal = principal;
@@ -65,6 +81,7 @@ public final class DavContext {
         this.wireTap = wireTap;
         this.bufferedBody = bufferedBody;
         this.streamedBodyFile = streamedBodyFile;
+        this.directStagedChunk = directStagedChunk;
     }
 
     public RoutingContext routingContext() {
@@ -285,6 +302,10 @@ public final class DavContext {
 
     public Optional<Path> streamedBodyFile() {
         return Optional.ofNullable(streamedBodyFile);
+    }
+
+    public Optional<TempFileUploadStreamer.StreamedFile> directStagedChunk() {
+        return Optional.ofNullable(directStagedChunk);
     }
 
     public long requestBodyLength() throws IOException {

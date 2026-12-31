@@ -150,7 +150,7 @@ if ($Force -or -not (Test-Path $p12File) -or -not (Test-Path $cerFile)) {
         -validity 825 `
         -dname "CN=localhost, OU=ECM Gateway Dev, O=LocalDev, C=NL" `
         -ext $sanExt `
-        -ext "KU=digitalSignature,keyEncipherment" `
+        -ext "KU=digitalSignature,keyEncipherment,keyCertSign" `
         -ext "EKU=serverAuth" `
         -ext "BC=ca:true,pathlen:0"
 

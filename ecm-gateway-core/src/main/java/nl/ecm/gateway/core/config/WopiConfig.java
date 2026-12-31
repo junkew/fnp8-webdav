@@ -80,4 +80,13 @@ public interface WopiConfig {
      * Maximum number of active server-side OIDC browser sessions kept in memory.
      */
     int maxOidcSessions();
+
+    /**
+     * Maximum lifetime in seconds for a refresh-token-backed OIDC browser session (default: 8 hours).
+     * Individual short-lived {@code access_token} JWTs (e.g. Keycloak's 60-second master realm default)
+     * are transparently renewed via {@code grant_type=refresh_token} within this window.
+     */
+    default long oidcSessionMaxTtlSeconds() {
+        return 28_800L;
+    }
 }

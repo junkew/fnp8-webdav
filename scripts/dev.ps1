@@ -19,7 +19,7 @@
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("help", "init", "doctor", "up", "down", "restart", "status", "verify", "dav-reset", "export-images", "import-images", "push-images")]
+    [ValidateSet("help", "init", "doctor", "up", "down", "restart", "status", "verify", "dav-reset", "linux-test", "export-images", "import-images", "push-images")]
     [string]$Command = "help",
 
     [ValidateSet("dev", "docker")]
@@ -41,7 +41,13 @@ param(
     [string]$OutputDir = "dist-images",
     [string]$Archive = "dist-images/ecm-gateway-images.tar.gz",
     [string]$Registry = "",
-    [string]$Tag = "local"
+    [string]$Tag = "local",
+    [string]$User = "jdoe",
+    [string]$Token = "",
+    [int]$SizeMb = 55,
+    [int]$ChunkMb = 5,
+    [int]$Parallel = 1,
+    [switch]$Keep
 )
 
 $ErrorActionPreference = "Stop"
@@ -184,6 +190,8 @@ function Show-Help {
     Write-Host "  status           Show running containers, live health checks, and URL cheatsheet"
     Write-Host "  verify           Run React build + full Maven quality gate (use -Quick for mvnw test only)"
     Write-Host "  dav-reset        Clear Windows WebDAV mappings (net use), cached credentials & WebClient cache"
+    Write-Host "  linux-test       Run Linux Bash WebDAV verification & 55 MiB/5 MiB chunked benchmark in Linux container"
+    Write-Host "                   Flags: -User jdoe  -Token ecm_dav_... (or env ECM_WEBDAV_TOKEN)  -SizeMb 55  -ChunkMb 5  -Parallel 1"
     Write-Host "  export-images    Build & export gateway + portal Docker images to .tar.gz for testers"
     Write-Host "  import-images    Load exported .tar.gz Docker images (no Jace.jar or Maven needed)"
     Write-Host "  push-images      Tag & push gateway + portal images to -Registry <host/org> -Tag <tag>"
@@ -479,8 +487,44 @@ switch ($Command) {
             Write-Ok "Restarted Windows WebClient (MRxDAV) service."
         } else {
             Write-Warn "Not running as Administrator — skipped 'Restart-Service WebClient -Force'."
-            Write-Host "    If Windows Explorer still caches an old login (Error 1219), run in Admin PowerShell:" -ForegroundColor Yellow
-            Write-Host "    Restart-Service WebClient -Force" -ForegroundColor White
+            Write-Host "    If Windows Explorer / net use reports Error 67 or Error 1219 on localhost:" -ForegroundColor Yellow
+            Write-Host "      1) Preferred: run 'Restart-Service WebClient -Force' in an Administrator PowerShell" -ForegroundColor White
+            Write-Host "      2) Instant workaround (no Admin): use https://127.0.0.1:8443 instead of https://localhost:8443" -ForegroundColor White
+        }
+    }
+
+    "linux-test" {
+        $effectiveToken = if (-not [string]::IsNullOrWhiteSpace($Token)) { $Token } else { $env:ECM_WEBDAV_TOKEN }
+        if ([string]::IsNullOrWhiteSpace($effectiveToken)) {
+            $sec = Read-Host "Paste ECM Ghost Token (ecm_dav_... from https://localhost:8444/#dev-help) for '$User'" -AsSecureString
+            $effectiveToken = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+        }
+        if ([string]::IsNullOrWhiteSpace($effectiveToken)) {
+            throw "No token provided. Get a 51-char ecm_dav_... Ghost Token from https://localhost:8444/#dev-help"
+        }
+        Write-Section "Running Linux WebDAV Bash Suite in container (${SizeMb} MiB in ${ChunkMb} MiB chunks, parallel=${Parallel})"
+        $scriptDirUnix = (Join-Path $repoRoot "scripts").Replace('\', '/')
+        $certDirUnix = $certDir.Replace('\', '/')
+        $dockerArgs = @(
+            "run", "--rm",
+            "--entrypoint", "bash",
+            "--add-host=host.docker.internal:host-gateway",
+            "-e", "ECM_WEBDAV_TOKEN=$effectiveToken",
+            "-v", "${scriptDirUnix}:/work/scripts:ro",
+            "-v", "${certDirUnix}:/work/certs:ro",
+            "grafana/otel-lgtm:0.44.0",
+            "/work/scripts/test-webdav-linux.sh",
+            "--base-url", "https://host.docker.internal:8443",
+            "--user", $User,
+            "--ca-cert", "/work/certs/ecm-gateway-dev.cer",
+            "--size-mb", "$SizeMb",
+            "--chunk-mb", "$ChunkMb",
+            "--parallel", "$Parallel"
+        )
+        if ($Keep) { $dockerArgs += "--keep" }
+        & docker @dockerArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Linux WebDAV test suite failed with exit code $LASTEXITCODE"
         }
     }
 

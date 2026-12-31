@@ -19,6 +19,7 @@ interface UrlEntry {
 
 const GATEWAY_URLS: UrlEntry[] = [
   { label: 'Admin Portal & Dev Hulp', url: 'https://localhost:8444/#dev-help', note: 'Deze cockpit (HTTPS :8444)' },
+  { label: 'WebDAV Ghost-token API (ecm_dav_...)', url: 'https://localhost:8444/api/v1/auth/webdav-token', note: 'Direct JSON met 51-tekens Ghost-token (na Keycloak-login)' },
   { label: 'WebDAV HTTPS Root', url: 'https://localhost:8443/', note: 'RFC 4918 / MS-WDVME / Chunked Uploads' },
   { label: 'Windows Verkenner UNC', url: '\\\\localhost@SSL@8443\\DavWWWRoot\\', note: 'Plak direct in Verkenner adresbalk', copyOnly: true },
   { label: 'WOPI / Collabora & Mapregels UI', url: 'https://localhost:8443/wopi/ui', note: 'Browser-editor, versiehistorie & mapregels' },
@@ -66,17 +67,21 @@ export function DevHelpTab({
     'cmdkey /list | Select-String "localhost|127.0.0.1"',
     '# cmdkey /delete:LegacyGeneric:target=localhost',
     '',
-    '# 3. Bij hardnekkige cache / Fout 1219 (in Administrator PowerShell):',
+    '# 3. Bij hardnekkige cache / Systeemfout 67 / Fout 1219 (in Administrator PowerShell):',
     'Restart-Service WebClient -Force'
   ].join('\n');
 
   const netUseScript = [
-    `# Veilig aankoppelen (plak het 51-tekens ecm_dav_... Ghost-token in de prompt — komt niet in history):`,
-    `net use Z: https://localhost:8443/ /user:${userId} * /persistent:no`,
+    `# Veilig aankoppelen (plak het 51-tekens ecm_dav_... Ghost-token in de prompt — let op: ZONDER afsluitende /):`,
+    `net use Z: https://localhost:8443 /user:${userId} * /persistent:no`,
+    '',
+    '# Directe omweg bij Windows WebClient cache / Systeemfout 67 op localhost (zonder Admin-rechten):',
+    `net use Z: https://127.0.0.1:8443 /user:${userId} * /persistent:no`,
+    '# Of in Verkenner adresbalk: \\\\127.0.0.1@SSL@8443\\DavWWWRoot\\',
     '',
     '# Tip: 2 gebruikers tegelijk testen op 1 Windows-pc (omzeilt Fout 1219):',
-    `net use Y: https://localhost:8443/ /user:${userId} * /persistent:no`,
-    'net use Z: https://127.0.0.1:8443/ /user:p8admin * /persistent:no'
+    `net use Y: https://localhost:8443 /user:${userId} * /persistent:no`,
+    'net use Z: https://127.0.0.1:8443 /user:p8admin * /persistent:no'
   ].join('\n');
 
   const psApiQuickTest = [

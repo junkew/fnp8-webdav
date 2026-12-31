@@ -145,16 +145,34 @@ public class OidcSessionStore {
             Instant expiresAt,
             JsonObject rawClaims
     ) {
+        return putSession(principal, accessToken, idToken, null, expiresAt, expiresAt, rawClaims);
+    }
+
+    public OidcSession putSession(
+            GatewayPrincipal principal,
+            String accessToken,
+            String idToken,
+            String refreshToken,
+            Instant accessTokenExpiresAt,
+            Instant sessionExpiresAt,
+            JsonObject rawClaims
+    ) {
         String sessionId = UUID.randomUUID().toString();
         JsonObject safeClaims = rawClaims == null ? new JsonObject() : rawClaims;
-        OidcSession session = new OidcSession(sessionId, principal, accessToken, idToken, expiresAt, safeClaims);
+        Instant safeAccessExp = accessTokenExpiresAt != null ? accessTokenExpiresAt : sessionExpiresAt;
+        Instant safeSessionExp = (sessionExpiresAt != null && !sessionExpiresAt.isBefore(safeAccessExp))
+                ? sessionExpiresAt
+                : safeAccessExp;
+        OidcSession session = new OidcSession(
+                sessionId, principal, accessToken, idToken, refreshToken, safeAccessExp, safeSessionExp, safeClaims
+        );
         if (isClusterPostgresBacked()) {
             try (Connection conn = postgresProvider.getConnection();
                  PreparedStatement ps = conn.prepareStatement("""
                          INSERT INTO ecm_oidc_sessions
                          (session_id, user_id, display_name, auth_type, roles_json, groups_json,
-                          access_token, id_token, expires_at, raw_claims_json)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                          access_token, id_token, refresh_token, access_token_expires_at, expires_at, raw_claims_json)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                          """)) {
                 ps.setString(1, sessionId);
                 ps.setString(2, principal.userId());
@@ -164,8 +182,10 @@ public class OidcSessionStore {
                 ps.setString(6, toJsonArray(principal.groups()).encode());
                 ps.setString(7, accessToken);
                 ps.setString(8, idToken);
-                ps.setTimestamp(9, Timestamp.from(expiresAt));
-                ps.setString(10, safeClaims.encode());
+                ps.setString(9, refreshToken);
+                ps.setTimestamp(10, Timestamp.from(safeAccessExp));
+                ps.setTimestamp(11, Timestamp.from(safeSessionExp));
+                ps.setString(12, safeClaims.encode());
                 ps.executeUpdate();
                 return session;
             } catch (SQLException e) {
@@ -176,6 +196,55 @@ public class OidcSessionStore {
         return session;
     }
 
+    public OidcSession updateSession(
+            String sessionId,
+            GatewayPrincipal principal,
+            String accessToken,
+            String idToken,
+            String refreshToken,
+            Instant accessTokenExpiresAt,
+            Instant sessionExpiresAt,
+            JsonObject rawClaims
+    ) {
+        JsonObject safeClaims = rawClaims == null ? new JsonObject() : rawClaims;
+        Instant safeAccessExp = accessTokenExpiresAt != null ? accessTokenExpiresAt : sessionExpiresAt;
+        Instant safeSessionExp = (sessionExpiresAt != null && !sessionExpiresAt.isBefore(safeAccessExp))
+                ? sessionExpiresAt
+                : safeAccessExp;
+        OidcSession updated = new OidcSession(
+                sessionId, principal, accessToken, idToken, refreshToken, safeAccessExp, safeSessionExp, safeClaims
+        );
+        if (isClusterPostgresBacked()) {
+            try (Connection conn = postgresProvider.getConnection();
+                 PreparedStatement ps = conn.prepareStatement("""
+                         UPDATE ecm_oidc_sessions
+                         SET user_id = ?, display_name = ?, auth_type = ?, roles_json = ?, groups_json = ?,
+                             access_token = ?, id_token = ?, refresh_token = ?,
+                             access_token_expires_at = ?, expires_at = ?, raw_claims_json = ?
+                         WHERE session_id = ?
+                         """)) {
+                ps.setString(1, principal.userId());
+                ps.setString(2, principal.displayName());
+                ps.setString(3, principal.authType().name());
+                ps.setString(4, toJsonArray(principal.roles()).encode());
+                ps.setString(5, toJsonArray(principal.groups()).encode());
+                ps.setString(6, accessToken);
+                ps.setString(7, idToken);
+                ps.setString(8, refreshToken);
+                ps.setTimestamp(9, Timestamp.from(safeAccessExp));
+                ps.setTimestamp(10, Timestamp.from(safeSessionExp));
+                ps.setString(11, safeClaims.encode());
+                ps.setString(12, sessionId);
+                ps.executeUpdate();
+                return updated;
+            } catch (SQLException e) {
+                throw new IllegalStateException("Failed updating OIDC session in PostgreSQL", e);
+            }
+        }
+        sessions.put(sessionId, updated);
+        return updated;
+    }
+
     public Optional<OidcSession> find(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
             return Optional.empty();
@@ -184,7 +253,8 @@ public class OidcSessionStore {
             try (Connection conn = postgresProvider.getConnection();
                  PreparedStatement ps = conn.prepareStatement("""
                          SELECT session_id, user_id, display_name, auth_type, roles_json, groups_json,
-                                access_token, id_token, expires_at, raw_claims_json
+                                access_token, id_token, refresh_token,
+                                COALESCE(access_token_expires_at, expires_at), expires_at, raw_claims_json
                          FROM ecm_oidc_sessions
                          WHERE session_id = ? AND expires_at > NOW()
                          """)) {
@@ -193,7 +263,7 @@ public class OidcSessionStore {
                     if (!rs.next()) {
                         return Optional.empty();
                     }
-                    return Optional.of(mapSession(rs, rs.getTimestamp(9).toInstant()));
+                    return Optional.of(mapSession(rs));
                 }
             } catch (SQLException e) {
                 throw new IllegalStateException("Failed loading OIDC session from PostgreSQL", e);
@@ -220,12 +290,13 @@ public class OidcSessionStore {
                          DELETE FROM ecm_oidc_sessions
                          WHERE session_id = ?
                          RETURNING session_id, user_id, display_name, auth_type, roles_json, groups_json,
-                                   access_token, id_token, expires_at, raw_claims_json
+                                   access_token, id_token, refresh_token,
+                                   COALESCE(access_token_expires_at, expires_at), expires_at, raw_claims_json
                          """)) {
                 ps.setString(1, sessionId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
-                        return mapSession(rs, rs.getTimestamp(9).toInstant());
+                        return mapSession(rs);
                     }
                     return null;
                 }
@@ -241,7 +312,7 @@ public class OidcSessionStore {
         pendingStates.invalidateAll();
     }
 
-    private static OidcSession mapSession(ResultSet rs, Instant expiresAt) throws SQLException {
+    private static OidcSession mapSession(ResultSet rs) throws SQLException {
         String sessionId = rs.getString(1);
         String userId = rs.getString(2);
         String displayName = rs.getString(3);
@@ -250,11 +321,17 @@ public class OidcSessionStore {
         Set<String> groups = fromJsonArray(rs.getString(6));
         String accessToken = rs.getString(7);
         String idToken = rs.getString(8);
-        JsonObject rawClaims = new JsonObject(rs.getString(10));
+        String refreshToken = rs.getString(9);
+        Instant accessTokenExpiresAt = rs.getTimestamp(10).toInstant();
+        Instant expiresAt = rs.getTimestamp(11).toInstant();
+        JsonObject rawClaims = new JsonObject(rs.getString(12));
         GatewayPrincipal principal = new GatewayPrincipal(
                 userId, displayName, roles, groups, authType, null, accessToken
         );
-        return new OidcSession(sessionId, principal, accessToken, idToken, expiresAt, rawClaims);
+        return new OidcSession(
+                sessionId, principal, accessToken, idToken, refreshToken,
+                accessTokenExpiresAt, expiresAt, rawClaims
+        );
     }
 
     private static JsonArray toJsonArray(Set<String> values) {
@@ -293,8 +370,16 @@ public class OidcSessionStore {
             GatewayPrincipal principal,
             String accessToken,
             String idToken,
+            String refreshToken,
+            Instant accessTokenExpiresAt,
             Instant expiresAt,
             JsonObject rawClaims
     ) {
+        public boolean isAccessTokenExpiringSoon(Instant now, Duration skew) {
+            if (accessTokenExpiresAt == null) {
+                return false;
+            }
+            return !accessTokenExpiresAt.isAfter(now.plus(skew));
+        }
     }
 }

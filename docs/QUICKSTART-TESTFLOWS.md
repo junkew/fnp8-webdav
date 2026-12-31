@@ -99,6 +99,42 @@ cmdkey /list | Select-String "localhost|127.0.0.1"
 Restart-Service WebClient -Force
 ```
 
+### 3.2 Linux WebDAV-verificatie, Chunked Benchmark (55 MiB / 5 MiB) & Linux Tools
+
+Voor Linux-werkplekken, CI-runners, OpenShift-pods of vanaf Windows via een Linux-container is [scripts/test-webdav-linux.sh](../scripts/test-webdav-linux.sh) beschikbaar (puur `bash` + `curl` + `dd` + `sha256sum`):
+
+```bash
+# Rechtstreeks op Linux (Ubuntu / RHEL / Alpine / macOS):
+export ECM_WEBDAV_TOKEN="ecm_dav_..."   # 51-tekens Ghost-token via https://localhost:8444/#dev-help
+chmod +x ./scripts/test-webdav-linux.sh
+./scripts/test-webdav-linux.sh \
+  --base-url https://localhost:8443 \
+  --user jdoe \
+  --ca-cert ~/.ecm-gateway-certs/ecm-gateway-dev.cer \
+  --size-mb 55 \
+  --chunk-mb 5
+```
+
+```powershell
+# Vanaf Windows 11 in één commando draaien binnen een echte Linux-container (met geverifieerde TLS):
+.\scripts\dev.ps1 linux-test -User jdoe -SizeMb 55 -ChunkMb 5
+```
+
+**Aanbevolen overige Linux WebDAV CLI- en mount-tools:**
+- **`rclone`** *(aanrader voor sync, mirrors & checksums over HTTPS WebDAV)*:
+  ```bash
+  rclone copy ./groot-55mb.bin :webdav:/Archive \
+    --webdav-url https://localhost:8443/ \
+    --webdav-vendor other \
+    --webdav-user jdoe \
+    --webdav-pass "$(rclone obscure "$ECM_WEBDAV_TOKEN")" \
+    --ca-cert ~/.ecm-gateway-certs/ecm-gateway-dev.cer
+  ```
+  *(Voor `/dav/uploads/{user}/{transfer-id}` chunked uploads vanaf Linux gebruik je `scripts/test-webdav-linux.sh` of een Nextcloud-compatibele client.)*
+- **`cadaver`** *(interactieve CLI-verkenner voor debugging)*: `cadaver https://localhost:8443/` (`ls`, `mkcol`, `put`, `get`, `lock`, `unlock`, `propget`).
+- **`davfs2`** *(Linux kernel filesystem mount)*: `sudo mount -t davfs https://localhost:8443/ /mnt/ecm` (met `jdoe` + `ecm_dav_...` in `/etc/davfs2/secrets`).
+- **`gio mount`** *(GNOME / Ubuntu desktop)*: `gio mount davs://jdoe@localhost:8443/`.
+
 ---
 
 ## 4. PowerShell Testscript — Slimme Mappen, Windows-icoontjes & Schrijfregels

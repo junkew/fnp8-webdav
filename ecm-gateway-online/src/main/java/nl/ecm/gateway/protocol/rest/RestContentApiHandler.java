@@ -170,7 +170,7 @@ public class RestContentApiHandler {
         if (!uncHost.contains("@SSL@")) {
             uncHost = uncHost + "@SSL";
         }
-        String safeNetUseCmd = "net use Z: https://" + safeHost + "/ /user:" + principal.userId() + " *";
+        String safeNetUseCmd = "net use Z: https://" + safeHost + " /user:" + principal.userId() + " * /persistent:no";
         RestApiRouterRegistrar.sendJson(ctx, 200, new JsonObject()
                 .put("ok", true)
                 .put("userId", principal.userId())

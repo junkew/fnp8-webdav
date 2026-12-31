@@ -95,4 +95,8 @@ public interface QuarkusWopiConfig extends WopiConfig {
     @Override
     @WithDefault("1000")
     int maxOidcSessions();
+
+    @Override
+    @WithDefault("28800")
+    long oidcSessionMaxTtlSeconds();
 }

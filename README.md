@@ -83,7 +83,7 @@ fnp8-webdav (ecm-gateway-parent — Maven Multi-Module Reactor)
 
 ### 3. Belangrijkste URL's & Dev Hulp
 - **Admin Portal & Dev Hulp / Cheatsheet:** `https://localhost:8444/#dev-help` *(alle URL's, 1-klik 51-tekens `ecm_dav_...` Ghost-token en Windows WebDAV-reset)*
-- **WebDAV HTTPS endpoint:** `https://localhost:8443/` *(Windows Verkenner: `\\localhost@SSL@8443\DavWWWRoot\` of `net use Z: https://localhost:8443/ /user:jdoe *`)*
+- **WebDAV HTTPS endpoint:** `https://localhost:8443/` *(Windows Verkenner: `\\localhost@SSL@8443\DavWWWRoot\` of `net use Z: https://localhost:8443 /user:jdoe * /persistent:no`)*
 - **WOPI / Collabora & Mapregels UI:** `https://localhost:8443/wopi/ui`
 - **REST v1 / OpenAPI / OData / SharePoint:** `https://localhost:8443/api/v1/openapi.json`, `/graph/v1.0/drives/default/root/children`, `/_api/web/GetFolderByServerRelativeUrl('/')/Files`
 - **Grafana / Loki logs:** `http://localhost:3000` (`admin` / `admin` -> *Explore* -> *Loki*)
